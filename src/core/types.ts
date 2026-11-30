@@ -4,6 +4,8 @@ import { AV_ACTIONS, BLOCK_ACTIONS, DOCUMENT_ACTIONS, FILE_ACTIONS, FS_ACTIONS, 
 import type { NotebookConf } from "../types/shared";
 import { PROJECT_SOURCE_ACCESSES, PROJECT_SOURCE_COVERAGES, PROJECT_SOURCE_KINDS, PROJECT_SOURCE_ROLES, PROJECT_SOURCE_STATUSES } from "./project-source-contract";
 import { PROVENANCE_CAPTURE_METHODS, PROVENANCE_PROVIDERS } from "./provenance";
+import { KNOWLEDGE_RELATION_KINDS } from "./knowledge-write-contract";
+import { PLAYBOOK_IDS } from "./playbooks";
 
 const NotebookConfSchema: z.ZodType<Partial<NotebookConf>> = z.object({
     name: z.string().optional(),
@@ -82,6 +84,9 @@ export const FileActionSchema = z.enum(FILE_ACTIONS);
 export const ProjectActionSchema = z.enum(PROJECT_ACTIONS);
 export const ProvenanceActionSchema = z.enum(PROVENANCE_ACTIONS);
 
+const ProjectWorkstreamSchema = z.string().trim().min(1).max(128);
+const ProjectWorkstreamsSchema = z.array(ProjectWorkstreamSchema).min(1).max(30).refine((names) => new Set(names).size === names.length, '工作线名称不能重复。');
+
 export const ProjectSnapshotSchema = z.object({
     action: z.literal("snapshot"),
     cwd: z.string().min(1).optional().describe("Absolute current working directory supplied by the Agent host"),
@@ -91,7 +96,8 @@ export const ProjectSnapshotSchema = z.object({
     sessionLimit: z.number().int().min(1).max(100).optional().describe("Registered session limit, default 20"),
     validateSessions: z.boolean().optional().describe("Validate local session records, default true"),
     includeRelations: z.boolean().optional().describe('按需从快照中已收录的可读原子展开一跳关系。'),
-    view: z.enum(["summary", "full"]).optional().describe("Response detail level, default summary; full includes bounded projection and event Kramdown"),
+    workstreams: ProjectWorkstreamsSchema.optional().describe('按工作线精确筛选状态与事件；省略则返回所有工作线。'),
+    view: z.enum(['summary', 'full', 'working_set']).optional().describe('默认 summary；full 附有界原文；working_set 仅给目标、当前状态、近期事件、阻塞与产物入口。'),
 }).superRefine((value, ctx) => {
     const selectors = [value.cwd, value.projectId, value.projectName].filter((item) => typeof item === "string");
     if (selectors.length !== 1) {
@@ -163,6 +169,27 @@ export const ProjectSyncMindmapSchema = z.object({
     projectId: z.string().min(1).max(256).describe('已登记项目的精确标识'),
     autoSync: z.boolean().optional().describe('生成后自动同步；默认 true，false 停止后续自动同步'),
     display: ProjectMindmapDisplaySchema.optional(),
+    allowStaleWorkstreams: ProjectWorkstreamsSchema.optional().describe('只允许列出的滞后工作线参与导图同步，并在其分支明确标记投影滞后。'),
+});
+
+const ProjectProjectionFieldSchema = z.string().trim().min(1).max(3000).regex(/^[^\r\n]+$/, '按字段传单行 Markdown；保留其他列表项。');
+export const ProjectAdvanceProjectionSchema = z.object({
+    action: z.literal('advance_projection'),
+    projectId: z.string().trim().min(1).max(256),
+    workstream: ProjectWorkstreamSchema.describe('准确工作线名称；project 表示当前项目状态。'),
+    eventId: z.string().trim().min(1).max(128).describe('已登记事件的稳定业务标识或思源块 ID。'),
+    occurredAt: z.string().datetime({ offset: true }).describe('与已登记事件一致的事实时间。'),
+    progress: ProjectProjectionFieldSchema.optional().describe('更新当前进度；没有进度项时使用当前焦点项。'),
+    recentDone: ProjectProjectionFieldSchema.optional().describe('更新最近完成项的首段；有日期的历史子项保留。'),
+    nextStep: ProjectProjectionFieldSchema.optional().describe('更新唯一下一步。'),
+    artifacts: ProjectProjectionFieldSchema.optional().describe('更新关键产物入口；用户可见的本地路径使用核实的绝对路径。'),
+});
+
+export const ProjectArchiveProgressSchema = z.object({
+    action: z.literal('archive_progress'),
+    projectId: z.string().trim().min(1).max(256),
+    month: z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/).describe('要归档的事实月份（YYYY-MM）；只迁移已满 30 天的显式日期条目。'),
+    workstream: ProjectWorkstreamSchema.optional().describe('可选的准确工作线名称；省略则处理项目页中可确认的归档项。'),
 });
 
 const ProvenanceProjectBaseSchema = z.object({
@@ -265,18 +292,30 @@ export const FsWriteAtomsSchema = z.object({
         itemKey: z.string().trim().min(1).max(128).optional().describe('条目的固定键。同批要么全填要么全省略；全填时可以重排重试，省略时维持原始次序。'),
         markdown: z.string().trim().min(1).max(16000).describe('一个 Markdown 正文段落'),
         attrs: z.record(z.string(), z.string().max(4096)),
+        artifactDigests: z.array(z.object({
+            relativePath: z.string().trim().min(1).max(255).describe('当前主机已登记项目清单中的相对路径'),
+            sha256: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/iu).describe('本次核验的产物 SHA-256'),
+        }).strict()).min(1).max(5).optional().describe('仅 evidence-verified 原子使用，服务端回读已登记项目产物并实算比对。'),
     }).strict()).min(1).max(50),
     mode: z.enum(['atomic', 'bestEffort']).optional().describe('默认 atomic。bestEffort 跳过预检拒绝的项，其余一次提交'),
 });
 
-export const FsLinkKnowledgeSchema = z.object({
-    action: z.literal('link_knowledge'),
-    path: z.string().min(1).describe('关系块所在的既有文档路径'),
+const KnowledgeLinkSchema = z.object({
     fromId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/),
     toId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/),
-    kind: z.enum(['produced-by', 'supports', 'constrained-by', 'implements', 'part-of', 'reuses',
-        'supersedes', 'active-reuse', 'compatibility-reference', 'historical-compatibility']),
+    kind: z.enum(KNOWLEDGE_RELATION_KINDS),
     evidence: z.string().trim().min(1).max(16000).describe('实际证据或适用边界，单段 Markdown，端点引用由系统补齐'),
+}).strict();
+
+export const FsLinkKnowledgeSchema = KnowledgeLinkSchema.partial().extend({
+    action: z.literal('link_knowledge'),
+    path: z.string().min(1).describe('关系块所在的既有文档路径'),
+    links: z.array(KnowledgeLinkSchema).min(1).max(20).optional().describe('同一文档的一批关系，与单条关系的 fromId、toId、kind、evidence 互斥。'),
+}).strip().superRefine((value, ctx) => {
+    const singleFields = [value.fromId, value.toId, value.kind, value.evidence];
+    if (value.links ? singleFields.some(field => field !== undefined) : singleFields.some(field => field === undefined)) {
+        ctx.addIssue({ code: 'custom', path: ['links'], message: '请提供 links，或者完整提供单条 fromId、toId、kind、evidence。' });
+    }
 });
 
 export const FsReplaceEditSchema = z.object({
@@ -1135,6 +1174,7 @@ export const SearchSemanticSchema = z.object({
 export const SearchKnowledgeSchema = z.object({
     action: z.literal("knowledge"),
     query: z.string().min(1).describe("Knowledge query. Exact readable name/alias matches are resolved locally before the configured embedding provider is considered."),
+    projectId: z.string().trim().min(1).max(256).optional().describe('仅用于 prior_art。限定已标记项目归属的召回候选，联查可读的一跳约束。'),
     catalog: z.object({
         catalogBlockId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/),
         projectId: z.string().min(1).max(256).optional(),
@@ -1171,6 +1211,17 @@ export const SearchCheckAnchorSchema = z.object({
     excludeBlockIds: z.array(z.string()).max(100).optional().describe("Existing block IDs being edited; exclude them from collision results."),
     activeScopes: z.array(z.string().min(1)).max(50).optional().describe("Optional active custom-anchor-scope values used to test deterministic scoped resolution."),
 });
+
+export const SearchListAtomsSchema = z.object({
+    action: z.literal('list_atoms'),
+    projectId: z.string().trim().min(1).max(256).optional().describe('精确匹配已登记的知识或来源项目 ID。'),
+    rootIds: z.array(z.string().regex(/^\d{14}-[a-z0-9]{7}$/)).min(1).max(50).optional().describe('限定原子所在的根文档 ID。'),
+    atomTypes: z.array(z.string().trim().min(1).max(64)).min(1).max(20).optional().describe('原子类型列表，同一字段内任意匹配。'),
+    workstream: z.string().trim().min(1).max(256).optional().describe('精确匹配登记的工作线。'),
+    verificationStatus: z.enum(['draft', 'source-checked', 'execution-verified', 'evidence-verified', 'deprecated']).optional().describe('筛选已登记的核验状态。'),
+    page: z.number().int().min(1).max(10000).optional().describe('页码，默认 1。'),
+    pageSize: z.number().int().min(1).max(50).optional().describe('每页条数，默认 20，最大 50。'),
+}).strict();
 
 export const SearchSqlSchemaSchema = z.object({
     action: z.literal("sql_schema"),
@@ -1336,6 +1387,7 @@ export const SystemAuditEnvironmentSchema = z.object({
 
 export const SystemBootstrapSchema = z.object({
     action: z.literal("bootstrap"),
+    playbook: z.enum(PLAYBOOK_IDS).optional().describe("读取指定任务指南，适用于无法读取 MCP 资源的客户端"),
 });
 
 export const SystemValidateSourceAuditSchema = z.object({

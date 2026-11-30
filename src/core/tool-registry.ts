@@ -169,7 +169,10 @@ export function listAllTools(config: ToolConfig, runtime?: OfficialMcpRuntime): 
                 // Aggregated tools generally mix reads and writes. False is
                 // deliberately conservative; action-level semantics remain
                 // documented in the discriminated input schema and help.
-                readOnlyHint: cat === 'literature' || (cat === 'project' && config.project.actions.sync_mindmap !== true),
+                readOnlyHint: cat === 'literature' || (cat === 'project'
+                    && config.project.actions.sync_mindmap !== true
+                    && config.project.actions.advance_projection !== true
+                    && config.project.actions.archive_progress !== true),
                 destructiveHint: enabledDangerousAction,
                 idempotentHint: false,
                 openWorldHint: true,

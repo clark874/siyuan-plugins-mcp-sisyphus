@@ -47,6 +47,10 @@ project.snapshot 的默认摘要用于发现当前状态、工作线和来源入
 
 ## 按用户目标选择规程
 
+新颖性查重、阶段知识化、库体检、长文档迁引、文献证据、目录盘点和导图复盘，先从 bootstrap.workflowRoutes 选一项。读该项的 siyuan://playbooks/<id>；仅支持工具调用时，用 ```bash
+siyuan-sisyphus system bootstrap --playbook '<id>' --json
+``` 取同一份指南。普通读写走下表。收到 recommendedPlaybook 时按当前任务判断是否需要续读。
+
 | 用户要做的工作 | 入口内部读取的操作规程 |
 | --- | --- |
 | 查资料、读正文、搜索、追溯来源 | `siyuan-sisyphus-browse-read` 与 `siyuan-sisyphus-search-query`；命中后回读原文，名称和模型排序不提升证据状态 |

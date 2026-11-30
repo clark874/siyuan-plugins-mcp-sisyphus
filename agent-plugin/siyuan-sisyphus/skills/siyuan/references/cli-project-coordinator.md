@@ -182,24 +182,13 @@ siyuan-sisyphus block insert --next-id '<recent-activity-heading-id>' --data-typ
 siyuan-sisyphus block set-attrs --id '<progress-event-block-id>' --attrs-json '{"custom-progress-role":"event","custom-progress-schema":"1","custom-progress-project-id":"<project-id>","custom-progress-event-id":"<stable-event-id>","custom-progress-workstream":"<workstream>","custom-progress-kind":"handoff","custom-progress-occurred-at":"2026-09-03T00:00:00.000Z","custom-progress-provider":"<current-provider>","custom-progress-session-id":"<real-session-id>"}' --json
 ```
 
-只有当前增量事件晚于 snapshot 对应工作线头部且 `chronology.complete=true` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系，禁止更新当前状态投影。正文更新后，使用一次批量 `set_attrs(items=...)` 为受影响的项目状态和工作线状态写入规范字段 `custom-progress-last-event-id` 与 `custom-progress-updated-at`；禁止使用近似字段 `custom-progress-recent-event-id`。严格写入先 validateOnly，再原样使用返回的 `issuedRequestId` 与凭据单次执行；批量属性写入整体预检、一次提交并逐块回读：
+只有当前增量事件晚于此前对应工作线头部且 `chronology.complete=true` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。正文、最近事件引用与游标交给 `project.advance_projection` 一起更新。先严格预检，再原样使用签发的凭据执行。工作线与项目状态分别按其已登记事件更新；仅当事件是当前项目头部时才更新项目状态。执行后按受影响范围回读快照：
 
 ```bash
-siyuan-sisyphus block update --id '<state-list-block-id>' --data-type 'markdown' --data '- 项目目标：<goal>
-- 当前阶段：<phase>
-- 当前焦点：<focus>
-- 最近完成：<latest completion>
-- 下一步：<single next action>
-- 阻塞：<blockers>
-- 已否决方案：<rejected options>
-- 关键产物：<artifacts>
-- 最近事件：((<event-block-id> '"'"'最近事件'"'"'))' --json
+siyuan-sisyphus project advance-projection --project-id '<project-id>' --workstream '<exact-workstream-or-project>' --event-id '<stable-event-id>' --occurred-at '<evidence-backed-event-time>' --progress '<progress>' --recent-done '<approved current completion>' --next-step '<single next action>' --artifacts '<verified absolute paths or block references>' --json
 ```
 ```bash
-siyuan-sisyphus block set-attrs --items-json '[{"id":"<project-state-block-id>","attrs":{"custom-progress-last-event-id":"<event-block-id>","custom-progress-updated-at":"<occurred-at>"}},{"id":"<workstream-state-block-id>","attrs":{"custom-progress-last-event-id":"<event-block-id>","custom-progress-updated-at":"<occurred-at>"}}]' --json
-```
-```bash
-siyuan-sisyphus block get-kramdown --id '<state-list-block-id>' --json
+siyuan-sisyphus project snapshot --project-id '<project-id>' --workstreams-json '["<exact-workstream>"]' --view 'working_set' --json
 ```
 
 若哈希冲突，保留已追加事件，重读状态后只合并一次。第二次仍冲突则停止覆写并报告“状态投影待重建”。普通收尾不创建时间线节点；只有模板迁移、批量重建或高风险改写前才建立文档级节点：

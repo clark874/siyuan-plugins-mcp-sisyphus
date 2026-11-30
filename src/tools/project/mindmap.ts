@@ -52,7 +52,20 @@ export interface MindmapPlan {
     rootAttrs: Record<string, string>;
     previous?: MindmapState;
     display?: ProjectMindmapDisplay;
+    staleWorkstreams?: string[];
     actual: Record<string, { children: string[]; dom?: string }>;
+}
+
+type MindmapDiagnostic = { code: string; severity: string; status?: string; message: string; blockId?: string; workstream?: string };
+
+export class ProjectMindmapBlockedError extends Error {
+    readonly code = 'project_mindmap_blocked';
+    readonly diagnostics: MindmapDiagnostic[];
+
+    constructor(readonly blockingDiagnostics: MindmapDiagnostic[]) {
+        super('项目快照存在阻塞诊断，未同步导图。');
+        this.diagnostics = blockingDiagnostics;
+    }
 }
 
 function crossing(a: string[], b: string[]): boolean {
@@ -218,7 +231,7 @@ function text(value: unknown): string {
 }
 
 /** 只投影快照中的事实和来源，不生成新的项目结论。 */
-export function projectMindmapNodes(snapshot: any): MindmapNode[] {
+export function projectMindmapNodes(snapshot: any, staleWorkstreams = new Set<string>()): MindmapNode[] {
     const output: MindmapNode[] = [];
     const group = (key: string, label: string) => output.push({ key, parent: null, label });
     const source = (parent: string, key: string, row: any, fallback: string) => {
@@ -230,7 +243,11 @@ export function projectMindmapNodes(snapshot: any): MindmapNode[] {
     group('stages', '阶段与当前状态');
     source('stages', 'stage-ledger', snapshot.projections.stageLedger, '阶段台账');
     source('stages', 'project-state', snapshot.projections.projectState, '当前项目状态');
-    for (const row of snapshot.projections.workstreams) source('stages', `workstream:${row.id}`, row, row.workstream || '工作线');
+    for (const row of snapshot.projections.workstreams) {
+        const workstream = row.workstream || '工作线';
+        const displayRow = staleWorkstreams.has(workstream) ? { ...row, content: `⚠ 投影滞后｜${workstream}｜${row.content || ''}` } : row;
+        source('stages', `workstream:${row.id}`, displayRow, workstream);
+    }
     group('knowledge', '知识成果（快照窗口）');
     // 事件目标还可能包含普通关系记录；先筛选已登记知识原子，再应用展示窗口。
     const categories: Record<string, string> = {
@@ -298,7 +315,7 @@ function validateState(value: unknown, projectId: string, pageId: string, rootId
     return state;
 }
 
-export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, snapshot: any, display?: ProjectMindmapDisplay): Promise<MindmapPlan> {
+export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, snapshot: any, display?: ProjectMindmapDisplay, allowStaleWorkstreams: string[] = []): Promise<MindmapPlan> {
     const styles = Object.values(display?.nodes ?? {});
     const uses3811 = styles.some(style => style.shape !== undefined || style.connectorStyle !== undefined)
         || display?.relations?.some(relation => relation.pathStyle !== undefined || relation.strokeStyle !== undefined);
@@ -307,10 +324,16 @@ export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionM
     } else if (display?.appearance || styles.some(style => style.width !== undefined || style.branchColor !== undefined)) {
         await requireKernel389(client);
     }
-    if (snapshot.denied || !snapshot.project || snapshot.project.bindingStatus !== 'available' || !snapshot.progressPage || snapshot.chronology?.complete !== true
-        || snapshot.diagnostics.some((row: any) => row.severity === 'error' || ['project_state_lagging', 'workstream_state_lagging', 'project-progress-page_duplicate'].includes(row.code))) {
-        throw new Error('项目快照不完整、进度页不唯一或状态投影待更新，未同步导图。');
-    }
+    const diagnostics: MindmapDiagnostic[] = snapshot.diagnostics || [];
+    const blocking = diagnostics.filter(row => row.severity === 'error' || ['project_state_lagging', 'workstream_state_lagging', 'project-progress-page_duplicate'].includes(row.code));
+    const permittedStale = (row: MindmapDiagnostic) => row.code === 'workstream_state_lagging' && row.severity !== 'error'
+        && Boolean(row.workstream && allowStaleWorkstreams.includes(row.workstream));
+    const blockers = blocking.filter(row => !permittedStale(row));
+    if (snapshot.denied || !snapshot.project || snapshot.project.bindingStatus !== 'available') blockers.push({ code: 'project_binding_unavailable', severity: 'error', message: '项目绑定不可用。' });
+    if (!snapshot.progressPage) blockers.push({ code: 'project-progress-page_missing', severity: 'error', message: '没有可用的项目进度页。' });
+    if (snapshot.chronology?.complete !== true && !blockers.some(row => row.code === 'event_chronology_truncated')) blockers.push({ code: 'event_chronology_incomplete', severity: 'error', message: '项目事件流不完整。' });
+    if (blockers.length) throw new ProjectMindmapBlockedError(blockers);
+    const staleWorkstreams = [...new Set(blocking.filter(permittedStale).flatMap(row => row.workstream || []))];
     const pageId = snapshot.progressPage.id;
     const permission = await ensurePermissionForDocumentId(client, permMgr, pageId, 'write');
     if (permission.denied) throw new Error('没有项目进度页的写权限。');
@@ -318,7 +341,8 @@ export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionM
     const rootId = pageAttrs[MINDMAP_ROOT_ATTR];
     const plan: MindmapPlan = {
         projectId: snapshot.project.projectId, pageId, title: text(snapshot.project.name) || snapshot.project.projectId,
-        desired: projectMindmapNodes(snapshot), pageAttrs, rootAttrs: {}, actual: {}, ...(display ? { display } : {}),
+        desired: projectMindmapNodes(snapshot, new Set(staleWorkstreams)), pageAttrs, rootAttrs: {}, actual: {}, ...(display ? { display } : {}),
+        ...(staleWorkstreams.length ? { staleWorkstreams } : {}),
     };
     if (!rootId) {
         displayMetadata(plan, plan.desired.map((node) => ({ ...node, id: node.key })), '$root');
@@ -401,11 +425,12 @@ export async function executeMindmapPlan(client: SiYuanClient, plan: MindmapPlan
         ...(node.parent === null ? { listId: oldByKey.get(node.key)?.listId || newId() } : {}),
     }));
     const rootId = old?.rootId || newId();
+    const staleWorkstreams = plan.staleWorkstreams ?? [];
     const state: MindmapState = { version: 1, projectId: plan.projectId, pageId: plan.pageId, rootId, nodes };
     const metadata = displayMetadata(plan, nodes, rootId);
     const displayChanged = hashWriteState(metadata) !== hashWriteState(readNativeMetadata(plan.rootAttrs[DISPLAY_ATTR]));
     if (old && !displayChanged && hashWriteState(old.nodes) === hashWriteState(nodes) && plan.pageAttrs[MINDMAP_AUTO_ATTR] === String(autoSync)) {
-        return { status: 'unchanged', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length };
+        return { status: 'unchanged', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length, staleWorkstreams };
     }
     const operations: TransactionOperation[] = [];
     if (!old) {
@@ -453,5 +478,5 @@ export async function executeMindmapPlan(client: SiYuanClient, plan: MindmapPlan
     const pageAttrs = await blockApi.getBlockAttrs(client, plan.pageId);
     if (attrs[STATE_ATTR] !== JSON.stringify(state) || pageAttrs[MINDMAP_ROOT_ATTR] !== rootId || pageAttrs[MINDMAP_AUTO_ATTR] !== String(autoSync)) throw new Error('导图事务已提交，但管理记录回读不一致；不得盲目新建。');
     if ((!old || displayChanged) && hashWriteState(readNativeMetadata(attrs[DISPLAY_ATTR])) !== hashWriteState(metadata)) throw new Error('导图事务已提交，但原生显示配置回读不一致；请先核实实际状态。');
-    return { status: old ? 'updated' : 'created', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length };
+    return { status: old ? 'updated' : 'created', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length, staleWorkstreams };
 }

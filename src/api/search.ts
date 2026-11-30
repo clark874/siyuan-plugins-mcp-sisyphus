@@ -29,8 +29,9 @@ export async function semanticSearchBlock(
         types?: Record<string, boolean>;
         subTypes?: Record<string, boolean>;
     },
+    timeoutMs = 15000,
 ): Promise<IResFullTextSearchBlock> {
-    return client.requestRead<IResFullTextSearchBlock>('/api/search/semanticSearchBlock', params, { timeoutMs: 15000 });
+    return client.requestRead<IResFullTextSearchBlock>('/api/search/semanticSearchBlock', params, { timeoutMs });
 }
 
 export async function querySQL(client: SiYuanClient, stmt: string): Promise<unknown[]> {

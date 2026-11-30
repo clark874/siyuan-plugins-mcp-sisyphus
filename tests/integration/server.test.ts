@@ -81,6 +81,23 @@ describe('MCP 服务集成', () => {
         expect(result.structuredContent).toEqual(expect.objectContaining({ version: '3.8.4' }));
     });
 
+    it('新会话按任务发现并通过资源或工具读取同一份工作流指南', async () => {
+        const bootstrap = await client.callTool({ name: 'system', arguments: { action: 'bootstrap' } });
+        expect(bootstrap.isError).not.toBe(true);
+        const { workflowRoutes: routes } = bootstrap.structuredContent as { workflowRoutes: Array<{ id: string; uri: string; intent: string }> };
+        expect(routes.length).toBeLessThanOrEqual(8);
+        const route = routes.find(({ intent }) => intent.includes('先查内库先例'));
+        expect(route).toMatchObject({ id: 'prior-art-gate', uri: 'siyuan://playbooks/prior-art-gate' });
+        const uri = route!.uri;
+        const resource = await client.readResource({ uri });
+        const guide = await client.callTool({ name: 'system', arguments: { action: 'bootstrap', playbook: route!.id } });
+        expect(guide.structuredContent).toMatchObject({
+            playbook: { id: route!.id, uri },
+            markdown: expect.stringContaining('search.knowledge(retrievalMode="prior_art")'),
+        });
+        expect(resource.contents[0]).toMatchObject({ uri, text: (guide.structuredContent as { markdown: string }).markdown });
+    });
+
     it('拒绝多余参数并在成功时回显收到的参数名', async () => {
         const result = await client.callTool({ name: 'system', arguments: { action: 'get-version' } });
         expect(result.structuredContent).toMatchObject({ version: '3.8.4', receivedParams: ['action'] });

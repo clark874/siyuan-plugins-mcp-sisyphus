@@ -28,7 +28,7 @@ import {
     USER_RULES_VIRTUAL_PATH,
     type ToolCategory,
 } from './config';
-import { hashWriteState, parseWriteHashCredential } from './write-safety-hash';
+import { hashWriteState, parseWriteHashCredential, VERIFIED_WRITE_STATE_HASH } from './write-safety-hash';
 import {
     WritePreflightLeasePool,
     type WritePreflightLease,
@@ -59,6 +59,7 @@ export interface WriteSafetyExecution {
 
 interface StateProbe {
     hash: string;
+    targetHash?: string;
     targetIds: string[];
     summary: Record<string, unknown>;
 }
@@ -249,9 +250,14 @@ export class WriteSafetyCoordinator {
             return fromSafetyError(error);
         }
 
+        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress');
+        const safeArgs = stripSafetyFields(args);
+        const executionArgs = verifiesExecutionPlan && before
+            ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash }
+            : safeArgs;
         let result: ToolResult;
         try {
-            result = await withAutomationWriteGuard(client, permMgr, () => execution.execute(stripSafetyFields(args)));
+            result = await withAutomationWriteGuard(client, permMgr, () => execution.execute(executionArgs));
         } catch (error) {
             await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error);
             if (activeLease) this.preflightLeases.consume(activeLease);
@@ -263,7 +269,9 @@ export class WriteSafetyCoordinator {
 
         if (result.isError) {
             const errorType = readHandlerErrorType(result);
-            if (['permission_denied', 'validation_error', 'invalid_arguments', 'action_disabled'].includes(errorType)) {
+            if (['permission_denied', 'validation_error', 'invalid_arguments', 'action_disabled'].includes(errorType)
+                || (verifiesExecutionPlan && errorType === 'state_changed')) {
+                if (activeLease && errorType === 'state_changed') this.preflightLeases.consume(activeLease);
                 try {
                     await this.ledger.record({
                         requestId,
@@ -457,7 +465,10 @@ async function probeCurrentState(
     const probe = await probeCurrentStateWithoutAutomation(client, permMgr, category, action, args, policy);
     if (['av', 'block', 'document', 'fs', 'project', 'tag', 'search'].includes(category)) {
         const automations = await readAutomationStateHash(client);
-        if (automations !== undefined) probe.hash = hashWriteState({ target: probe.hash, automations });
+        if (automations !== undefined) {
+            probe.targetHash = probe.hash;
+            probe.hash = hashWriteState({ target: probe.hash, automations });
+        }
     }
     return probe;
 }
@@ -502,6 +513,12 @@ async function probeCurrentStateWithoutAutomation(
     } else if (category === 'project' && action === 'sync_mindmap') {
         const { readProjectMindmapWriteState } = await import('../tools/project');
         return readProjectMindmapWriteState(client, permMgr, args);
+    } else if (category === 'project' && action === 'advance_projection') {
+        const { readProjectProjectionWriteState } = await import('../tools/project');
+        return readProjectProjectionWriteState(client, permMgr, args);
+    } else if (category === 'project' && action === 'archive_progress') {
+        const { readProjectArchiveWriteState } = await import('../tools/project');
+        return readProjectArchiveWriteState(client, permMgr, args);
     } else if (category === 'block' && action === 'set_attrs') {
         const items = Array.isArray(args.items)
             ? args.items.filter(isRecord).map((item) => ({
@@ -1111,7 +1128,10 @@ function fromSafetyError(error: unknown): ToolResult {
     const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
         ? String((error as { code: string }).code)
         : 'write_safety_failed';
-    const details = isRecord(error) && Array.isArray(error.diagnostics) ? { diagnostics: error.diagnostics } : {};
+    const details = isRecord(error) ? {
+        ...(Array.isArray(error.diagnostics) ? { diagnostics: error.diagnostics } : {}),
+        ...(Array.isArray(error.blockingDiagnostics) ? { blockingDiagnostics: error.blockingDiagnostics } : {}),
+    } : {};
     return writeSafetyFailure(code, error instanceof Error ? error.message : String(error), details);
 }
 

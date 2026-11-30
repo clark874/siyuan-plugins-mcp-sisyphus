@@ -90,6 +90,20 @@ function maskSqlLiteralsAndComments(stmt: string): string {
     return result;
 }
 
+/** 只在实际表名和原子类型筛选出现时提供用途相同的操作建议。 */
+export function sqlSearchHint(stmt: string): 'atoms' | 'refs' | undefined {
+    const masked = maskSqlLiteralsAndComments(stmt);
+    if (/\b(?:from|join)\s+attributes\b/i.test(masked)) {
+        for (const match of masked.matchAll(/\bname\s*=/gi)) {
+            if (/^\s*'custom-atom-type'/i.test(stmt.slice(match.index! + match[0].length))) return 'atoms';
+        }
+    }
+    if (!/\b(?:from|join)\s+refs\b/i.test(masked)) return undefined;
+    return /\bdef_block_id\b/i.test(masked) &&
+        (/\bnot\s+exists\b/i.test(masked) || (/\bleft\s+join\s+blocks\b/i.test(masked) && /\b(?:id|def_block_id)\s+is\s+null\b/i.test(masked)))
+        ? 'refs' : undefined;
+}
+
 function skipWhitespace(value: string, index: number): number {
     while (index < value.length && /\s/.test(value[index])) index += 1;
     return index;

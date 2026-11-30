@@ -4,6 +4,7 @@ import { keywordSearchWithFallback, possibleDuplicateIds, searchCoverage, textDu
 import { redactText } from '../../shared/text-security';
 import { normalizeAnchorToken } from '../../core/attribute-governance';
 import { readKnowledgeRelations, readKnowledgeSupersessions } from '../../core/knowledge-relations';
+import { workflowRecommendation } from '../../core/playbooks';
 import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
 import { callOfficialMcpTool } from '../../core/official-mcp-bridge';
 import { readProjectKnowledgeCatalog } from '../project/knowledge-catalog';
@@ -26,6 +27,7 @@ import {
     SearchFulltextSchema,
     SearchGetBacklinksSchema,
     SearchListInvalidRefsSchema,
+    SearchListAtomsSchema,
     SearchLintSchema,
     SearchKnowledgeSchema,
     SearchSemanticSchema,
@@ -45,8 +47,9 @@ import {
     hasRestrictedNotebookPermissions,
     isPermissionRelatedApiError,
 } from './permission-filter';
-import { assertReadOnlySql, getBacklinksWithDiagnostics } from './sql-builder';
+import { assertReadOnlySql, getBacklinksWithDiagnostics, sqlSearchHint } from './sql-builder';
 import { lintKnowledgeScope } from './lint';
+import { atomProjectCondition, excludedNotebookCondition, listAtoms } from './atom-metadata';
 
 const SEARCH_TOOL_NAME = 'search';
 
@@ -150,6 +153,7 @@ type AnchorMatch = {
 };
 
 type AnchorTrustMetadata = {
+    atomType?: string;
     verificationStatus?: string;
     verificationEvidence?: string;
     sourceMetadata?: Record<string, string>;
@@ -162,14 +166,20 @@ const TRUST_ATTRIBUTE_NAMES = new Set([
     'custom-source-checked',
 ]);
 
-function namespaceRowInRequestedScope(row: AnchorNamespaceRow, parsed: SearchKnowledgeArgs): boolean {
+function knowledgePathInRequestedScope(row: AnchorNamespaceRow, parsed: SearchKnowledgeArgs): boolean {
     const box = readStringField(row, 'box');
     if (parsed.notebooks?.length && !parsed.notebooks.includes(box)) return false;
     const path = readStringField(row, 'path');
     if (parsed.paths?.length && !parsed.paths.some((prefix) => {
         const value = prefix.startsWith('/') ? path : `${box}${path}`;
-        return value === prefix || value.startsWith(`${prefix.replace(/\/$/, '')}/`);
+        const parent = prefix.replace(/\/$/, '');
+        return value === prefix || value === `${parent}.sy` || value.startsWith(`${parent}/`);
     })) return false;
+    return true;
+}
+
+function namespaceRowInRequestedScope(row: AnchorNamespaceRow, parsed: SearchKnowledgeArgs): boolean {
+    if (!knowledgePathInRequestedScope(row, parsed)) return false;
     if (parsed.types && Object.keys(parsed.types).length > 0) {
         const type = readStringField(row, 'type');
         const normalizedType = Object.keys(resolveTypeRecord({ [type]: true }))[0] ?? type;
@@ -191,7 +201,8 @@ async function loadReadableAnchorNamespace(
     const rawRows = await searchApi.querySQL(client, [
         '/* namespace_probe */ SELECT id, root_id, box, path, hpath, type, subtype, name, alias, updated',
         'FROM blocks',
-        "WHERE COALESCE(name, '') != '' OR COALESCE(alias, '') != ''",
+        "WHERE (COALESCE(name, '') != '' OR COALESCE(alias, '') != '')",
+        ...(parsed.projectId ? [`AND ${atomProjectCondition(parsed.projectId, 'blocks.id')}`, excludedNotebookCondition(permMgr, 'box')] : []),
         'LIMIT 10000',
     ].join(' '));
     const filtered = await filterItemsByPermission(client, rawRows, permMgr);
@@ -253,7 +264,7 @@ async function loadAnchorTrustMetadata(
     const rows = await searchApi.querySQL(client, [
         '/* namespace_trust_metadata */ SELECT block_id, name, value FROM attributes',
         `WHERE block_id IN (${sqlStringList(ids)})`,
-        `AND (name = 'custom-verification-status' OR name LIKE 'custom-source-%'${includeEvidence ? " OR name = 'custom-verification-evidence'" : ''}) LIMIT 10000`,
+        `AND (name = 'custom-verification-status' OR name LIKE 'custom-source-%'${includeEvidence ? " OR name IN ('custom-verification-evidence','custom-atom-type')" : ''}) LIMIT 10000`,
     ].join(' '));
     const result = new Map<string, AnchorTrustMetadata>();
     for (const row of rows) {
@@ -262,12 +273,14 @@ async function loadAnchorTrustMetadata(
         const id = readStringField(typed, 'block_id');
         const name = readStringField(typed, 'name');
         const rawValue = readStringField(typed, 'value');
-        if (!id || (!TRUST_ATTRIBUTE_NAMES.has(name) && !(includeEvidence && name === 'custom-verification-evidence'))) continue;
+        if (!id || (!TRUST_ATTRIBUTE_NAMES.has(name) && !(includeEvidence && ['custom-verification-evidence', 'custom-atom-type'].includes(name)))) continue;
         const current = result.get(id) ?? {};
         if (name === 'custom-verification-status') {
             current.verificationStatus = rawValue;
         } else if (name === 'custom-verification-evidence') {
             current.verificationEvidence = redactText(rawValue).content;
+        } else if (name === 'custom-atom-type') {
+            current.atomType = rawValue;
         } else {
             current.sourceMetadata = { ...current.sourceMetadata, [name]: redactText(rawValue).content };
         }
@@ -499,6 +512,9 @@ async function checkAnchors(
 }
 
 const LEXICAL_PROBE_PAGE_SIZE = 8;
+const PRIOR_ART_PROJECT_PATH_LIMIT = 100;
+type SearchClient = Parameters<ToolActionHandler>[0]['client'];
+type SearchPermissions = Parameters<ToolActionHandler>[0]['permMgr'];
 
 async function knowledgeRelationProjection(
     client: Parameters<ToolActionHandler>[0]['client'],
@@ -515,6 +531,112 @@ async function knowledgeRelationProjection(
             ? { supersededBy: supersessions.value.byBlockId, supersessionWindow: { hasMore: supersessions.value.hasMore } }
             : { supersessionWindow: { status: 'unavailable' } }),
         ...(includeRelations ? { knowledgeRelations: relations.status === 'fulfilled' ? relations.value : { status: 'unavailable' } } : {}),
+    };
+}
+
+async function projectPathsForPriorArt(client: SearchClient, permMgr: SearchPermissions, args: SearchKnowledgeArgs) {
+    if (!args.projectId) return undefined;
+    await permMgr.reload();
+    const scopePaths = (args.paths ?? []).map(prefix => {
+        const parent = prefix.replace(/\/$/, '');
+        const column = prefix.startsWith('/') ? 'b.path' : '(b.box || b.path)';
+        return `(${column} IN (${sqlStringList([prefix, `${parent}.sy`])})
+            OR instr(${column}, '${escapeSqlString(parent)}/')=1)`;
+    });
+    const rows = await searchApi.querySQL(client, `
+        /* prior_art_project_paths */ SELECT DISTINCT b.box,b.path FROM attributes project JOIN blocks b ON b.id=project.block_id
+        WHERE project.name IN ('custom-source-project-id','custom-knowledge-project-id') AND project.value='${escapeSqlString(args.projectId)}'
+        AND ${atomProjectCondition(args.projectId, 'b.id')} ${excludedNotebookCondition(permMgr, 'b.box')}
+        ${args.notebooks?.length ? `AND b.box IN (${sqlStringList(args.notebooks)})` : ''}
+        ${scopePaths.length ? `AND (${scopePaths.join(' OR ')})` : ''}
+        ORDER BY b.box,b.path LIMIT ${PRIOR_ART_PROJECT_PATH_LIMIT + 1}
+    `) as AnchorNamespaceRow[];
+    return {
+        paths: rows.slice(0, PRIOR_ART_PROJECT_PATH_LIMIT)
+            .filter(row => row?.box && row.path && permMgr.canRead(String(row.box)) && knowledgePathInRequestedScope(row, args))
+            .map(row => `${row.box}${row.path}`),
+        hasMore: rows.length > PRIOR_ART_PROJECT_PATH_LIMIT,
+    };
+}
+
+const priorWarningTypes = new Set(['warning', 'constraint', 'boundary']);
+
+function hasVerifiedPriorEvidence(metadata?: AnchorTrustMetadata): boolean {
+    return Boolean(metadata?.verificationEvidence?.trim() && ['execution-verified', 'evidence-verified'].includes(metadata.verificationStatus ?? ''));
+}
+
+function isRecordedPriorGuard(metadata?: AnchorTrustMetadata): boolean {
+    return metadata?.verificationStatus === 'source-checked' || hasVerifiedPriorEvidence(metadata);
+}
+
+function priorArtSummary(row: AnchorNamespaceRow, viaRelation?: Array<{ fromId: string; relationBlockId: string }>) {
+    return {
+        id: readStringField(row, 'id'),
+        rootId: readStringField(row, 'rootId', 'root_id'),
+        hpath: readStringField(row, 'hpath'),
+        name: readStringField(row, 'name'),
+        atomType: row.atomType,
+        verificationStatus: row.verificationStatus,
+        preview: redactText(readStringField(row, 'content')).content.slice(0, 180),
+        ...(viaRelation?.length ? { viaRelation } : {}),
+    };
+}
+
+async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, args: SearchKnowledgeArgs,
+    matches: AnchorNamespaceRow[], trust: Map<string, AnchorTrustMetadata>, precedents: AnchorNamespaceRow[], pageSize: number) {
+    const recorded = matches.flatMap(row => {
+        const metadata = trust.get(readStringField(row, 'id'));
+        return isRecordedPriorGuard(metadata) ? [{ ...row, ...metadata }] : [];
+    });
+    const guards = new Map(recorded.filter(row => priorWarningTypes.has(row.atomType ?? '')).map(row => [readStringField(row, 'id'), row]));
+    const decisions = recorded.filter(row => row.atomType === 'decision');
+    const sourceIds = new Set(recorded.map(row => readStringField(row, 'id')));
+    const linked = new Map<string, Array<{ fromId: string; relationBlockId: string }>>();
+    let relationWindow: { status: 'read' | 'unavailable'; hasMore?: boolean; hasUnresolvedLegacy?: boolean } = { status: 'read', hasMore: false };
+    try {
+        const result = await readKnowledgeRelations(client, permMgr, [...sourceIds], 'constrained-by');
+        relationWindow = { status: 'read', hasMore: result.hasMore, hasUnresolvedLegacy: result.hasUnresolvedLegacy };
+        const links = result.edges.filter(edge => edge.kind === 'constrained-by' && sourceIds.has(edge.fromId));
+        const ids = [...new Set(links.map(edge => edge.toId))];
+        if (ids.length) {
+            const blocks = await searchApi.querySQL(client, `
+                /* prior_art_guard_targets */ SELECT id, root_id, box, path, hpath, name, substr(content,1,180) AS content
+                FROM blocks WHERE id IN (${sqlStringList(ids)}) LIMIT ${ids.length}
+            `) as AnchorNamespaceRow[];
+            const readable = blocks.filter(row => row?.box && ids.includes(readStringField(row, 'id'))
+                && permMgr.canRead(String(row.box)) && knowledgePathInRequestedScope(row, args));
+            const guardTrust = await loadAnchorTrustMetadata(client, readable.map(row => readStringField(row, 'id')), true);
+            for (const row of readable) {
+                const id = readStringField(row, 'id');
+                const metadata = guardTrust.get(id);
+                if (!priorWarningTypes.has(metadata?.atomType ?? '') || !isRecordedPriorGuard(metadata)) continue;
+                if (!guards.has(id)) guards.set(id, { ...row, ...metadata });
+                linked.set(id, links.filter(edge => edge.toId === id).map(({ fromId, relationBlockId }) => ({ fromId, relationBlockId })));
+            }
+        }
+    } catch {
+        relationWindow = { status: 'unavailable' };
+    }
+    const verifiedPrecedents = precedents.filter(row => row.atomType !== 'decision' && !priorWarningTypes.has(String(row.atomType ?? '')));
+    const precedentPage = verifiedPrecedents.slice(0, pageSize);
+    const supersessionIds = [...guards.keys(), ...[...decisions, ...precedentPage].map(row => readStringField(row, 'id'))];
+    const supersessions = await readKnowledgeSupersessions(client, permMgr, supersessionIds).catch(() => undefined);
+    const superseded = supersessions?.byBlockId ?? {};
+    const warnings = [...guards.entries()].filter(([id]) => !superseded[id]?.length)
+        .map(([id, row]) => priorArtSummary(row, linked.get(id)));
+    const activeDecisions = decisions.filter(row => !superseded[readStringField(row, 'id')]?.length)
+        .map(row => priorArtSummary(row));
+    return {
+        precedents: precedentPage.map(row => {
+            const supersededBy = superseded[readStringField(row, 'id')];
+            return { ...priorArtSummary(row), ...(supersededBy?.length ? { supersededBy } : {}) };
+        }),
+        warnings: warnings.slice(0, pageSize),
+        decisions: activeDecisions.slice(0, pageSize),
+        groupTruncated: { precedents: verifiedPrecedents.length > pageSize, warnings: warnings.length > pageSize, decisions: activeDecisions.length > pageSize },
+        relationWindow,
+        supersessionWindow: supersessions ? { status: 'read', hasMore: supersessions.hasMore } : { status: 'unavailable' },
+        decisionBasis: '裁决候选须回读原块，确认其稿件、排除条件与适用范围。',
     };
 }
 
@@ -586,6 +708,7 @@ async function knowledgeSearch(
     const pageSize = parsed.pageSize ?? 10;
     const priorArt = parsed.retrievalMode === 'prior_art';
     const hybrid = priorArt || parsed.retrievalMode === 'hybrid';
+    if (parsed.projectId && !priorArt) throw new Error('顶层 projectId 供 prior_art 使用。目录查询请使用 catalog.projectId。');
     if (parsed.catalog) {
         if (parsed.notebooks?.length || parsed.paths?.length || parsed.activeScopes?.length || parsed.types
             || parsed.subTypes || parsed.rerank
@@ -613,6 +736,7 @@ async function knowledgeSearch(
         });
     }
     const candidateSize = parsed.candidateSize ?? Math.min(Math.max(pageSize * 3, 20), 100);
+    const projectScope = await projectPathsForPriorArt(client, permMgr, parsed);
     const namespace = parsed.namespaceMode === 'off'
         ? { exact: [], seeds: [], trust: new Map<string, AnchorTrustMetadata>(), permissionFilteredCount: 0, namespaceScanComplete: true }
         : await probeKnowledgeNamespace(client, permMgr, parsed);
@@ -663,7 +787,10 @@ async function knowledgeSearch(
     const seeds = priorArt ? [...namespace.exact, ...namespace.seeds] : namespace.seeds;
     const seedCandidates = seeds.map(item => namespaceResultItem(item, namespace.trust.get(item.id)));
     const retrievalMode = priorArt ? 'prior_art' : hybrid ? 'hybrid' : seeds.length ? 'namespace_seeded_semantic' : 'semantic_fallback';
-    const semantic = await retrieveKnowledgeCandidates(client, permMgr, parsed, candidateSize);
+    const semantic = projectScope && !projectScope.paths.length ? {
+        blocks: [], matchedBlockCount: 0,
+        metadata: { retrievalDiagnostics: { reason: 'no_readable_project_paths' }, channelCandidateCounts: { semantic: 0, keyword: 0 } },
+    } : await retrieveKnowledgeCandidates(client, permMgr, projectScope ? { ...parsed, paths: projectScope.paths } : parsed, candidateSize);
     const filteredSemantic = filterFullTextSearchResultByPermission(semantic, permMgr) as unknown as Record<string, unknown>;
     const semanticBlocks = Array.isArray(filteredSemantic.blocks)
         ? filteredSemantic.blocks.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
@@ -674,6 +801,8 @@ async function knowledgeSearch(
         : 0;
     if (semanticIds.length === 0 && !priorArt) {
         const seedData = seedCandidates.slice(0, pageSize);
+        const semanticTimedOut = 'semantic' in semantic.metadata.retrievalDiagnostics
+            && semantic.metadata.retrievalDiagnostics.semantic === 'timeout_degraded';
         return createJsonResult({
             query: parsed.query,
             retrievalMode,
@@ -694,7 +823,8 @@ async function knowledgeSearch(
             permissionFilteredCount: permissionFilteredCount + namespace.permissionFilteredCount,
             dataEgress: true,
             externalCost: true,
-            hint: seedData.length > 0
+            hint: semanticTimedOut ? '向量召回超时。仅返回本次可读的命名锚点和关键词结果。'
+                : seedData.length > 0
                 ? 'Semantic discovery produced no readable candidates; only deterministic namespace seeds are shown.'
                 : 'Semantic discovery produced no readable candidates. Verify the embedding index and broaden the query or scope.',
         });
@@ -719,14 +849,15 @@ async function knowledgeSearch(
         client,
         `SELECT id, root_id, box, path, hpath, type, subtype, name, alias, content, markdown,
             EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=blocks.id AND a.name='custom-verification-status') AS governed
-            FROM blocks WHERE id IN (${sqlStringList(allBlockIds)}) LIMIT 500`,
+            FROM blocks WHERE id IN (${sqlStringList(allBlockIds)})
+            ${parsed.projectId ? `AND ${atomProjectCondition(parsed.projectId, 'blocks.id')}` : ''} LIMIT 500`,
     ) : [];
     const blockRowsPermission = await filterItemsByPermission(client, blockRowsRaw, permMgr);
     const blockRows = blockRowsPermission.items.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
     const blockById = new Map(blockRows.map((row) => [readStringField(row, 'id'), row]));
     for (const semanticBlock of semanticBlocks) {
         const id = readStringField(semanticBlock, 'id');
-        if (!blockById.has(id)) blockById.set(id, semanticBlock);
+        if (!parsed.projectId && !blockById.has(id)) blockById.set(id, semanticBlock);
     }
 
     type AccumulatedCandidate = {
@@ -738,6 +869,7 @@ async function knowledgeSearch(
     const accumulated = new Map<string, AccumulatedCandidate>();
     semanticBlocks.forEach((semanticBlock, index) => {
         const sourceId = readStringField(semanticBlock, 'id');
+        if (projectScope && !projectScope.paths.includes(`${readStringField(semanticBlock, 'box', 'notebook')}${readStringField(semanticBlock, 'path')}`)) return;
         const sourceMeta = blockById.get(sourceId) ?? semanticBlock;
         const sourceHasName = readStringField(sourceMeta, 'name').trim().length > 0;
         const rawTargets = sourceHasName
@@ -832,8 +964,7 @@ async function knowledgeSearch(
     const trust = priorArt ? await loadAnchorTrustMetadata(client, [...seenIds], true) : undefined;
     const eligible = trust ? uniqueCandidates.flatMap(item => {
         const metadata = trust.get(readStringField(item, 'id'));
-        return metadata?.verificationEvidence?.trim() && ['execution-verified', 'evidence-verified'].includes(metadata.verificationStatus ?? '')
-            ? [{ ...item, ...metadata }] : [];
+        return hasVerifiedPriorEvidence(metadata) ? [{ ...item, ...metadata }] : [];
     }) : uniqueCandidates;
     const verifiedContent = new Map(blockRows.filter(row => !row.governed)
         .map(row => [readStringField(row, 'id'), readStringField(row, 'content')]));
@@ -849,7 +980,12 @@ async function knowledgeSearch(
         } catch { contextStatus = { status: 'unavailable' }; }
     }
     const rerankStatus = parsed.rerank ? await rerankKnowledgeCandidates(client, permMgr, parsed.query, candidates) : undefined;
+    if (priorArt) {
+        const verificationPriority = (row: AnchorNamespaceRow) => row.verificationStatus === 'evidence-verified' ? 1 : 0;
+        candidates.sort((left, right) => verificationPriority(right) - verificationPriority(left));
+    }
     const data = candidates.slice(0, pageSize).map((item, index) => ({ ...item, deduplicatedRank: index + 1 }));
+    const priorArtGroups = trust ? await groupPriorArt(client, permMgr, parsed, uniqueCandidates, trust, candidates, pageSize) : undefined;
     return createJsonResult({
         query: parsed.query,
         retrievalMode,
@@ -866,8 +1002,12 @@ async function knowledgeSearch(
             recordedVerifiedCandidates: eligible.length,
             evidenceBasis: '已登记的核验状态及凭据，使用前须回读凭据和原块。',
             excludedUnverified: uniqueCandidates.length - eligible.length,
-            scope: { notebooks: parsed.notebooks, paths: parsed.paths },
+            scope: {
+                projectId: parsed.projectId, notebooks: parsed.notebooks, paths: parsed.paths,
+                ...(projectScope ? { searchedProjectPathCount: projectScope.paths.length, projectPathWindowTruncated: projectScope.hasMore } : {}),
+            },
             noveltyEstablished: false,
+            ...priorArtGroups,
         } } : {}),
         ...await knowledgeRelationProjection(client, permMgr, parsed.includeRelations, data.map((item) => readStringField(item, 'id'))),
         semanticCandidateCount: semantic.metadata.channelCandidateCounts.semantic,
@@ -878,8 +1018,8 @@ async function knowledgeSearch(
         showing: data.length,
         truncated: candidates.length > data.length,
         permissionFilteredCount: permissionFilteredCount + blockRowsPermission.removedCount + namespace.permissionFilteredCount,
-        dataEgress: true,
-        externalCost: true,
+        dataEgress: !projectScope || projectScope.paths.length > 0,
+        externalCost: !projectScope || projectScope.paths.length > 0,
         retrievalProtocol: hybrid
             ? ['namespace_probe', 'keyword_recall', 'semantic_discovery', 'reciprocal_rank_fusion', 'reference_collapse']
             : namespace.seeds.length > 0
@@ -1021,6 +1161,7 @@ function createSqlQueryResult(
     maxRows: number,
     resolvedArgs?: Record<string, unknown>,
     kernelMeta?: { kernelLimit?: number; kernelTruncated: boolean },
+    searchHint?: ReturnType<typeof sqlSearchHint>,
 ): ToolResult {
     const locallyTruncated = applyTruncation(rows, maxRows, 'Add LIMIT and OFFSET to your SQL for pagination, or increase maxRows up to 1000.');
     const total = rows.length;
@@ -1049,6 +1190,10 @@ function createSqlQueryResult(
             permissionScope: 'all_notebooks_readable',
         } : {}),
         ...(resolvedArgs ? { resolvedArgs } : {}),
+        ...(searchHint ? {
+            recommendedPlaybook: workflowRecommendation('kb-health-audit'),
+            nextCall: { tool: 'search', action: searchHint === 'atoms' ? 'list_atoms' : 'list_invalid_refs' },
+        } : {}),
     });
 }
 
@@ -1144,6 +1289,7 @@ export const SEARCH_ACTION_HANDLERS: Record<SearchAction, ToolActionHandler> = {
         const parsed = SearchCheckAnchorSchema.parse(rawArgs);
         return checkAnchors(client, permMgr, parsed);
     },
+    list_atoms: async ({ client, permMgr, rawArgs }) => listAtoms(client, permMgr, SearchListAtomsSchema.parse(rawArgs)),
     lint: async ({ client, permMgr, rawArgs }) => lintKnowledgeScope(client, permMgr, SearchLintSchema.parse(rawArgs)),
     sql_schema: async ({ client, rawArgs }) => {
         SearchSqlSchemaSchema.parse(rawArgs);
@@ -1177,7 +1323,7 @@ export const SEARCH_ACTION_HANDLERS: Record<SearchAction, ToolActionHandler> = {
         const resolvedArgs = parsed.sql !== undefined
             ? buildResolvedArgs({ stmt }).resolvedArgs
             : undefined;
-        return createSqlQueryResult(filtered.items, filtered, parsed.maxRows ?? 200, resolvedArgs, result);
+        return createSqlQueryResult(filtered.items, filtered, parsed.maxRows ?? 200, resolvedArgs, result, sqlSearchHint(stmt ?? ''));
     },
     get_backlinks: async ({ client, permMgr, rawArgs }) => {
         const parsed = SearchGetBacklinksSchema.parse(rawArgs);

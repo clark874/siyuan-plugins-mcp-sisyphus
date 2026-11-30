@@ -69,6 +69,20 @@ function fixture() {
 }
 
 describe('项目原生导图', () => {
+    it('仅允许显式列出的滞后工作线，并在分支显示标记', async () => {
+        const f = fixture();
+        const lagging = { code: 'workstream_state_lagging', severity: 'warning', blockId: sourceId, workstream: '旧线', message: '旧线投影落后' };
+        const snapshot = { ...f.snapshot, diagnostics: [lagging], projections: { ...f.snapshot.projections,
+            workstreams: [{ id: sourceId, content: '旧工作状态', workstream: '旧线' }] } };
+        const permMgr = createMockPermissionManager();
+        await expect(readMindmapPlan(f.client, permMgr, snapshot)).rejects.toMatchObject({ blockingDiagnostics: [lagging] });
+        const plan = await readMindmapPlan(f.client, permMgr, snapshot, undefined, ['旧线']);
+        expect(plan.staleWorkstreams).toEqual(['旧线']);
+        expect(plan.desired).toContainEqual(expect.objectContaining({ key: `workstream:${sourceId}`, label: '⚠ 投影滞后｜旧线｜旧工作状态' }));
+        await expect(readMindmapPlan(f.client, permMgr, { ...snapshot, diagnostics: [...snapshot.diagnostics, { code: 'project_state_lagging', severity: 'warning', message: '项目状态滞后' }] }, undefined, ['旧线']))
+            .rejects.toMatchObject({ blockingDiagnostics: [expect.objectContaining({ code: 'project_state_lagging' })] });
+    });
+
     it('普通关系记录不占用知识原子的展示窗口', () => {
         const snapshot = fixture().snapshot;
         const knowledgeProducts = [

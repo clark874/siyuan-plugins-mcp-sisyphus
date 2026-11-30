@@ -15,6 +15,7 @@ import {
     isKnownToolCategory,
 } from './help';
 import { renderChangelogResource } from './changelog';
+import { PLAYBOOK_IDS, PLAYBOOK_RESOURCE_TEMPLATE_URI, readWorkflowPlaybook } from './playbooks';
 import {
     AV_VARIANTS,
     BLOCK_VARIANTS,
@@ -519,6 +520,13 @@ export function listHelpResourceTemplates() {
             mimeType: MIME_TYPE,
         },
         {
+            uriTemplate: PLAYBOOK_RESOURCE_TEMPLATE_URI,
+            name: 'siyuan-workflow-playbook',
+            title: '思源任务指南',
+            description: '按 system.bootstrap 返回的任务标识读取单份指南。',
+            mimeType: MIME_TYPE,
+        },
+        {
             uriTemplate: SKILL_RESOURCE_TEMPLATE_URI,
             name: 'siyuan-mcp-skill',
             title: 'SiYuan MCP Scenario Skill',
@@ -573,6 +581,11 @@ export function readHelpResource(uri: string, userRulesText = '') {
             mimeType: MIME_TYPE,
             text: skill.text,
         };
+    }
+
+    if (parsed.hostname === 'playbooks') {
+        const playbook = PLAYBOOK_IDS.find((id) => parsed.pathname === `/${id}`);
+        return playbook ? { uri, mimeType: MIME_TYPE, text: readWorkflowPlaybook(playbook) } : null;
     }
 
     if (parsed.hostname !== 'help') return null;

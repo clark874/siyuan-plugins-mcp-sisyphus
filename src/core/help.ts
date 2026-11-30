@@ -16,6 +16,7 @@ import {
     type ToolCategory,
 } from './config';
 import { CHANGELOG_RESOURCE_URI } from './changelog';
+import { ATOM_WRITE_ATTRIBUTES, formatKnowledgeRelationHelp } from './knowledge-write-contract';
 
 export const FS_GUIDANCE = [
     'Use human-readable workspace paths such as /Notebook/Folder/Doc.',
@@ -84,8 +85,8 @@ export const PROVENANCE_GUIDANCE = [
 ];
 
 export const FS_ACTION_HINTS: Partial<Record<FsAction, string>> = {
-    write_atoms: '一个原子对应一个正文段落。预检返回 plannedIds、existingIds、failed 和 identityBasis。续接保留 batchId 和条目身份。全部提供不同的 itemKey 时可重排。未提供 itemKey 时保留原清单及次序。默认全部通过后一次追加。bestEffort 跳过预检失败项，身份冲突时停止。',
-    link_knowledge: '需要可写的既有目标文档与两个可读的知识原子。用证据说明关系方向与边界，系统建立真实端点引用并回读。',
+    write_atoms: `一个原子对应一个正文段落。续接保留 batchId 和条目身份；全部提供不同的 itemKey 时可重排，全部省略时保留原清单及次序。默认全部通过后一次追加；bestEffort 跳过预检失败项，身份冲突时停止。预检返回 plannedIds、existingIds、failed 和 identityBasis。attrs 允许 ${ATOM_WRITE_ATTRIBUTES.join('、')}。写入 evidence-verified 时须提供 custom-knowledge-project-id、custom-verification-evidence 和条目的 artifactDigests，服务端独立核对已登记项目文本产物的 SHA-256。摘要证明当次核对的产物版本，主张仍须回读证据。`,
+    link_knowledge: `需要可写的既有目标文档与可读原子。单条提供 fromId、toId、kind 和 evidence；多条改用 links 数组，均通过预检后一次追加。每条说明关系方向与适用边界，提交后回读真实端点引用。允许组合：${formatKnowledgeRelationHelp()}。`,
     search: '别名 search_markdown。按路径搜索原始 Markdown，不触发导出；matchScope 默认 line，block 可在块内跨行，document 仅用于单文档。查思源全文索引用 search.fulltext，按自然问题探索用 search.knowledge。',
     read: 'Returns complete display-block windows with outline and continuation metadata.',
     write: 'Creates a missing document; overwrite of existing content requires strict state validation.',
@@ -133,15 +134,18 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
-    snapshot: 'Returns bounded project, workstream, session, and event recovery state.',
-    sync_mindmap: '原生导图兼容思源 3.8.6；display 配置要求 3.8.8。以预检返回的节点 key 设置标题、连线、样式、关系、概要与锁定，自动同步保留配置。',
+    snapshot: '恢复项目时用 working_set，workstreams 按准确工作线裁剪状态与事件；full 仍提供有界原文。',
+    sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
+    advance_projection: '用已登记的最新事件推进指定投影。workstream=project 指项目状态；分别更新工作线和项目状态。按严格预检与凭据提交。',
+    archive_progress: '按月预检并归档明确日期且已满 30 天的条目；原块 ID、正文及热区引用保留。先核对预检的 movingBlockIds。',
 };
 export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
     fulltext: '别名 search_index。查思源全文索引。多词关键词首窗为空时尝试词元 OR，并说明实际词元覆盖。指定文档的 Markdown 原行匹配用 fs.search。',
     semantic: 'Returns candidates from the configured embedding index; verify source attributes before reuse.',
-    knowledge: '自然语言探索用 retrievalMode=hybrid。准备写新颖性主张时，用 retrievalMode=prior_art 按范围检查已有核验成果；回读原块和凭据，空结果不足以判定新颖性。',
+    knowledge: '自然语言探索用 hybrid，向量超时保留本地命中。立项前用 prior_art 与 projectId 核对已有成果、关联警告及裁决，回读原块和凭据，空结果不足以判定新颖性。',
+    list_atoms: '按 projectId、rootIds、atomTypes、workstream、verificationStatus 分页读取可读原子的元数据和短预览。查重和选择关系端点均可用。',
     check_anchor: '写入前用 candidates=["词元"] 和 candidateKind="name"|"alias" 检查命名碰撞，逗号拆分后最多 50 项。',
-    query_sql: 'Only SELECT is accepted; add LIMIT and keep output bounded.',
+    query_sql: '仅接受 SELECT。请用 LIMIT 限制输出。精简响应若省略查询列，将在 omittedColumns 中列出。原子清单优先用 search.list_atoms，断链检查用 search.list_invalid_refs。',
     find_replace: 'Mutates content and requires strict preflight plus exact target scope.',
     criteria_save: 'Overwrites the named saved-search criterion after strict validation.',
     criteria_remove: 'Removes one named saved-search criterion after strict validation.',

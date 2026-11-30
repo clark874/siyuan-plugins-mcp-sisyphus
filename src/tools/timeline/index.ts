@@ -1,5 +1,6 @@
 import type { TimelineAction } from '../../core/config';
 import { TIMELINE_ACTION_HINTS, TIMELINE_GUIDANCE } from '../../core/help';
+import { workflowRecommendation } from '../../core/playbooks';
 import {
     TimelineActionSchema,
     TimelineCompareNodeSchema,
@@ -50,9 +51,21 @@ const timelineTool = defineTool<TimelineAction>({
             if (parsed.scope === 'document') {
                 const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId!, 'write');
                 if (denied) return denied;
+                const result = await createTimelineNode(client, parsed);
                 return applyUiRefresh(
                     client,
-                    createJsonResult(await createTimelineNode(client, parsed)),
+                    createJsonResult({
+                        ...result,
+                        ...(!result.partialFailure && result.node.tag ? {
+                            recommendedPlaybook: workflowRecommendation('safe-doc-refactor'),
+                            nextCall: {
+                                tool: 'timeline',
+                                action: 'compare_node',
+                                args: { documentId: context.documentId, tag: result.node.tag },
+                                purpose: '文档修改完成后核验变更。',
+                            },
+                        } : {}),
+                    }),
                     [{ type: 'reloadProtyle', id: context.documentId }],
                 );
             }

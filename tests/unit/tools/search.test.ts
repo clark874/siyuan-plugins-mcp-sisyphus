@@ -121,34 +121,107 @@ describe('search tool filtering', () => {
 
     it('先行成果核对保留范围内已有证据的核验块，排除草稿和范围外的引用目标', async () => {
         const verified = { id: '20261101000000-proved1', root_id: 'inside', box: 'allowed', path: '/inside.sy', type: 'p', content: '已核验推导结论' };
+        const executed = { ...verified, id: '20261101000000-execut1', content: '已有执行记录' };
         const draft = { ...verified, id: '20261101000000-draft01', content: '新方案草稿' };
         const ref = { ...verified, id: '20261101000000-ref0001' };
         const outside = { ...verified, id: '20261101000000-cover01', path: '/outside.sy' };
+        const decision = { ...verified, id: '20261101000000-decide1', content: '经裁决排除在当前稿件之外' };
+        const warning = { ...verified, id: '20261101000000-warn001', content: '证据范围警告' };
+        const relationId = '20261101000000-link001';
+        const attr = (block: { id: string }, name: string, value: string) => ({ block_id: block.id, name, value });
         const request = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
             if (endpoint === '/api/search/semanticSearchBlock' || endpoint === '/api/search/fullTextSearchBlock') {
-                return { blocks: [draft, ref, verified], matchedBlockCount: 3, pageCount: 1 };
+                expect(body.paths).toEqual(['allowed/inside.sy']);
+                return { blocks: [draft, ref, executed, verified, decision], matchedBlockCount: 5, pageCount: 1 };
             }
             const stmt = String(body.stmt);
+            if (stmt.includes('prior_art_project_paths')) return [verified, outside];
             if (stmt.includes('SELECT block_id, def_block_id FROM refs')) return [{ block_id: ref.id, def_block_id: outside.id }];
             if (stmt.includes('namespace_trust_metadata')) return [
-                { block_id: draft.id, name: 'custom-verification-status', value: 'draft' },
-                { block_id: verified.id, name: 'custom-verification-status', value: 'evidence-verified' },
-                { block_id: verified.id, name: 'custom-verification-evidence', value: '复算记录' },
+                attr(draft, 'custom-verification-status', 'draft'),
+                attr(verified, 'custom-verification-status', 'evidence-verified'),
+                attr(verified, 'custom-verification-evidence', '复算记录'),
+                attr(executed, 'custom-verification-status', 'execution-verified'),
+                attr(executed, 'custom-verification-evidence', '执行记录'),
+                attr(decision, 'custom-atom-type', 'decision'),
+                attr(decision, 'custom-verification-status', 'source-checked'),
+                attr(warning, 'custom-atom-type', 'warning'),
+                attr(warning, 'custom-verification-status', 'source-checked'),
             ];
             if (stmt.includes('SELECT id, root_id, box, path, hpath, type, subtype, name, alias, content, markdown,') && stmt.includes('FROM blocks WHERE id IN')) {
-                return [draft, ref, verified, outside];
+                expect(stmt).toContain("scope.value='research'");
+                return [draft, ref, verified, outside, executed, decision];
             }
+            if (stmt.includes('FROM attributes anchor')) return [{
+                relation_id: relationId, relation_box: 'allowed', kind: 'constrained-by',
+                from_id: verified.id, from_box: 'allowed', from_type: 'claim',
+                to_id: warning.id, to_box: 'allowed', to_type: 'warning',
+            }];
+            if (stmt.includes('prior_art_guard_targets')) return [warning];
             return [];
         });
         const permMgr = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
         const result = parseResult(await callSearchTool(createMockClient({ request }), {
-            action: 'knowledge', retrievalMode: 'prior_art', namespaceMode: 'off', query: '核验 推导', paths: ['/inside.sy'],
+            action: 'knowledge', retrievalMode: 'prior_art', namespaceMode: 'off', query: '核验 推导', paths: ['/inside.sy'], projectId: 'research',
         }, buildDefaultToolConfig().search, permMgr as never));
         expect(result).toMatchObject({
-            retrievalMode: 'prior_art', priorArt: { recordedVerifiedCandidates: 1, excludedUnverified: 1, noveltyEstablished: false },
-            data: [{ id: verified.id, verificationStatus: 'evidence-verified', verificationEvidence: '复算记录' }],
+            retrievalMode: 'prior_art',
+            priorArt: {
+                scope: { projectId: 'research', searchedProjectPathCount: 1 },
+                recordedVerifiedCandidates: 2, excludedUnverified: 2, noveltyEstablished: false,
+                precedents: [{ id: verified.id }, { id: executed.id }],
+                warnings: [{ id: warning.id, viaRelation: [{ fromId: verified.id, relationBlockId: relationId }] }],
+                decisions: [{ id: decision.id, verificationStatus: 'source-checked' }],
+            },
+            data: [{ id: verified.id, verificationStatus: 'evidence-verified', verificationEvidence: '复算记录' }, { id: executed.id }],
         });
-        expect(result.data).toHaveLength(1);
+    });
+
+    it('按目录和原子元数据分页，只返回可读块', async () => {
+        const root = '20261101000000-root001';
+        const indexed = { id: 'record', box: 'allowed', root_id: root, project_id: 'research', name: 'origin', alias: '别名',
+            atom_type: 'method', workstream: '实验', verification_status: 'source-checked' };
+        const request = vi.fn(async (_endpoint: string, { stmt }: { stmt: string }) => {
+            expect(stmt).toContain("scope.value='research'");
+            expect(stmt).toContain(`b.root_id IN ('${root}')`);
+            expect(stmt).toContain("atom.value IN ('method')");
+            expect(stmt).toContain("workstream.value='实验'");
+            expect(stmt).toContain("verification.value='source-checked'");
+            expect(stmt).toContain("b.box NOT IN ('blocked')");
+            expect(stmt).toContain('LIMIT 2 OFFSET 1');
+            return [indexed, { ...indexed, id: 'private', box: 'blocked' }];
+        });
+        const permMgr = { reload: async () => {}, canRead: (id: string) => id === 'allowed', getAll: () => ({ blocked: 'none' }) };
+        const result = parseResult(await callSearchTool(createMockClient({ request }), {
+            action: 'list_atoms', projectId: 'research', rootIds: [root], atomTypes: ['method'], workstream: '实验',
+            verificationStatus: 'source-checked', page: 2, pageSize: 1,
+        }, buildDefaultToolConfig().search, permMgr as never));
+        expect(result).toMatchObject({ items: [{ id: 'record', rootId: root, alias: '别名', verificationStatus: 'source-checked' }],
+            page: 2, pageSize: 1, hasNextPage: false });
+    });
+
+    it('向量通道超过总时限时保留混合检索的本地候选', async () => {
+        vi.useFakeTimers();
+        const hit = { id: '20261101000000-lexical', box: 'allowed', path: '/local.sy', type: 'p', content: '本地候选' };
+        try {
+            const request = vi.fn(async (endpoint: string) => {
+                if (endpoint === '/api/search/semanticSearchBlock') {
+                    return new Promise((_, reject) => setTimeout(() => reject(new Error('后到的向量异常')), 9000));
+                }
+                if (endpoint === '/api/search/fullTextSearchBlock') return { blocks: [hit] };
+                return [];
+            });
+            const permMgr = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
+            const run = callSearchTool(createMockClient({ request }), {
+                action: 'knowledge', query: '候选', retrievalMode: 'hybrid', namespaceMode: 'off', includeRelatedDocuments: false,
+            }, buildDefaultToolConfig().search, permMgr as never);
+            await vi.advanceTimersByTimeAsync(7000);
+            expect(parseResult(await run)).toMatchObject({
+                data: [{ id: hit.id, retrievalSources: ['keyword'] }],
+                partial: true, retrieval: { semantic: 'timeout_degraded', timeoutMs: 7000 },
+            });
+            await vi.advanceTimersByTimeAsync(2000);
+        } finally { vi.useRealTimers(); }
     });
 
     it('routes semantic search through the native embedding endpoint and permission filter', async () => {
@@ -1148,15 +1221,17 @@ describe('search tool filtering', () => {
     });
 
     it('accepts sql/query aliases and reports truncation metadata', async () => {
+        const stmt = "SELECT b.id, b.root_id, b.name, a.value AS atom_type FROM blocks b JOIN attributes a ON a.block_id=b.id AND a.name='custom-atom-type' LIMIT 60";
         const rows = Array.from({ length: 60 }, (_, index) => ({
             id: `row-${index + 1}`,
-            box: 'allowed',
-            content: `Row ${index + 1}`,
+            root_id: 'root',
+            name: `名称 ${index + 1}`,
+            atom_type: 'method',
         }));
         const client = createMockClient({
             requestReadEnvelope: async (endpoint: string, body: unknown) => {
                 expect(endpoint).toBe('/api/query/sql');
-                expect(body).toMatchObject({ stmt: 'SELECT * FROM blocks LIMIT 60' });
+                expect(body).toMatchObject({ stmt });
                 return { code: 0, msg: '', data: rows, limit: 64, truncated: true };
             },
         });
@@ -1171,7 +1246,7 @@ describe('search tool filtering', () => {
 
         const result = await callSearchTool(client, {
             action: 'query_sql',
-            sql: 'SELECT * FROM blocks LIMIT 60',
+            sql: stmt,
             maxRows: 50,
         }, buildDefaultToolConfig().search, permMgr as never);
 
@@ -1184,7 +1259,14 @@ describe('search tool filtering', () => {
         expect(parsed.kernelLimit).toBe(64);
         expect(parsed.kernelTruncated).toBe(true);
         expect(parsed.hint).toContain('default limit of 64 rows');
-        expect(parsed.resolvedArgs).toEqual({ stmt: 'SELECT * FROM blocks LIMIT 60' });
+        expect(parsed.resolvedArgs).toEqual({ stmt });
+        expect(parsed).not.toHaveProperty('omittedColumns');
+        const slimmed = parseResult(slimToolResult(result, { category: 'search', action: 'query_sql' }));
+        expect(slimmed).toMatchObject({
+            omittedColumns: ['root_id', 'name', 'atom_type'],
+            recommendedPlaybook: { id: 'kb-health-audit', uri: 'siyuan://playbooks/kb-health-audit' },
+            nextCall: { tool: 'search', action: 'list_atoms' },
+        });
     });
 
     it('adds an indexing hint when tag search returns empty for a non-empty keyword', async () => {

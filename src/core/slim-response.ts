@@ -133,6 +133,7 @@ function slimError(error: Record<string, unknown>): Record<string, unknown> {
         'message',
         'fields',
         'diagnostics',
+        'blockingDiagnostics',
         'suggestions',
         'hint',
         'notebook',
@@ -235,8 +236,8 @@ function slimObject(payload: Record<string, unknown>, ctx: SlimContext): Record<
             if (uiRefresh !== undefined) next.uiRefresh = uiRefresh;
             continue;
         }
-        if (key === 'nextWindow' && isRecord(value)) {
-            next.nextWindow = value;
+        if ((key === 'nextWindow' || key === 'nextCall') && isRecord(value)) {
+            next[key] = value;
             continue;
         }
         const describesFallbackPaging = payload.paginationMode === 'keyword_or_first_window'
@@ -264,6 +265,17 @@ export function slimToolResult(result: ToolResult, ctx: SlimContext): ToolResult
     const slimmed = Array.isArray(parsed)
         ? parsed.map((item) => (isRecord(item) ? slimGenericItem(item, undefined, ctx) : slimValue(item, undefined, ctx)))
         : (isRecord(parsed) ? slimObject(parsed, ctx) : parsed);
+
+    if (ctx.category === 'search' && ctx.action === 'query_sql' && isRecord(parsed) && isRecord(slimmed)
+        && Array.isArray(parsed.data) && Array.isArray(slimmed.data)) {
+        const rows = slimmed.data;
+        const omittedColumns = [...new Set(parsed.data.flatMap((row, index) => {
+            const returned = rows[index];
+            return isRecord(row) && isRecord(returned)
+                ? Object.keys(row).filter(column => !Object.prototype.hasOwnProperty.call(returned, column)) : [];
+        }))];
+        if (omittedColumns.length) slimmed.omittedColumns = omittedColumns;
+    }
 
     return createTextResult(result, slimmed);
 }

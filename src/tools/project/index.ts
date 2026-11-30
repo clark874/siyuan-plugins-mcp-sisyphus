@@ -3,11 +3,13 @@ import * as blockApi from '../../api/block';
 import * as searchApi from '../../api/search';
 import { loadToolConfigFromApiFileWithStatus, type CategoryToolConfig, type ProjectAction } from '../../core/config';
 import { getVersion } from '../../api/system';
-import { hashWriteState } from '../../core/write-safety-hash';
+import { hashWriteState, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
 import { KNOWLEDGE_PROTOCOL, readKnowledgeUpdateLedger } from '../../core/knowledge-update';
 import { readKnowledgeRelations } from '../../core/knowledge-relations';
 import { discoverProjectKnowledgeCatalogs } from './knowledge-catalog';
-import { executeMindmapPlan, readMindmapPlan, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
+import { executeMindmapPlan, readMindmapPlan, ProjectMindmapBlockedError, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
+import { advanceProjectProjection, archiveProjectProgress, readWorkingProjection } from './progress-write';
+import { workflowRecommendation } from '../../core/playbooks';
 import {
     listProjectSources,
     matchProjectSourceByCwd,
@@ -22,13 +24,14 @@ import {
     validateLocalAgentSession,
 } from '../../core/provenance';
 import type { PermissionManager } from '../../core/permissions';
-import { ProjectActionSchema, ProjectSnapshotSchema, ProjectSyncMindmapSchema, type ProjectMindmapDisplay } from '../../core/types';
+import { ProjectActionSchema, ProjectAdvanceProjectionSchema, ProjectArchiveProgressSchema, ProjectSnapshotSchema, ProjectSyncMindmapSchema, type ProjectMindmapDisplay } from '../../core/types';
 import { ensurePermissionForDocumentId, escapeSqlString } from '../internal/context';
 import { defineTool } from '../internal/define-tool';
 import { createJsonResult, createZodActionVariant, type ActionVariant, type ToolResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
 
 export const PROJECT_TOOL_NAME = 'project';
+export { readProjectProjectionWriteState, readProjectArchiveWriteState } from './progress-write';
 
 async function requireMindmapKernel(client: SiYuanClient, display?: ProjectMindmapDisplay): Promise<void> {
     const version = await getVersion(client);
@@ -39,17 +42,17 @@ async function requireMindmapKernel(client: SiYuanClient, display?: ProjectMindm
     }
 }
 
-async function projectMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, projectId: string, display?: ProjectMindmapDisplay) {
+async function projectMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, projectId: string, display?: ProjectMindmapDisplay, allowStaleWorkstreams?: string[]) {
     await requireMindmapKernel(client, display);
     const snapshot = await buildSnapshot(client, permMgr, { action: 'snapshot', projectId, validateSessions: false });
-    return readMindmapPlan(client, permMgr, snapshot, display);
+    return readMindmapPlan(client, permMgr, snapshot, display, allowStaleWorkstreams);
 }
 
 export async function readProjectMindmapWriteState(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>) {
     const parsed = ProjectSyncMindmapSchema.parse(args);
-    const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display);
+    const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams);
     return { hash: hashWriteState(plan), targetIds: [plan.pageId, ...(plan.previous ? [plan.previous.rootId] : [])],
-        summary: { projectId: parsed.projectId, nodeCount: plan.desired.length, existingRootId: plan.previous?.rootId || null,
+        summary: { projectId: parsed.projectId, nodeCount: plan.desired.length, existingRootId: plan.previous?.rootId || null, staleWorkstreams: plan.staleWorkstreams ?? [],
             nodes: plan.desired.map(({ key, parent, label }) => ({ key, parent, label })) } };
 }
 
@@ -78,7 +81,7 @@ export async function syncEnabledProjectMindmaps(client: SiYuanClient, permMgr: 
             });
             await indexReady;
             const snapshot = await buildSnapshot(client, permMgr, { action: 'snapshot', projectId, validateSessions: false });
-            if (!snapshot.mindmap?.rootId || snapshot.mindmap.autoSync !== true) continue;
+            if (!('mindmap' in snapshot) || !snapshot.mindmap?.rootId || snapshot.mindmap.autoSync !== true) continue;
             await requireMindmapKernel(client);
             const plan = await readMindmapPlan(client, permMgr, snapshot);
             const synced = await executeMindmapPlan(client, plan, true);
@@ -88,7 +91,8 @@ export async function syncEnabledProjectMindmaps(client: SiYuanClient, permMgr: 
             }
             results.push(synced);
         } catch (error) {
-            results.push({ projectId, status: 'pending', message: error instanceof Error ? error.message : String(error) });
+            results.push({ projectId, status: 'pending', message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof ProjectMindmapBlockedError ? { blockingDiagnostics: error.blockingDiagnostics } : {}) });
         }
     }
     return results;
@@ -114,6 +118,7 @@ type SnapshotDiagnostic = {
     status: 'ok' | 'historical_repairable' | 'invalid' | 'missing' | 'stale';
     message: string;
     blockId?: string;
+    workstream?: string;
 };
 
 const PROJECT_VERSION_FIELDS = {
@@ -551,6 +556,7 @@ async function buildSnapshot(
     const eventLimit = parsed.eventLimit ?? 10;
     const sessionLimit = parsed.sessionLimit ?? 20;
     const view = parsed.view ?? 'summary';
+    const matchesWorkstream = (workstream?: string) => !parsed.workstreams || Boolean(workstream && parsed.workstreams.includes(workstream));
 
     const projectionRowsRaw = await searchApi.querySQL(client, `SELECT b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type FROM blocks b WHERE EXISTS (SELECT 1 FROM attributes p WHERE p.block_id=b.id AND p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND EXISTS (SELECT 1 FROM attributes r WHERE r.block_id=b.id AND r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) LIMIT 100`);
     // 先按属性取得候选标识，避免 OR 相关子查询按 created 索引逐块扫描真实文库。
@@ -568,7 +574,8 @@ async function buildSnapshot(
         .map((row) => normalizeSnapshotEvent(row, allEventAttrs[row.id] || {}))
         .sort(compareSnapshotEvents);
     const knowledgeEventIds = allEventIds.filter((id) => allEventAttrs[id]?.['custom-provenance-kind'] === 'event');
-    const visibleEventRows = chronologicalEvents.slice(0, eventLimit);
+    const scopedEvents = chronologicalEvents.filter(event => matchesWorkstream(event.attributes['custom-progress-workstream']));
+    const visibleEventRows = scopedEvents.slice(0, eventLimit);
     const detailIds = await readableIds(client, permMgr, [...projectionRows.map((row) => row.id), ...visibleEventRows.map((row) => row.id)]);
     const attrsById = await batchAttrs(client, detailIds);
     const artifactIndexRow = projectionRows.find((row) => attrsById[row.id]?.['custom-progress-role'] === 'artifact-index');
@@ -693,7 +700,7 @@ async function buildSnapshot(
     }
     for (const state of projections.filter((item) => item.role === 'workstream-state')) {
         const latestId = workstreamHeads.get(state.workstream || '')?.id;
-        if (chronologyComplete && latestId && state.attributes['custom-progress-last-event-id'] !== latestId) diagnostics.push({ code: 'workstream_state_lagging', severity: 'warning', status: 'stale', blockId: state.id, message: `工作线 ${state.workstream || '未命名'} 的状态投影落后。` });
+        if (chronologyComplete && latestId && state.attributes['custom-progress-last-event-id'] !== latestId && matchesWorkstream(state.workstream)) diagnostics.push({ code: 'workstream_state_lagging', severity: 'warning', status: 'stale', blockId: state.id, workstream: state.workstream, message: `工作线 ${state.workstream || '未命名'} 的状态投影落后。` });
     }
 
     const refsByEvent = new Map<string, string[]>();
@@ -751,6 +758,11 @@ async function buildSnapshot(
         if (!resolved.exists) diagnostics.push({ code: 'artifact_missing', severity: 'warning', status: 'missing', message: `权威产物不存在：${entry.relativePath}。` });
     }
 
+    const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
+    const scopedWorkstreams = parsed.workstreams ? {
+        requested: parsed.workstreams,
+        missing: parsed.workstreams.filter(name => !workstreams.some(item => item.workstream === name)),
+    } : undefined;
     return {
         view,
         status: progressPage.length === 0 ? 'needs_initialization' : 'ready',
@@ -779,7 +791,7 @@ async function buildSnapshot(
             stageLedger: projections.find((item) => item.role === 'stage-ledger') || null,
             artifactIndex: artifactIndex || null,
             projectState: projectState || null,
-            workstreams: projections.filter((item) => item.role === 'workstream-state'),
+            workstreams,
         },
         events,
         sessions: visibleSessions,
@@ -793,7 +805,7 @@ async function buildSnapshot(
             scannedCount: allEventIds.length,
             projectHead: chronologyComplete ? eventHead(latestEvent) : null,
             workstreamHeads: chronologyComplete
-                ? [...workstreamHeads.entries()].map(([workstream, event]) => ({ workstream, ...eventHead(event) }))
+                ? [...workstreamHeads.entries()].filter(([workstream]) => matchesWorkstream(workstream)).map(([workstream, event]) => ({ workstream, ...eventHead(event) }))
                 : [],
         },
         localProbeBaseline: {
@@ -809,26 +821,29 @@ async function buildSnapshot(
             })),
         },
         pagination: {
-            events: { total: chronologicalEvents.length, totalExact: chronologyComplete, limit: eventLimit, hasMore: chronologicalEvents.length > eventLimit || !chronologyComplete },
+            events: { total: scopedEvents.length, totalExact: chronologyComplete, limit: eventLimit, hasMore: scopedEvents.length > eventLimit || !chronologyComplete },
             sessions: { total: readableSessions.length, totalExact: sessionCandidates.length < 100, limit: sessionLimit, hasMore: readableSessions.length > sessionLimit },
             artifacts: { total: artifactEntries.length, limit: 100, hasMore: artifactEntries.length > 100 },
             knowledgeProducts: { total: knowledgeProducts.length, hasMore: false },
-            workstreams: { total: projections.filter((item) => item.role === 'workstream-state').length, hasMore: false },
+            workstreams: { total: workstreams.length, hasMore: false },
             diagnostics: { total: diagnostics.length, limit: 500, hasMore: !chronologyComplete },
         },
         localPathsIncluded: artifacts.length > 0,
         localPathDisclosure: 'Only artifact-index entries are resolved; workspaceRoot and arbitrary relative paths are not returned.',
+        ...(scopedWorkstreams ? { workstreamScope: scopedWorkstreams } : {}),
     };
 }
 
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
-    createZodActionVariant('snapshot', ProjectSnapshotSchema, 'Read one bounded project snapshot; summary is the default, while full adds bounded projection and event Kramdown.'),
+    createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态；working_set 聚焦目标、工作线、近期事件和产物。'),
     createZodActionVariant('sync_mindmap', ProjectSyncMindmapSchema, '在既有项目进度页生成或增量同步原生思维导图；要求思源 3.8.6，人工修改冲突时停止。'),
+    createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件更新当前项目或工作线的状态字段、最近事件引用和事件游标。'),
+    createZodActionVariant('archive_progress', ProjectArchiveProgressSchema, '将指定月份的已满 30 天的历史进展移入归档页，保留原块标识及热区引用。'),
 ];
 
 const projectTool = defineTool<ProjectAction>({
     name: PROJECT_TOOL_NAME,
-    description: '🧭 读取项目快照与诊断，生成并增量同步项目原生思维导图。',
+    description: '🧭 读取项目快照、推进状态投影、归档历史进展及同步项目导图。',
     variants: PROJECT_VARIANTS,
     actionSchema: ProjectActionSchema,
     aggregateOptions: {
@@ -838,20 +853,34 @@ const projectTool = defineTool<ProjectAction>({
             '返回的绝对路径仅来自已登记 artifact-index，不包含 workspaceRoot，也不支持任意路径探测。',
         ],
         actionHints: {
-            snapshot: '读取有界项目快照；默认 summary，按需用 full 读取正文；只读返回修复预览，不自动写入。',
-            sync_mindmap: '先严格预检，再以返回的状态凭据和请求标识同步；首次生成后自动同步，autoSync=false 可停止后续自动同步。',
+            snapshot: '默认 summary；聚焦接续任务时用 working_set 和 workstreams，查完整材料时用 full。',
+            sync_mindmap: '先严格预检；只有 allowStaleWorkstreams 点名的滞后工作线可以带标记同步，其他阻塞须处理。',
+            advance_projection: '先登记事件，再用本动作一次推进指定投影。按工作线最新事实时间核对，不改其他投影。',
+            archive_progress: '按月份严格预检，归档有明确日期且已满 30 天的历史条目；归档页保留原块标识，热区保留索引。',
         },
     },
     handlers: {
         sync_mindmap: async ({ client, rawArgs, permMgr }) => {
             const parsed = ProjectSyncMindmapSchema.parse(rawArgs);
-            const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display);
+            const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams).catch(error => {
+                if (error instanceof ProjectMindmapBlockedError) return error;
+                throw error;
+            });
+            if (plan instanceof ProjectMindmapBlockedError) return { ...createJsonResult({ error: { code: plan.code, message: plan.message, blockingDiagnostics: plan.blockingDiagnostics } }), isError: true };
             const result = await executeMindmapPlan(client, plan, parsed.autoSync ?? true);
             // 无变化时未写笔记，外层严格协议仍执行状态回读，无须再检查和刷新整页。
             if (result.status === 'unchanged') return createJsonResult(result);
             // 回读实际正文和层级，不能仅用管理属性作为成功证据。
-            await projectMindmapPlan(client, permMgr, parsed.projectId);
+            await projectMindmapPlan(client, permMgr, parsed.projectId, undefined, parsed.allowStaleWorkstreams);
             return applyUiRefresh(client, createJsonResult(result), [{ type: 'reloadProtyle', id: plan.pageId }]);
+        },
+        advance_projection: async ({ client, rawArgs, permMgr }) => {
+            const result = await advanceProjectProjection(client, permMgr, ProjectAdvanceProjectionSchema.parse(rawArgs), (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH]);
+            return result.changed ? applyUiRefresh(client, createJsonResult(result), [{ type: 'reloadProtyle', id: result.pageId }]) : createJsonResult(result);
+        },
+        archive_progress: async ({ client, rawArgs, permMgr }) => {
+            const result = await archiveProjectProgress(client, permMgr, ProjectArchiveProgressSchema.parse(rawArgs), (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH]);
+            return result.changed ? applyUiRefresh(client, createJsonResult(result), [{ type: 'reloadProtyle', id: result.pageId }]) : createJsonResult(result);
         },
         snapshot: async ({ client, rawArgs, permMgr }) => {
             const parsed = ProjectSnapshotSchema.parse(rawArgs);
@@ -861,11 +890,36 @@ const projectTool = defineTool<ProjectAction>({
             });
             if ('denied' in result && result.denied) return result.denied as ToolResult;
             const projectId = result.project?.projectId;
+            const diagnostics = 'diagnostics' in result ? result.diagnostics : [];
+            const recommendedPlaybook = diagnostics.some(row => ['duplicate_atom_name', 'source_project_conflict', 'orphan_event_session', 'knowledge_event_invalid'].includes(row.code))
+                ? workflowRecommendation('kb-health-audit')
+                : diagnostics.some(row => ['project_state_lagging', 'workstream_state_lagging'].includes(row.code))
+                    ? workflowRecommendation('milestone-compile') : undefined;
+            if (parsed.view === 'working_set' && 'projections' in result) {
+                const overview = result.projections.projectState || result.projections.projectProfile;
+                const allWorkstreams = result.projections.workstreams;
+                const streams = allWorkstreams.slice(0, parsed.workstreams?.length ?? 10);
+                const [current, workstreams] = await Promise.all([
+                    overview ? readWorkingProjection(client, overview.id) : null,
+                    Promise.all(streams.map(async row => ({ id: row.id, workstream: row.workstream,
+                        lastEventId: row.attributes['custom-progress-last-event-id'] || null,
+                        ...await readWorkingProjection(client, row.id) }))),
+                ]);
+                return createJsonResult({ action: parsed.action, view: parsed.view, status: result.status, project: result.project,
+                    goal: current?.fields.goal ?? null, current: overview && { id: overview.id, ...current }, workstreams,
+                    events: result.events.map(({ id, content, occurredAt, attributes }) => ({ id, occurredAt, workstream: attributes['custom-progress-workstream'] || null, eventText: clip(content, 300) })),
+                    artifacts: result.artifacts.slice(0, 10), artifactIndexId: result.projections.artifactIndex?.id ?? null,
+                    diagnostics: diagnostics.slice(0, 10), chronologyComplete: result.chronology.complete,
+                    pagination: { events: result.pagination.events, workstreams: { total: allWorkstreams.length, returned: workstreams.length },
+                        artifacts: { total: result.pagination.artifacts.total, returned: Math.min(10, result.artifacts.length) }, diagnostics: { total: diagnostics.length, returned: Math.min(10, diagnostics.length) } },
+                    workstreamScope: result.workstreamScope, knowledgeProtocol: KNOWLEDGE_PROTOCOL, recommendedPlaybook,
+                });
+            }
             const literature = projectId && config.ok && config.config.literature.enabled && config.config.literature.actions.find_evidence
                 ? await import('../literature/library').then(({ discoverLiteratureLibraries }) => discoverLiteratureLibraries(client, permMgr, projectId))
                     .then(libraries => ({ status: 'available', libraries })).catch(() => ({ status: 'unavailable', libraries: [] }))
                 : undefined;
-            const products = result.knowledgeProducts ?? [];
+            const products = 'knowledgeProducts' in result ? result.knowledgeProducts : [];
             const atoms = products.filter(row => row.atomType && !row.sourceRole);
             const [knowledgeUpdate, knowledgeCatalogs, knowledgeRelations] = await Promise.all([
                 projectId && result.project?.hubBlockId
@@ -883,6 +937,7 @@ const projectTool = defineTool<ProjectAction>({
                 action: parsed.action,
                 ...result,
                 knowledgeProtocol: KNOWLEDGE_PROTOCOL,
+                ...(recommendedPlaybook ? { recommendedPlaybook } : {}),
                 ...(literature ? { literature } : {}),
                 ...(knowledgeUpdate ? { knowledgeUpdate } : {}),
                 ...(knowledgeCatalogs ? { knowledgeCatalogs } : {}),

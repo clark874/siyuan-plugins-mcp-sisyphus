@@ -31,6 +31,8 @@ project.snapshot 的默认摘要用于发现当前状态、工作线和来源入
 
 ## 按用户目标选择规程
 
+新颖性查重、阶段知识化、库体检、长文档迁引、文献证据、目录盘点和导图复盘，先从 bootstrap.workflowRoutes 选一项。读该项的 siyuan://playbooks/<id>；仅支持工具调用时，用 {{call playbook}} 取同一份指南。普通读写走下表。收到 recommendedPlaybook 时按当前任务判断是否需要续读。
+
 | 用户要做的工作 | 入口内部读取的操作规程 |
 | --- | --- |
 | 查资料、读正文、搜索、追溯来源 | {{skill browse-read}} 与 {{skill search-query}}；命中后回读原文，名称和模型排序不提升证据状态 |
@@ -62,6 +64,7 @@ name 是确定地址，必须读到承担回答的正文；标题锚点、数据
 `,
         calls: {
             bootstrap: call('system', 'bootstrap'),
+            playbook: call('system', 'bootstrap', { playbook: '<id>' }),
             tree: call('fs', 'tree', { path: '/Notebook', maxDepth: 3 }),
             read: call('fs', 'read', { path: '/Notebook/Folder/Doc', blockStart: 0, blockLimit: 50, tokenBudget: 2000 }),
         },
@@ -696,11 +699,10 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 {{call appendProgressEvent}}
 {{call setProgressEventAttrs}}
 
-只有当前增量事件晚于 snapshot 对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系，禁止更新当前状态投影。正文更新后，使用一次批量 \`set_attrs(items=...)\` 为受影响的项目状态和工作线状态写入规范字段 \`custom-progress-last-event-id\` 与 \`custom-progress-updated-at\`；禁止使用近似字段 \`custom-progress-recent-event-id\`。严格写入先 validateOnly，再原样使用返回的 \`issuedRequestId\` 与凭据单次执行；批量属性写入整体预检、一次提交并逐块回读：
+只有当前增量事件晚于此前对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。正文、最近事件引用与游标交给 \`project.advance_projection\` 一起更新。先严格预检，再原样使用签发的凭据执行。工作线与项目状态分别按其已登记事件更新；仅当事件是当前项目头部时才更新项目状态。执行后按受影响范围回读快照：
 
-{{call updateState}}
-{{call updateProjectionAttrs}}
-{{call readState}}
+{{call advanceProjection}}
+{{call readProjection}}
 
 若哈希冲突，保留已追加事件，重读状态后只合并一次。第二次仍冲突则停止覆写并报告“状态投影待重建”。普通收尾不创建时间线节点；只有模板迁移、批量重建或高风险改写前才建立文档级节点：
 
@@ -731,9 +733,8 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
             listSessions: call('provenance', 'list_project_sessions', { projectId: '<project-id>', validate: true, limit: 100 }),
             appendProgressEvent: call('block', 'insert', { nextID: '<recent-activity-heading-id>', dataType: 'markdown', data: "**[<local-time>] <provider> · <workstream>**　完成：<durable delta>；下一步：<single next action>；阻塞：<none or blocker>；产物：<paths or block references>；会话：((<session-record-block-id> 'Agent 会话'))" }),
             setProgressEventAttrs: call('block', 'set_attrs', { id: '<progress-event-block-id>', attrs: { 'custom-progress-role': 'event', 'custom-progress-schema': '1', 'custom-progress-project-id': '<project-id>', 'custom-progress-event-id': '<stable-event-id>', 'custom-progress-workstream': '<workstream>', 'custom-progress-kind': 'handoff', 'custom-progress-occurred-at': '2026-09-03T00:00:00.000Z', 'custom-progress-provider': '<current-provider>', 'custom-progress-session-id': '<real-session-id>' } }),
-            updateState: call('block', 'update', { id: '<state-list-block-id>', dataType: 'markdown', data: "- 项目目标：<goal>\n- 当前阶段：<phase>\n- 当前焦点：<focus>\n- 最近完成：<latest completion>\n- 下一步：<single next action>\n- 阻塞：<blockers>\n- 已否决方案：<rejected options>\n- 关键产物：<artifacts>\n- 最近事件：((<event-block-id> '最近事件'))" }),
-            updateProjectionAttrs: call('block', 'set_attrs', { items: [{ id: '<project-state-block-id>', attrs: { 'custom-progress-last-event-id': '<event-block-id>', 'custom-progress-updated-at': '<occurred-at>' } }, { id: '<workstream-state-block-id>', attrs: { 'custom-progress-last-event-id': '<event-block-id>', 'custom-progress-updated-at': '<occurred-at>' } }] }),
-            readState: call('block', 'get_kramdown', { id: '<state-list-block-id>' }),
+            advanceProjection: call('project', 'advance_projection', { projectId: '<project-id>', workstream: '<exact-workstream-or-project>', eventId: '<stable-event-id>', occurredAt: '<evidence-backed-event-time>', progress: '<progress>', recentDone: '<approved current completion>', nextStep: '<single next action>', artifacts: '<verified absolute paths or block references>' }),
+            readProjection: call('project', 'snapshot', { projectId: '<project-id>', workstreams: ['<exact-workstream>'], view: 'working_set' }),
             structuralSnapshot: call('timeline', 'create_node', { name: '项目进度结构调整前-<date>', scope: 'document', documentId: '<progress-document-id>' }),
             recordKnowledgeEvent: call('provenance', 'record_event', { projectBlockId: '<project-hub-block-id>', projectId: '<project-id>', eventId: '<stable-event-id>', operation: '<concise knowledge delta or 历史补录: ...>', workstream: '<workstream>', occurredAt: '<evidence-backed-event-time>', sourceSession: { provider: '<current-provider>', sessionId: '<real-session-id>', hostAlias: 'local', captureMethod: 'inferred_latest_rollout' }, compileSession: { provider: '<current-provider>', sessionId: '<real-session-id>', hostAlias: 'local', captureMethod: 'inferred_latest_rollout' }, targetAtomIds: ['<knowledge-atom-id>'] }),
         },

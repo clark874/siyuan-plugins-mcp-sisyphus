@@ -20,6 +20,9 @@ export function markdownWriteFragments(category: ToolCategory, action: string, a
         items.forEach((item, index) => { if (item?.dataType === 'markdown') append(item.data, index); });
     } else if (category === 'fs' && action === 'write_atoms' && Array.isArray(args.atoms)) {
         args.atoms.forEach((atom, index) => append(atom?.markdown, index));
+    } else if (category === 'fs' && action === 'link_knowledge') {
+        const links = Array.isArray(args.links) ? args.links : [args];
+        links.forEach((link, index) => append(link?.evidence, index));
     }
     return outputs;
 }

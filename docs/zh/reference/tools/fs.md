@@ -42,6 +42,14 @@
 - 替换行内样式文字时，`old` 应使用样式内部的纯文本，不包含 Markdown 样式标记。例如替换 `**hello**` 或 `` `hello` `` 中的内容时，`old` 写 `hello`，不要写 `**hello**` 或 `` `hello` ``；DOM 写回会保留原有粗体、行内代码等样式。
 - `replace` 允许脚注式引用和 `siyuan://blocks` Markdown 链接写入，但结果会提示它们不会创建思源真实反链。
 
+## 批量原子与关系
+
+`write_atoms` 在既有文档写入一批原子。重试时保留 `batchId` 和稳定 `itemKey`。无实质变化的 Lute 排版差异通过回读，返回 `normalized_by_lute`。动作用实际解析结果及属性核对，内容、公式、链接与真实块引用仍须一致。
+
+写入 `evidence-verified` 时，随原子提交已登记项目 ID、核验依据和 `artifactDigests: [{relativePath, sha256}]`。服务端按当前主机的已登记项目源重算哈希，读取受限或哈希不符会导致预检拒绝。该核验确认产物身份，研究结论仍需按证据审阅。
+
+`link_knowledge` 接受一条关系，或使用 `links` 批量提交同一文档中的关系。使用 `siyuan://help/action/fs/write_atoms` 和 `siyuan://help/action/fs/link_knowledge` 查看当前可用字段、属性白名单与端点类型。
+
 ## 高风险动作
 
 - `rm` 删除文档，需要明确确认。

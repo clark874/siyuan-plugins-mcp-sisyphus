@@ -18,6 +18,23 @@ interface RetrievalArgs {
     retrievalMode?: 'auto' | 'hybrid' | 'semantic' | 'prior_art';
 }
 
+const HYBRID_SEMANTIC_TIMEOUT_MS = 7000;
+
+async function retrieveHybridSemantic(client: SiYuanClient, params: Parameters<typeof searchApi.semanticSearchBlock>[1]) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        // 单次 HTTP 超时也设短。总时限覆盖前序 HTTP 重试与收到响应头后的解码等待。
+        return await Promise.race([
+            searchApi.semanticSearchBlock(client, params, HYBRID_SEMANTIC_TIMEOUT_MS),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Semantic search timeout')), HYBRID_SEMANTIC_TIMEOUT_MS);
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
 /** 两路召回共享授权及范围过滤，只融合真实块 ID，不把相似度当作证据状态。 */
 export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr: PermissionManager, args: RetrievalArgs, candidateSize: number) {
     const paths = args.paths?.flatMap((path) => !args.notebooks?.length ? [path]
@@ -27,12 +44,15 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
         return { blocks: [], matchedBlockCount: 0, metadata: { retrievalDiagnostics: { reason: 'empty_scope' }, channelCandidateCounts: { semantic: 0, keyword: 0 } } };
     }
     const hybrid = args.retrievalMode === 'hybrid' || args.retrievalMode === 'prior_art';
+    const semanticParams = { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types, subTypes: args.subTypes };
     const [semantic, keyword] = await Promise.allSettled([
-        searchApi.semanticSearchBlock(client, { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types, subTypes: args.subTypes }),
+        hybrid ? retrieveHybridSemantic(client, semanticParams) : searchApi.semanticSearchBlock(client, semanticParams),
         hybrid ? keywordSearchWithFallback(client, { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types },
             result => !!filterFullTextSearchResultByPermission(result, permMgr).blocks?.length) : Promise.resolve(null),
     ]);
-    if (semantic.status === 'rejected' && (!hybrid || keyword.status === 'rejected')) throw semantic.reason;
+    const semanticTimedOut = semantic.status === 'rejected'
+        && semantic.reason instanceof Error && /timeout/i.test(semantic.reason.message);
+    if (semantic.status === 'rejected' && (!hybrid || (keyword.status === 'rejected' && !semanticTimedOut))) throw semantic.reason;
     const fused = new Map<string, Candidate>();
     const diagnostics: Record<string, unknown> = {};
     let filteredCount = 0;
@@ -42,7 +62,8 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
     for (const [name, outcome] of [['semantic', semantic], ['keyword', keywordResult]] as const) {
         if (!hybrid && name === 'keyword') continue;
         if (outcome.status === 'rejected') {
-            diagnostics[name] = outcome.reason instanceof Error && /timeout/i.test(outcome.reason.message) ? 'timeout' : 'error';
+            diagnostics[name] = name === 'semantic' && semanticTimedOut ? 'timeout_degraded'
+                : outcome.reason instanceof Error && /timeout/i.test(outcome.reason.message) ? 'timeout' : 'error';
             continue;
         }
         const raw = outcome.value ?? { blocks: [] };
@@ -74,6 +95,7 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
         filteredOutBlockCount: filteredCount,
         metadata: {
             retrievalDiagnostics: diagnostics,
+            ...(semanticTimedOut ? { retrieval: { semantic: 'timeout_degraded', timeoutMs: HYBRID_SEMANTIC_TIMEOUT_MS } } : {}),
             channelCandidateCounts,
             ...(keywordFallback ? { keywordFallback } : {}),
             ...(Object.values(diagnostics).some((state) => state !== 'ok') ? { partial: true } : {}),

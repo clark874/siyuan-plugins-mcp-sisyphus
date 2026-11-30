@@ -970,7 +970,7 @@ function validReadWindow(input: ReadProjectSourceInput): { offset: number; limit
 export async function readProjectSource(
     client: SiYuanClient,
     input: ReadProjectSourceInput,
-    options: ProjectSourceRuntimeOptions = {},
+    options: ProjectSourceRuntimeOptions & { authorizeAnchors?: (ids: string[]) => Promise<void> } = {},
 ) {
     const projectId = normalizeProjectId(input.projectId);
     const relativePath = normalizeProjectRelativePath(input.relativePath);
@@ -979,6 +979,9 @@ export async function readProjectSource(
     const registry = await readRegistry(client);
     const record = registry.projects.find((item) => item.projectId === projectId);
     if (!record) throw projectNotRegisteredError(projectId, registry);
+    if (options.authorizeAnchors) {
+        await options.authorizeAnchors([record.hubBlockId, record.manifestBlockId].filter(id => id !== undefined));
+    }
     const binding = record.bindings[hostId];
     if (!binding) {
         throw projectSourceSemanticError(

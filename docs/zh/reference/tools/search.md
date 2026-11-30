@@ -38,6 +38,12 @@
 - Jev 原生接口为 TypeSafe System One，不能只把模型名填进普通重排接口。插件复用思源现有凭据配置，以受限文本接口调用，不新增通用决策工具或第二套配置。
 - 语义内核请求单次等待上限15秒，其他普通请求仍用既有时限；超时不自动重放。空候选不等于证明文库不存在相关内容，仍须按稳定 ID 与来源回读。
 
+## 查看原子清单与既有先例
+
+用 `list_atoms` 按项目、根文档、原子类型、工作线或核验状态分页，直接获得可读块的元数据。按原块回读正文和凭据。使用 `query_sql` 时，`omittedColumns` 列出精简响应节略的列，需检查实际回传列再解读结果。
+
+用 `knowledge(retrievalMode="prior_art", projectId=...)` 对照拟议主张与可读项目知识。响应按先例、红线警告和既有裁决分组，来源可包含已核验的一跳约束。混合查询采用独立的语义分支时限。看到 `retrieval.semantic="timeout_degraded"` 时，已获得的本地候选仍可继续回读。
+
 ## 按项目知识目录筛选
 
 从 `project.snapshot.knowledgeCatalogs` 选择已登记目录。将 `catalogBlockId`、可选 `projectId`、`offset` 及 `filters` 放入 `catalog`。字段包括 `workstream`、`objectRole`、`atomType`、`verificationStatus`、`compileStatus`。同字段接受单值或多个可选值，不同字段同时满足。此时 `query` 记录提问意图，实际候选由目录字段确定，返回可直接回读的稳定块 ID。核验状态来自原块；返回的 `catalog.nextOffset` 用于继续读。

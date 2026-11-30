@@ -3,6 +3,9 @@ import { querySQL, querySQLWithMeta } from '../api/search';
 import { escapeSqlString, resolveDocumentContextById } from '../tools/internal/context';
 import { batchGetBlockAttrs } from '../api/block';
 import type { PermissionManager } from './permissions';
+import {
+    describeKnowledgeRelationPairs, isKnowledgeRelationDirectionAllowed, isKnowledgeRelationKind, KNOWLEDGE_RELATION_KINDS,
+} from './knowledge-write-contract';
 
 const FROM = 'custom-relation-from-id';
 const TO = 'custom-relation-to-id';
@@ -14,27 +17,6 @@ const ANCHOR_LIMIT = 100;
 const SUCCESSION_DEPTH_LIMIT = 32;
 const SUCCESSION_VISIT_LIMIT = 1000;
 
-const evidenceTypes = ['evidence', 'output', 'result'];
-const methodTypes = ['recipe', 'process', 'method'];
-const conclusionTypes = ['decision', 'claim', 'summary'];
-const projectTypes = ['summary', 'subline', 'subproject', 'project-overview'];
-
-const directions: Record<string, { from: string[]; to: string[] }> = {
-    'produced-by': { from: evidenceTypes, to: methodTypes },
-    supports: { from: evidenceTypes, to: conclusionTypes },
-    'constrained-by': {
-        from: [...methodTypes, ...conclusionTypes, 'implementation'],
-        to: ['warning', 'constraint', 'boundary'],
-    },
-    implements: { from: [...methodTypes, 'implementation'], to: methodTypes },
-    'part-of': { from: projectTypes, to: projectTypes },
-    'active-reuse': { from: [...projectTypes, ...methodTypes, 'implementation'], to: methodTypes },
-    'compatibility-reference': { from: [...projectTypes, ...methodTypes, 'implementation'], to: methodTypes },
-    'historical-compatibility': { from: [...projectTypes, ...methodTypes, 'implementation'], to: methodTypes },
-    reuses: { from: [...projectTypes, ...methodTypes, 'implementation'], to: methodTypes },
-    supersedes: { from: [], to: [] },
-};
-
 export interface KnowledgeRelation {
     relationBlockId: string;
     kind: string;
@@ -43,7 +25,7 @@ export interface KnowledgeRelation {
 }
 
 interface RelationEndpoints {
-    kind: string;
+    kind: typeof KNOWLEDGE_RELATION_KINDS[number];
     fromId: string;
     toId: string;
 }
@@ -53,6 +35,7 @@ interface RelationEndpointRow {
     box: string;
     atom_type?: string;
     reuse_scope?: string;
+    verification_status?: string;
 }
 
 const sql = (value: string) => `'${escapeSqlString(value)}'`;
@@ -66,24 +49,12 @@ function readableBoxes(permMgr: PermissionManager, columns: string[]): string {
     return denied.length > 0 ? columns.map(column => `AND ${column} NOT IN (${sqlList(denied)})`).join('\n') : '';
 }
 
-function directionAllowed(kind: string, fromType: string, toType: string, toScope?: string): boolean {
-    if (!hasKey(directions, kind)) return false;
-    if (kind === 'supersedes') {
-        const canonical = (type: string) => ({ result: 'evidence', method: 'recipe' }[type] ?? type);
-        return Boolean(fromType && toType && canonical(fromType) === canonical(toType));
-    }
-    const direction = directions[kind];
-    const reuse = ['reuses', 'active-reuse', 'compatibility-reference', 'historical-compatibility'].includes(kind);
-    return direction.from.includes(fromType) && direction.to.includes(toType)
-        && (!reuse || toScope !== 'public-candidate');
-}
-
 function explicitEndpoints(attrs: Record<string, string>): RelationEndpoints | undefined {
     const fromId = attrs[FROM];
     const toId = attrs[TO];
     const kind = attrs[KIND];
     if (!fromId || !toId || fromId === toId || !BLOCK_ID.test(fromId) || !BLOCK_ID.test(toId)
-        || !kind || !hasKey(directions, kind)) return undefined;
+        || !kind || !isKnowledgeRelationKind(kind)) return undefined;
     return { fromId, toId, kind };
 }
 
@@ -95,6 +66,7 @@ export async function validateKnowledgeRelationMutation(
     current: Record<string, string>,
     pendingAttrs: ReadonlyMap<string, Record<string, string>>,
     newRelationNotebook?: string,
+    newRelationIds?: ReadonlySet<string>,
 ): Promise<string | undefined> {
     if (![FROM, TO, KIND, STATUS].some(key => hasKey(attrs, key))) return undefined;
     const next = { ...current, ...attrs };
@@ -111,9 +83,10 @@ export async function validateKnowledgeRelationMutation(
     const { kind, fromId, toId } = endpoints;
     await permMgr.reload();
     const rows = await querySQL(client, `
-        SELECT b.id, b.box, atom.value AS atom_type, scope.value AS reuse_scope FROM blocks b
+        SELECT b.id, b.box, atom.value AS atom_type, scope.value AS reuse_scope, verified.value AS verification_status FROM blocks b
         LEFT JOIN attributes atom ON atom.block_id=b.id AND atom.name='custom-atom-type'
         LEFT JOIN attributes scope ON scope.block_id=b.id AND scope.name='custom-reuse-scope'
+        LEFT JOIN attributes verified ON verified.block_id=b.id AND verified.name='custom-verification-status'
         WHERE b.id IN (${sqlList([id, fromId, toId])}) LIMIT 3
     `) as RelationEndpointRow[];
     const relation = rows.find(row => row.id === id);
@@ -142,6 +115,7 @@ export async function validateKnowledgeRelationMutation(
             box: endpoints[index]!.notebook,
             atom_type: live?.[targetId]?.['custom-atom-type'],
             reuse_scope: live?.[targetId]?.['custom-reuse-scope'],
+            verification_status: live?.[targetId]?.['custom-verification-status'],
         }));
     }
     if (!from?.box || !to?.box || !permMgr.canRead(from.box) || !permMgr.canRead(to.box)) {
@@ -150,8 +124,12 @@ export async function validateKnowledgeRelationMutation(
     const fromType = pendingAttrs.get(fromId)?.['custom-atom-type'] ?? from.atom_type ?? '';
     const toType = pendingAttrs.get(toId)?.['custom-atom-type'] ?? to.atom_type ?? '';
     const toScope = pendingAttrs.get(toId)?.['custom-reuse-scope'] ?? to.reuse_scope;
-    if (!directionAllowed(kind, fromType, toType, toScope)) {
-        throw new Error('知识关系类型与端点原子类型或方向不符。');
+    const toStatus = pendingAttrs.get(toId)?.['custom-verification-status'] ?? to.verification_status;
+    if (!isKnowledgeRelationDirectionAllowed(kind, fromType, toType, toScope, toStatus)) {
+        throw Object.assign(new Error('知识关系类型与端点原子类型或方向不符，或目标未满足核验状态要求。'), {
+            fromAtomType: fromType || null, toAtomType: toType || null,
+            toVerificationStatus: toStatus || null, allowedEndpointPairs: describeKnowledgeRelationPairs(kind),
+        });
     }
     // 新关系准备阶段只验证端点，提交后须沿原规则核对真实引用。
     if (newRelationNotebook === undefined) {
@@ -183,8 +161,16 @@ export async function validateKnowledgeRelationMutation(
     }
     if (kind === 'supersedes') {
         const pendingRows: string[] = [];
+        const newEdges: string[] = [];
         for (const [pendingId, requested] of pendingAttrs) {
             if (pendingId === id || ![KIND, FROM, TO, STATUS].some(key => hasKey(requested, key))) continue;
+            if (newRelationIds?.has(pendingId)) {
+                const edge = explicitEndpoints(requested);
+                if (edge?.kind === 'supersedes' && requested[STATUS] !== 'retired') {
+                    newEdges.push(`SELECT ${sql(edge.fromId)},${sql(edge.toId)}`);
+                }
+                continue;
+            }
             pendingRows.push(`SELECT ${sql(pendingId)},${[KIND, FROM, TO, STATUS]
                 .map(key => hasKey(requested, key) ? sql(requested[key]) : 'NULL').join(',')}`);
         }
@@ -208,6 +194,7 @@ export async function validateKnowledgeRelationMutation(
                 AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=origin.id)
                 AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=destination.id)
                 ${readableBoxes(permMgr, ['edge.box', 'origin.box', 'destination.box'])}
+                ${newEdges.length ? `UNION ${newEdges.join('\nUNION\n')}` : ''}
             ), reached(id,depth) AS (
                 SELECT ${sql(toId)},0
                 UNION SELECT succession.to_id,reached.depth+1 FROM reached
@@ -234,21 +221,23 @@ interface RelationRow {
     to_box: string;
     to_type: string;
     to_scope?: string;
+    to_status?: string;
 }
 
 /** 用明确端点读取一跳关系。没有端点的旧记录仅标记为待核对。 */
-export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[]) {
+export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[], kind?: typeof KNOWLEDGE_RELATION_KINDS[number]) {
     const anchors = [...new Set(ids.filter(id => BLOCK_ID.test(id)))];
     const edges: KnowledgeRelation[] = [];
     if (anchors.length === 0) return { edges, hasMore: false, hasUnresolvedLegacy: false };
     await permMgr.reload();
     const scopedAnchors = new Set(anchors.slice(0, ANCHOR_LIMIT));
     const scopedIds = sqlList([...scopedAnchors]);
+    const kinds = sqlList(kind ? [kind] : [...KNOWLEDGE_RELATION_KINDS]);
     const result = await querySQLWithMeta(client, `
         SELECT DISTINCT edge.id AS relation_id, edge.box AS relation_box, kind.value AS kind,
             origin.id AS from_id, origin.box AS from_box, originAtom.value AS from_type,
             destination.id AS to_id, destination.box AS to_box, destinationAtom.value AS to_type,
-            scope.value AS to_scope
+            scope.value AS to_scope, verified.value AS to_status
         FROM attributes anchor JOIN blocks edge ON edge.id=anchor.block_id
         JOIN attributes kind ON kind.block_id=edge.id AND kind.name=${sql(KIND)}
         JOIN attributes source ON source.block_id=edge.id AND source.name=${sql(FROM)}
@@ -258,9 +247,10 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         JOIN attributes originAtom ON originAtom.block_id=origin.id AND originAtom.name='custom-atom-type'
         JOIN attributes destinationAtom ON destinationAtom.block_id=destination.id AND destinationAtom.name='custom-atom-type'
         LEFT JOIN attributes scope ON scope.block_id=destination.id AND scope.name='custom-reuse-scope'
+        LEFT JOIN attributes verified ON verified.block_id=destination.id AND verified.name='custom-verification-status'
         WHERE anchor.name IN (${sqlList([FROM, TO])}) AND anchor.value IN (${scopedIds})
         AND origin.id<>destination.id AND edge.id<>origin.id AND edge.id<>destination.id
-        AND kind.value IN (${sqlList(Object.keys(directions))})
+        AND kind.value IN (${kinds})
         AND NOT EXISTS (SELECT 1 FROM attributes status WHERE status.block_id=edge.id AND status.name=${sql(STATUS)} AND status.value='retired')
         AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=origin.id)
         AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=destination.id)
@@ -272,7 +262,7 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         if (![row.relation_box, row.from_box, row.to_box].every(box => box && permMgr.canRead(box))) continue;
         if (![row.relation_id, row.from_id, row.to_id].every(id => BLOCK_ID.test(id))
             || (!scopedAnchors.has(row.from_id) && !scopedAnchors.has(row.to_id))) continue;
-        if (!directionAllowed(row.kind, row.from_type, row.to_type, row.to_scope)) continue;
+        if ((kind && row.kind !== kind) || !isKnowledgeRelationDirectionAllowed(row.kind, row.from_type, row.to_type, row.to_scope, row.to_status)) continue;
         const key = `${row.from_id}/${row.kind}/${row.to_id}`;
         if (found.has(key)) continue;
         found.add(key);
@@ -283,7 +273,7 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         SELECT edge.box AS relation_box, target.box AS target_box
         FROM refs r JOIN blocks edge ON edge.id=r.block_id JOIN blocks target ON target.id=r.def_block_id
         JOIN attributes kind ON kind.block_id=edge.id AND kind.name=${sql(KIND)}
-        WHERE r.def_block_id IN (${scopedIds}) AND kind.value IN (${sqlList(Object.keys(directions))})
+        WHERE r.def_block_id IN (${scopedIds}) AND kind.value IN (${kinds})
         AND (NOT EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=edge.id AND a.name=${sql(FROM)} AND a.value<>'')
             OR NOT EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=edge.id AND a.name=${sql(TO)} AND a.value<>''))
         AND NOT EXISTS (SELECT 1 FROM attributes status WHERE status.block_id=edge.id AND status.name=${sql(STATUS)} AND status.value='retired')
@@ -329,7 +319,7 @@ export async function readKnowledgeSupersessions(client: SiYuanClient, permMgr: 
     for (const row of result.rows as RelationRow[]) {
         if (![row.relation_box, row.from_box, row.to_box].every(box => box && permMgr.canRead(box))) continue;
         if (![row.relation_id, row.from_id, row.to_id].every(id => BLOCK_ID.test(id)) || !scoped.has(row.to_id)) continue;
-        if (!directionAllowed('supersedes', row.from_type, row.to_type)) continue;
+        if (!isKnowledgeRelationDirectionAllowed('supersedes', row.from_type, row.to_type)) continue;
         const key = `${row.from_id}/${row.to_id}`;
         if (found.has(key)) continue;
         found.add(key);

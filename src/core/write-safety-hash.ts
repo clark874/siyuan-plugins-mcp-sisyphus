@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
 
+// 内部调用携带的完整哈希，客户端 JSON 无法提供此键。
+export const VERIFIED_WRITE_STATE_HASH = Symbol('verified-write-state-hash');
+
 export const WRITE_STATE_HASH_VERSION = 'sha256:v1' as const;
 export const WRITE_HASH_PREFIX_MIN_LENGTH = 4;
 export const WRITE_HASH_DIGEST_LENGTH = 64;

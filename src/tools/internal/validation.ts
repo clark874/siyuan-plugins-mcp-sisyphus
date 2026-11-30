@@ -84,6 +84,7 @@ const SEMANTIC_ERROR_CODES: ReadonlySet<string> = new Set([
     'invalid_path',
     'invalid_arguments',
     'permission_denied',
+    'state_changed',
 ]);
 
 export function createSemanticError(

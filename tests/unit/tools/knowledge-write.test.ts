@@ -52,6 +52,35 @@ const atom = (name: string, markdown = '证据对应原始资料。') => ({ mark
 const payload = (result: Awaited<ReturnType<typeof handleKnowledgeFsWrite>>) => JSON.parse((result.content[0] as { text: string }).text);
 
 describe('知识原子批量追加', () => {
+    it('接受渲染等价的回读排版并报告警告，继续拒绝正文变化', async () => {
+        const env = fixture();
+        const original = '**结论 `code` 示例**：正文。';
+        const formatted = '**结论** **`code`** **示例** ：正文。';
+        const read = env.read.getMockImplementation()!;
+        env.read.mockImplementation(async (endpoint, args) => {
+            if (endpoint === '/api/lute/md2html' && [original, formatted].includes(args.markdown)) {
+                const source = args.markdown === original;
+                const body = source ? '<strong>结论 <code>code</code> 示例</strong>：正文。'
+                    : '<strong>结论</strong> <strong><code>code</code></strong> <strong>示例</strong> ：正文。';
+                const id = source ? '20261121123000-abcd123' : '20261121123000-abcd456';
+                return { html: `<p id="${id}" updated="20261121123000">${body}</p>\n` };
+            }
+            return read(endpoint, args);
+        });
+        const write = env.write.getMockImplementation()!;
+        env.write.mockImplementationOnce(async (endpoint, args) => {
+            await write(endpoint, args);
+            for (const child of env.children.values()) child.markdown = formatted;
+        });
+        const rawArgs = { action: 'write_atoms', path: PATH, batchId: '格式', atoms: [atom('format', original)] };
+        const result = payload(await handleKnowledgeFsWrite({ ...env, rawArgs }));
+        expect(result).toMatchObject({ success: true, changed: true, warnings: ['normalized_by_lute'] });
+        env.children.get(result.ids[0])!.markdown = formatted.replace('正文', '另有正文');
+        expect((await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs)).summary).toMatchObject({
+            ready: false, failed: [{ index: 0, id: result.ids[0] }],
+        });
+    });
+
     it('单次提交正文和属性，按稳定块 ID 对账并续写缺少的一项', async () => {
         const env = fixture();
         const rawArgs = { action: 'write_atoms', path: PATH, batchId: '首轮',

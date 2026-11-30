@@ -17,6 +17,7 @@ import {
 } from '../../core/config';
 import { getAgentMemoryStatus } from '../../core/server-instructions';
 import { KNOWLEDGE_PROTOCOL } from '../../core/knowledge-update';
+import { listWorkflowRoutes, readWorkflowPlaybook, workflowRecommendation } from '../../core/playbooks';
 import {
     SystemAuditEnvironmentSchema,
     SystemBootstrapSchema,
@@ -184,7 +185,11 @@ const handleValidateSourceAudit: ToolActionHandler = async ({ rawArgs }) => {
 };
 
 const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
-    SystemBootstrapSchema.parse(rawArgs);
+    const { playbook } = SystemBootstrapSchema.parse(rawArgs);
+    if (playbook) return createJsonResult({
+        playbook: workflowRecommendation(playbook),
+        markdown: readWorkflowPlaybook(playbook),
+    });
     const [version, notebooksResult, toolConfigResult] = await Promise.all([
         systemApi.getVersion(client),
         notebookApi.listNotebooks(client),
@@ -237,6 +242,8 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
         capabilities,
         literature,
         knowledgeProtocol: KNOWLEDGE_PROTOCOL,
+        workflowRoutes: listWorkflowRoutes(),
+        workflowHelp: '按任务读取单份指南；无法读 MCP 资源时，调用 system(action="bootstrap", playbook="<id>")。',
         pathGuide: {
             workspacePath: '/Notebook/Folder/Doc (human-readable, used by fs)',
             rootPath: '/ lists all readable notebooks',

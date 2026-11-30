@@ -1,11 +1,15 @@
 import type { SiYuanClient } from '../../api/client';
 import * as blocks from '../../api/block';
 import { findReadableNameClaimCollisions, normalizeAnchorToken } from '../../core/attribute-governance';
+import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
 import { validateKnowledgeRelationMutation } from '../../core/knowledge-relations';
+import { ATOM_WRITE_ATTRIBUTES, EVIDENCE_DIGESTS_ATTRIBUTE } from '../../core/knowledge-write-contract';
 import type { PermissionManager } from '../../core/permissions';
+import { normalizeProjectRelativePath, readProjectSource } from '../../core/project-sources';
 import { FsLinkKnowledgeSchema, FsWriteAtomsSchema } from '../../core/types';
 import { hashWriteState, writeHashDigest } from '../../core/write-safety-hash';
 import { safetyError } from '../../core/write-safety-ledger';
+import { resolveDocumentContextById } from '../internal/context';
 import type { ToolActionHandler } from '../internal/define-tool';
 import { resolveFsScopePath } from '../internal/helpers/fs-path';
 import { normalizeBlockRefQuoteStyle, assertSafeBlockReferenceMarkdown } from '../internal/kramdown-safe';
@@ -14,13 +18,9 @@ import { createJsonResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
 
 const BATCH_PLAN_ATTR = 'custom-sisyphus-batch-plan';
-const ATOM_ATTRIBUTES = new Set([
-    'name', 'alias', 'memo',
-    'custom-atom-type', 'custom-verification-status', 'custom-verification-evidence',
-    'custom-knowledge-project-id', 'custom-knowledge-workstream', 'custom-reuse-scope',
-    'custom-source-manifest', 'custom-source-path', 'custom-source-url', 'custom-source-hash',
-    'custom-source-revision', 'custom-source-range', 'custom-source-checked', 'custom-source-id',
-]);
+const ATOM_ATTRIBUTES = new Set(ATOM_WRITE_ATTRIBUTES);
+type AtomInput = ReturnType<typeof FsWriteAtomsSchema.parse>['atoms'][number];
+type LinkInput = NonNullable<ReturnType<typeof FsLinkKnowledgeSchema.parse>['links']>[number];
 
 interface WriteItem {
     id: string;
@@ -28,6 +28,7 @@ interface WriteItem {
     itemKey?: string;
     markdown: string;
     attrs: Record<string, string>;
+    artifactDigests?: AtomInput['artifactDigests'];
 }
 
 interface ItemFailure {
@@ -36,6 +37,24 @@ interface ItemFailure {
     itemKey?: string;
     error: string;
     diagnostics?: unknown[];
+    invalidKeys?: string[];
+    allowedKeys?: string[];
+    fromAtomType?: string | null;
+    toAtomType?: string | null;
+    toVerificationStatus?: string | null;
+    allowedEndpointPairs?: unknown[];
+}
+
+function failedItem(index: number, id: string, error: unknown, itemKey?: string): ItemFailure {
+    const details = (error && typeof error === 'object' ? error : {}) as Partial<ItemFailure>;
+    return {
+        index, id, ...(itemKey !== undefined && { itemKey }),
+        error: error instanceof Error ? error.message : String(error),
+        ...(details.diagnostics && { diagnostics: details.diagnostics }),
+        ...(details.invalidKeys && { invalidKeys: details.invalidKeys, allowedKeys: details.allowedKeys }),
+        ...(details.allowedEndpointPairs && { fromAtomType: details.fromAtomType, toAtomType: details.toAtomType,
+            toVerificationStatus: details.toVerificationStatus, allowedEndpointPairs: details.allowedEndpointPairs }),
+    };
 }
 
 function stableId(documentId: string, key: unknown): string {
@@ -68,19 +87,33 @@ function atomId(documentId: string, batchId: string, index: number, itemKey?: st
     return stableId(documentId, ['atom', batchId, itemKey === undefined ? index : ['itemKey', itemKey]]);
 }
 
-function makeAtom(documentId: string, batchId: string, index: number, input: { itemKey?: string; markdown: string; attrs: Record<string, string> }): WriteItem {
+function makeAtom(documentId: string, batchId: string, index: number, input: AtomInput): WriteItem {
     const { attrs } = input;
-    if (Object.keys(attrs).some(name => !ATOM_ATTRIBUTES.has(name))) throw new Error('attrs 包含非知识原子属性。');
+    const invalidKeys = Object.keys(attrs).filter(name => !ATOM_ATTRIBUTES.has(name));
+    if (invalidKeys.length) throw Object.assign(new Error('attrs 包含非知识原子属性。'), { invalidKeys, allowedKeys: ATOM_WRITE_ATTRIBUTES });
     if (Object.values(attrs).some(value => /[\x00-\x1f\x7f]|&(?:[#\w]+);|\\$/u.test(value))) {
         throw new Error('属性值须为单行文本，不能使用 HTML 实体或结尾反斜线。');
     }
     if (!attrs.name?.trim() || !attrs['custom-atom-type']?.trim()) throw new Error('须提供 name 和 custom-atom-type。');
     const status = attrs['custom-verification-status'] ?? 'draft';
-    if (!['draft', 'source-checked'].includes(status)) throw new Error('新原子只接受 draft 或 source-checked。');
+    if (!['draft', 'source-checked', 'evidence-verified'].includes(status)) throw new Error('新原子只接受 draft、source-checked 或带产物摘要的 evidence-verified。');
+    if (status === 'evidence-verified' && (!input.artifactDigests || !attrs['custom-knowledge-project-id']?.trim()
+        || !attrs['custom-verification-evidence']?.trim())) {
+        throw new Error('evidence-verified 须提供项目 ID、核验依据及 artifactDigests，由服务端实算清单产物的 SHA-256。');
+    }
+    if (status !== 'evidence-verified' && input.artifactDigests) throw new Error('只有 evidence-verified 原子可设置 artifactDigests。');
+    const artifactDigests = input.artifactDigests?.map(({ relativePath, sha256 }) => ({
+        relativePath: normalizeProjectRelativePath(relativePath),
+        sha256: `sha256:${sha256.replace(/^sha256:/iu, '').toLowerCase()}`,
+    })).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+    if (artifactDigests && new Set(artifactDigests.map(artifact => artifact.relativePath)).size !== artifactDigests.length) {
+        throw new Error('同一原子的产物相对路径不能重复。');
+    }
     const markdown = singleParagraph(input.markdown, 'fs.write_atoms');
     const id = atomId(documentId, batchId, index, input.itemKey);
-    const descriptor = { ...attrs, 'custom-verification-status': status };
-    return { id, index, ...(input.itemKey !== undefined ? { itemKey: input.itemKey } : {}), markdown, attrs: {
+    const descriptor = { ...attrs, 'custom-verification-status': status,
+        ...(artifactDigests && { [EVIDENCE_DIGESTS_ATTRIBUTE]: JSON.stringify(artifactDigests) }) };
+    return { id, index, ...(input.itemKey !== undefined ? { itemKey: input.itemKey } : {}), markdown, artifactDigests, attrs: {
         ...descriptor,
         [BATCH_PLAN_ATTR]: hashWriteState([markdown, descriptor]),
     } };
@@ -100,12 +133,59 @@ async function validateRenderedItems(client: SiYuanClient, items: WriteItem[]): 
     return !leftover && ids.length === items.length && ids.every((id, index) => id === items[index].id);
 }
 
+function normalizeRelationAnchors(markdown: string, attrs: Record<string, string>): string {
+    // 内核索引及界面刷新会替换这两个服务端生成的锚标题。证据段中的引用和显示文字照原文核对。
+    return markdown.replace(
+        /^(知识关系：[^。]+。)\(\((\d{14}-[a-z0-9]{7}) '.*?'\)\) → \(\((\d{14}-[a-z0-9]{7}) '.*?'\)\)。/u,
+        (original, prefix, fromId, toId) => fromId === attrs['custom-relation-from-id'] && toId === attrs['custom-relation-to-id']
+            ? `${prefix}((${fromId} '来源原子')) → ((${toId} '目标原子'))。`
+            : original,
+    );
+}
+
 async function sameMarkdown(client: SiYuanClient, existing: string, proposed: string): Promise<boolean> {
     if (existing === proposed) return true;
     // HTML 预览保留了引用显示文本，但不保证保留目标 ID，必须独立比较引用目标。
     const refIds = (text: string) => [...text.matchAll(/\(\((\d{14}-[a-z0-9]{7})(?=\s|\)\))/gu)].map(match => match[1]);
-    return JSON.stringify(refIds(existing)) === JSON.stringify(refIds(proposed))
-        && await markup(client, existing) === await markup(client, proposed);
+    if (JSON.stringify(refIds(existing)) !== JSON.stringify(refIds(proposed))) return false;
+    const paragraphs = await Promise.all([markup(client, existing), markup(client, proposed)]);
+    const normalized = paragraphs.map(html => {
+        const body = html.match(/^<p(?:\s+id="\d{14}-[a-z0-9]{7}"\s+updated="\d{14}")?>((?:(?!<\/?p\b)[\s\S])*)<\/p>$/u)?.[1];
+        if (body === undefined) return undefined;
+        const spaces: number[] = [];
+        // Lute 回读可能拆开加粗/斜体中的行内标记，并在全角标点前补一个空格。
+        const content = body.replace(/<\/(strong|em)>( *)<\1>/gu, '$2')
+            .replace(/(<\/(?:strong|em)>)( *)([，。；：！？、])/gu, (_match, tag, gap, punctuation) => {
+                spaces.push(gap.length);
+                return tag + punctuation;
+            });
+        return { content, spaces };
+    });
+    const [saved, planned] = normalized;
+    return Boolean(saved && planned && saved.content === planned.content && saved.spaces.length === planned.spaces.length
+        && saved.spaces.every((count, index) => count === planned.spaces[index] || count === planned.spaces[index] + 1));
+}
+
+async function verifyArtifactDigests(client: SiYuanClient, permMgr: PermissionManager, item: WriteItem, reads: Map<string, Promise<string | undefined>>) {
+    const projectId = item.attrs['custom-knowledge-project-id'];
+    for (const artifact of item.artifactDigests ?? []) {
+        const key = JSON.stringify([projectId, artifact.relativePath]);
+        if (!reads.has(key)) {
+            reads.set(key, readProjectSource(client, { projectId, relativePath: artifact.relativePath, limit: 1 }, {
+                authorizeAnchors: async ids => {
+                    const anchors = await Promise.all([...new Set(ids)].map(id => resolveDocumentContextById(client, id)));
+                    if (anchors.some(anchor => !anchor.notebook || !permMgr.canRead(anchor.notebook))) {
+                        throw new Error('项目中枢或清单不可读。');
+                    }
+                },
+            })
+                .then(result => result.contentRead && result.hashSource === 'current' ? result.hash : undefined)
+                .catch(() => undefined));
+        }
+        const verifiedHash = await reads.get(key);
+        if (!verifiedHash) throw new Error(`产物不可核验：${artifact.relativePath}。须为当前主机项目清单中可读的文本文件。`);
+        if (verifiedHash !== artifact.sha256) throw new Error(`产物 SHA-256 不匹配：${artifact.relativePath}。`);
+    }
 }
 
 async function prepare(
@@ -122,16 +202,25 @@ async function prepare(
     const items: WriteItem[] = [];
     const failed: ItemFailure[] = [];
     if (relation) {
-        const { fromId, toId, kind, evidence } = relation;
-        const id = stableId(scope.id, ['relation', fromId, kind, toId]);
-        const markdown = singleParagraph(`知识关系：${kind}。((${fromId} '来源原子')) → ((${toId} '目标原子'))。${evidence}`, 'fs.link_knowledge');
-        items.push({ id, index: 0, markdown, attrs: {
-            'custom-relation-kind': kind,
-            'custom-relation-from-id': fromId,
-            'custom-relation-to-id': toId,
-            'custom-relation-status': 'active',
-            [BATCH_PLAN_ATTR]: hashWriteState(markdown),
-        } });
+        const links = relation.links ?? [relation as LinkInput];
+        const seen = new Set<string>();
+        for (const [index, { fromId, toId, kind, evidence }] of links.entries()) {
+            const id = stableId(scope.id, ['relation', fromId, kind, toId]);
+            try {
+                if (seen.has(id)) throw new Error('同一批不能重复提交相同端点、方向及类型的关系。');
+                seen.add(id);
+                const markdown = singleParagraph(`知识关系：${kind}。((${fromId} '来源原子')) → ((${toId} '目标原子'))。${evidence}`, 'fs.link_knowledge');
+                items.push({ id, index, markdown, attrs: {
+                    'custom-relation-kind': kind,
+                    'custom-relation-from-id': fromId,
+                    'custom-relation-to-id': toId,
+                    'custom-relation-status': 'active',
+                    [BATCH_PLAN_ATTR]: hashWriteState(markdown),
+                } });
+            } catch (error) {
+                failed.push(failedItem(index, id, error));
+            }
+        }
     } else {
         const atoms = batch!.atoms;
         const itemKeys = atoms.flatMap(atom => atom.itemKey === undefined ? [] : [atom.itemKey]);
@@ -147,13 +236,7 @@ async function prepare(
                 names.set(name, index);
                 items.push(item);
             } catch (error) {
-                const diagnostics = error && typeof error === 'object' && 'diagnostics' in error ? error.diagnostics : undefined;
-                failed.push({
-                    index, id: atomId(scope.id, batch!.batchId, index, atom.itemKey),
-                    ...(atom.itemKey !== undefined ? { itemKey: atom.itemKey } : {}),
-                    error: error instanceof Error ? error.message : String(error),
-                    ...(Array.isArray(diagnostics) && { diagnostics }),
-                });
+                failed.push(failedItem(index, atomId(scope.id, batch!.batchId, index, atom.itemKey), error, atom.itemKey));
             }
         }
     }
@@ -163,6 +246,7 @@ async function prepare(
     const attrs = await blocks.batchGetBlockAttrs(client, items.map(item => item.id));
     const reuse: WriteItem[] = [];
     const pending: WriteItem[] = [];
+    let normalizedByLute = false;
     let identityConflict = failed.some(item => indexed.has(item.id));
     for (const item of items) {
         const child = indexed.get(item.id);
@@ -176,7 +260,8 @@ async function prepare(
             continue;
         }
         const saved = attrs?.[item.id];
-        const existing = child.markdown ? normalizeBlockRefQuoteStyle(child.markdown.trim()) : '';
+        const savedMarkdown = child.markdown ? normalizeBlockRefQuoteStyle(child.markdown.trim()) : '';
+        const existing = relation ? normalizeRelationAnchors(savedMarkdown, item.attrs) : savedMarkdown;
         const contentsMatch = existing && await sameMarkdown(client, existing, item.markdown);
         if (child.type !== 'p' || !contentsMatch || !saved || Object.entries(item.attrs).some(([key, value]) => saved[key] !== value)) {
             failed.push({ index: item.index, id: item.id, itemKey: item.itemKey, error: '稳定块已与本批计划不符，请核对既有内容、属性及批次顺序。' });
@@ -184,10 +269,21 @@ async function prepare(
             continue;
         }
         reuse.push(item);
+        normalizedByLute ||= existing !== item.markdown;
     }
     if (relation && items.length && !failed.length) {
-        const item = items[0];
-        await validateKnowledgeRelationMutation(client, permMgr, item.id, item.attrs, {}, new Map(), pending.length ? scope.notebook : undefined);
+        const attrsById = new Map(items.map(item => [item.id, item.attrs]));
+        const newIds = new Set(pending.map(item => item.id));
+        const relationFailures = await Promise.all(items.map(async item => {
+            try {
+                await validateKnowledgeRelationMutation(client, permMgr, item.id, item.attrs, {}, attrsById,
+                    newIds.has(item.id) ? scope.notebook : undefined, newIds);
+                return undefined;
+            } catch (error) {
+                return failedItem(item.index, item.id, error);
+            }
+        }));
+        failed.push(...relationFailures.filter(failure => failure !== undefined));
     }
     if (!relation && pending.length) {
         const collisions = await findReadableNameClaimCollisions(client, permMgr, pending.map(item => ({ id: item.id, name: item.attrs.name })));
@@ -196,6 +292,23 @@ async function prepare(
             if (!collisions.has(item.id)) continue;
             failed.push({ index: item.index, id: item.id, itemKey: item.itemKey, error: `知识原子 name 与既有可读块冲突：${item.attrs.name}。` });
             pending.splice(index, 1);
+        }
+    }
+    if (!relation && pending.some(item => item.artifactDigests) && (mode === 'bestEffort' || !failed.length)) {
+        const configuration = await loadToolConfigFromApiFileWithStatus(client);
+        const artifactReadEnabled = configuration.ok && configuration.config.file.enabled
+            && configuration.config.file.actions.read_project_source;
+        const reads = new Map<string, Promise<string | undefined>>();
+        for (let index = pending.length - 1; index >= 0; index--) {
+            const item = pending[index];
+            if (!item.artifactDigests) continue;
+            try {
+                if (!artifactReadEnabled) throw new Error('产物不可核验。项目源读取动作未启用或当前配置无法确认。');
+                await verifyArtifactDigests(client, permMgr, item, reads);
+            } catch (error) {
+                failed.push(failedItem(item.index, item.id, error, item.itemKey));
+                pending.splice(index, 1);
+            }
         }
     }
     if (pending.length && !(await validateRenderedItems(client, pending))) {
@@ -222,6 +335,7 @@ async function prepare(
             failed,
             ready,
             rolledBack: false,
+            ...(normalizedByLute && { warnings: ['normalized_by_lute'] }),
         },
     };
 }
@@ -241,7 +355,7 @@ export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMg
     if (!plan.ready) {
         if (plan.failed.length) {
             return { ...createJsonResult({ ...plan.summary, success: false, ids: plan.summary.existingIds,
-                error: { type: 'invalid_arguments', message: '批次预检失败，未提交新原子。' } }), isError: true };
+                error: { type: 'invalid_arguments', message: '批次预检失败，未提交新记录。' } }), isError: true };
         }
         return createJsonResult({ ...plan.summary, success: true, ids: plan.summary.existingIds, changed: false });
     }
@@ -256,7 +370,8 @@ export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMg
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
         try {
             observed = await prepare(client, permMgr, rawArgs);
-            if (!observed.pending.length && observed.reuse.length === plan.reuse.length + plan.pending.length) {
+            if (!observed.pending.length && observed.reuse.length === plan.reuse.length + plan.pending.length
+                && (!isRelation || !observed.failed.length)) {
                 return applyUiRefresh(client, createJsonResult({ ...observed.summary, success: true, changed: true,
                     ids: observed.summary.existingIds, partial: observed.failed.length > 0,
                     verification: isRelation ? 'endpoint-backlink-readback' : 'body-and-attribute-readback',

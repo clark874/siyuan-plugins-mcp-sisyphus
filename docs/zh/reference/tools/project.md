@@ -1,8 +1,10 @@
 # Project 工具
 
-`project` 为共享项目记忆提供一个有界、只读的机器接口。
+`project` 提供有界的项目记忆读取，以及受严格预检保护的进度和导图更新。
 
 ## `snapshot`
+
+日常接续用 `view="working_set"` 查看目标、进度、近期事件、阻塞和产物入口。传 `workstreams` 精确限定工作线，按需以 `eventLimit` 控制近期事件数量。
 
 必须在 `cwd`、`projectId`、`projectName` 中且仅选择一个。返回项目身份、进度投影、最近事件、会话、知识产物、已登记产物、服务端诊断和宿主本地探针基线。
 
@@ -17,6 +19,14 @@
 `sourceFreshness.declared` 分别记录项目状态或概况上的 `custom-progress-code-version`、`custom-progress-published-version`、`custom-progress-installed-version` 和 `custom-progress-runtime-version`。这些字段是项目声明。公开快照在文件工具和 `read_project_source` 均启用时，从已登记的 Git 清单读取根目录 `package.json`，将实读版本及提交核验结果放在 `sourceFreshness.checkout`。文件读取禁用时仍可读到项目声明。
 
 绑定版本与明确声明的代码版本不符时报告 `project_checkout_version_mismatch`。文件读到了版本，但提交或清单未通过核验时报告 `project_checkout_version_unverified`。同时检查状态与概况对同一版本字段的声明冲突。只有代码版本参与工作树比对，发布、磁盘安装、运行各有独立字段。历史正文中的版本叙述可供阅读，机器比较使用明确属性。
+
+## 更新进度与归档
+
+事件登记后，用 `advance_projection` 提交项目 ID、确切工作线（`project` 代表项目状态）、事件 ID、事实时间和要修改的字段。先预检，再使用回执提供的请求 ID 和状态哈希执行。动作验证事件是该投影的当前头部，将指定字段、最近事件和游标在同一事务内更新。
+
+`archive_progress` 按 `YYYY-MM` 处理有明确日期且已满 30 天的历史子项。先核对预览给出的条目和落点，再严格提交。历史块 ID 保留，原位置保留按月查阅入口。
+
+`sync_mindmap` 失败时可查看 `blockingDiagnostics`。确认某些无关工作线允许暂时滞后时，用 `allowStaleWorkstreams` 提交准确名称。导图会标记这些分支，仍检查项目和其他工作线的阻断项。
 
 ## 项目知识目录与续接
 

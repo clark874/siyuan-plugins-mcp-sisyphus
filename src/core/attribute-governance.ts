@@ -2,6 +2,7 @@ import type { SiYuanClient } from '../api/client';
 import * as blockApi from '../api/block';
 import type { PermissionManager } from './permissions';
 import { validateKnowledgeRelationMutation } from './knowledge-relations';
+import { EVIDENCE_DIGESTS_ATTRIBUTE } from './knowledge-write-contract';
 import { validateKnowledgeUpdateMutation } from './knowledge-update';
 
 export function normalizeAnchorToken(value: string): string {
@@ -55,6 +56,9 @@ export async function validateBlockAttributeMutation(
     id: string,
     attrs: Record<string, string>,
 ): Promise<Record<string, string>> {
+    if (Object.prototype.hasOwnProperty.call(attrs, EVIDENCE_DIGESTS_ATTRIBUTE)) {
+        throw new Error(`${EVIDENCE_DIGESTS_ATTRIBUTE} 只能由 fs.write_atoms 核验后写入。`);
+    }
     if (Object.prototype.hasOwnProperty.call(attrs, 'custom-progress-recent-event-id')) {
         throw new Error('未知进度属性 custom-progress-recent-event-id；请使用唯一合法字段 custom-progress-last-event-id。');
     }
