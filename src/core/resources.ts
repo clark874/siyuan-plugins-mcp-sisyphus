@@ -15,7 +15,7 @@ import {
     isKnownToolCategory,
 } from './help';
 import { renderChangelogResource } from './changelog';
-import { PLAYBOOK_IDS, PLAYBOOK_RESOURCE_TEMPLATE_URI, readWorkflowPlaybook } from './playbooks';
+import { PLAYBOOK_IDS, PLAYBOOK_RESOURCE_TEMPLATE_URI, listWorkflowRoutes, readWorkflowPlaybook } from './playbooks';
 import {
     AV_VARIANTS,
     BLOCK_VARIANTS,
@@ -500,6 +500,9 @@ export function listHelpResources() {
             description: 'Routes tasks to scenario-oriented SiYuan MCP skills.',
             mimeType: MIME_TYPE,
         },
+        ...listWorkflowRoutes().map(({ id, uri, intent }) => ({
+            uri, name: id, title: intent, description: intent, mimeType: MIME_TYPE,
+        })),
         ...PUBLIC_MCP_SKILLS.map((skill) => ({
             uri: `siyuan://skills/${skill.name}`,
             name: skill.name,

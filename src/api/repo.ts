@@ -4,11 +4,13 @@ export interface RepoSnapshot {
     id: string;
     memo?: string;
     tag?: string;
+    tags?: string[];
     created?: string;
     updated?: string;
     hCreated?: string;
     size?: number;
     count?: number;
+    files?: RepoSnapshotFileChange[];
     [key: string]: unknown;
 }
 
@@ -51,7 +53,7 @@ export interface RepoSnapshotFileContent {
 // 标签读取会遍历仓库全部快照标签，创建快照也可能等待仓库同步。
 const SNAPSHOT_REQUEST_OPTIONS = { timeoutMs: 15_000 };
 
-export async function createSnapshot(client: SiYuanClient, memo = ''): Promise<unknown> {
+export async function createSnapshot(client: SiYuanClient, memo = ''): Promise<{ id: string; created: boolean } | null> {
     return client.requestWrite('/api/repo/createSnapshot', { memo }, SNAPSHOT_REQUEST_OPTIONS);
 }
 
@@ -61,6 +63,10 @@ export async function tagSnapshot(client: SiYuanClient, id: string, name = ''): 
 
 export async function getRepoSnapshots(client: SiYuanClient, page = 1): Promise<RepoSnapshotsResult> {
     return client.requestRead<RepoSnapshotsResult>('/api/repo/getRepoSnapshots', { page }, SNAPSHOT_REQUEST_OPTIONS);
+}
+
+export async function getRepoSnapshotManifest(client: SiYuanClient, id: string): Promise<RepoSnapshotsResult> {
+    return client.requestRead('/api/repo/getRepoSnapshots', { id, includeFiles: true, page: 1 }, SNAPSHOT_REQUEST_OPTIONS);
 }
 
 export async function getRepoTagSnapshots(client: SiYuanClient): Promise<{ snapshots: RepoSnapshot[] }> {

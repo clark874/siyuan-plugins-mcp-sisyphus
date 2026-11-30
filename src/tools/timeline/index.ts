@@ -73,9 +73,14 @@ const timelineTool = defineTool<TimelineAction>({
         },
         compare_node: async ({ client, permMgr, rawArgs }) => {
             const parsed = TimelineCompareNodeSchema.parse(rawArgs);
-            const { denied } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId, 'read');
+            const { context, denied } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId, 'read');
             if (denied) return denied;
-            return createJsonResult(await compareTimelineNode(client, parsed));
+            if (context.documentId !== parsed.documentId) {
+                throw Object.assign(new Error('compare_node 需要文档根块 ID。'), { code: 'invalid_arguments' });
+            }
+            return createJsonResult(await compareTimelineNode(client, {
+                ...parsed, canReadHistoricalNotebook: (id) => permMgr.canRead(id),
+            }));
         },
         compare_recent: async ({ client, permMgr, rawArgs }) => {
             const parsed = TimelineCompareRecentSchema.parse(rawArgs);

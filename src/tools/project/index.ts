@@ -438,6 +438,13 @@ function parseArtifactPaths(markdown: string, manifestEntries: ProjectManifestEn
     return manifestEntries.filter((entry) => markdown.includes(entry.relativePath));
 }
 
+function declaresArtifact(markdown: string, artifactPath: string, allowSuffix = false): boolean {
+    const escaped = artifactPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefix = allowSuffix ? '/' : '';
+    const notation = !allowSuffix && /^(?:\/|[a-z]:\/)/i.test(artifactPath) ? '(?:file://)?' : '(?:\\./)?';
+    return new RegExp(`(?:^|[${prefix}\\s\`'"(<｜|\\[])${notation}${escaped}(?=$|[\\s\`'"\\])>，。；、｜|])`, 'u').test(markdown);
+}
+
 function eventSessionKeys(attrs: Record<string, string>): string[] {
     const keys: string[] = [];
     const progressProvider = attrs['custom-progress-provider'];
@@ -749,16 +756,34 @@ async function buildSnapshot(
         if (ids.length > 1) diagnostics.push({ code: 'duplicate_atom_name', severity: 'error', status: 'invalid', message: `项目知识产物存在重复 name：${name}。` });
     }
 
+    const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
+    const overview = projectState || projections.find(item => item.role === 'project-profile');
+    const workingSet = view === 'working_set' ? await Promise.all([
+        overview ? readWorkingProjection(client, overview.id) : null,
+        Promise.all(workstreams.slice(0, parsed.workstreams?.length ?? 10).map(async row => ({
+            id: row.id, workstream: row.workstream, lastEventId: row.attributes['custom-progress-last-event-id'] || null,
+            ...await readWorkingProjection(client, row.id),
+        }))),
+    ]) : null;
     const artifactIndex = projections.find((item) => item.role === 'artifact-index');
-    const artifactEntries = parseArtifactPaths(artifactIndex ? kramdownById[artifactIndex.id] || '' : '', record.manifest?.entries || []);
+    const projectArtifacts = parseArtifactPaths(artifactIndex ? kramdownById[artifactIndex.id] || '' : '', record.manifest?.entries || []);
+    let artifactEntries = projectArtifacts;
+    if (workingSet && parsed.workstreams) {
+        const notes = workingSet[1].map(row => row.artifactMarkdown.replace(/\\/g, '/'));
+        const possiblePaths = projectArtifacts.filter(entry => notes.some(note => declaresArtifact(note, entry.relativePath, true)));
+        const rootProbe = possiblePaths.find(entry => notes.some(note => declaresArtifact(note, entry.relativePath, true) && !declaresArtifact(note, entry.relativePath)));
+        const resolved = rootProbe && await resolveProjectSource(client, { projectId, relativePath: rootProbe.relativePath });
+        const root = resolved && rootProbe ? resolved.resolvedPath.replace(/\\/g, '/').slice(0, -rootProbe.relativePath.length) : '';
+        artifactEntries = possiblePaths.filter(entry => notes.some(note => declaresArtifact(note, entry.relativePath)
+            || (root && declaresArtifact(note, root + entry.relativePath))));
+    }
     const artifacts = [];
-    for (const entry of artifactEntries.slice(0, 100)) {
+    for (const entry of artifactEntries.slice(0, workingSet ? 10 : 100)) {
         const resolved = await resolveProjectSource(client, { projectId, relativePath: entry.relativePath });
         artifacts.push({ ...entry, resolvedPath: resolved.resolvedPath, exists: resolved.exists, pathType: resolved.pathType, revisionVerified: resolved.revisionVerified });
         if (!resolved.exists) diagnostics.push({ code: 'artifact_missing', severity: 'warning', status: 'missing', message: `权威产物不存在：${entry.relativePath}。` });
     }
 
-    const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
     const scopedWorkstreams = parsed.workstreams ? {
         requested: parsed.workstreams,
         missing: parsed.workstreams.filter(name => !workstreams.some(item => item.workstream === name)),
@@ -831,6 +856,20 @@ async function buildSnapshot(
         localPathsIncluded: artifacts.length > 0,
         localPathDisclosure: 'Only artifact-index entries are resolved; workspaceRoot and arbitrary relative paths are not returned.',
         ...(scopedWorkstreams ? { workstreamScope: scopedWorkstreams } : {}),
+        ...(workingSet ? { workingSet: {
+            current: overview && workingSet[0] ? {
+                id: overview.id,
+                fields: Object.fromEntries(Object.entries(workingSet[0].fields).filter(([key]) => !scopedWorkstreams || key !== 'artifacts')),
+                truncatedFields: workingSet[0].truncatedFields.filter(key => !scopedWorkstreams || key !== 'artifacts'),
+            } : null,
+            workstreams: workingSet[1].map(({ artifactMarkdown: _artifactMarkdown, ...row }) => row),
+            artifactScope: scopedWorkstreams ? {
+                basis: 'declared_workstream_paths',
+                projectIndexEntries: projectArtifacts.length,
+                matchedEntries: artifactEntries.length,
+                ...(artifactEntries.length ? {} : { reason: 'no_registered_paths_declared_in_selected_workstreams' }),
+            } : undefined,
+        } } : {}),
     };
 }
 
@@ -895,23 +934,15 @@ const projectTool = defineTool<ProjectAction>({
                 ? workflowRecommendation('kb-health-audit')
                 : diagnostics.some(row => ['project_state_lagging', 'workstream_state_lagging'].includes(row.code))
                     ? workflowRecommendation('milestone-compile') : undefined;
-            if (parsed.view === 'working_set' && 'projections' in result) {
-                const overview = result.projections.projectState || result.projections.projectProfile;
-                const allWorkstreams = result.projections.workstreams;
-                const streams = allWorkstreams.slice(0, parsed.workstreams?.length ?? 10);
-                const [current, workstreams] = await Promise.all([
-                    overview ? readWorkingProjection(client, overview.id) : null,
-                    Promise.all(streams.map(async row => ({ id: row.id, workstream: row.workstream,
-                        lastEventId: row.attributes['custom-progress-last-event-id'] || null,
-                        ...await readWorkingProjection(client, row.id) }))),
-                ]);
+            if (parsed.view === 'working_set' && 'projections' in result && result.workingSet) {
+                const { current, workstreams, artifactScope } = result.workingSet;
                 return createJsonResult({ action: parsed.action, view: parsed.view, status: result.status, project: result.project,
-                    goal: current?.fields.goal ?? null, current: overview && { id: overview.id, ...current }, workstreams,
+                    goal: current?.fields.goal ?? null, current, workstreams, artifactScope,
                     events: result.events.map(({ id, content, occurredAt, attributes }) => ({ id, occurredAt, workstream: attributes['custom-progress-workstream'] || null, eventText: clip(content, 300) })),
-                    artifacts: result.artifacts.slice(0, 10), artifactIndexId: result.projections.artifactIndex?.id ?? null,
+                    artifacts: result.artifacts, artifactIndexId: result.projections.artifactIndex?.id ?? null,
                     diagnostics: diagnostics.slice(0, 10), chronologyComplete: result.chronology.complete,
-                    pagination: { events: result.pagination.events, workstreams: { total: allWorkstreams.length, returned: workstreams.length },
-                        artifacts: { total: result.pagination.artifacts.total, returned: Math.min(10, result.artifacts.length) }, diagnostics: { total: diagnostics.length, returned: Math.min(10, diagnostics.length) } },
+                    pagination: { events: result.pagination.events, workstreams: { total: result.projections.workstreams.length, returned: workstreams.length },
+                        artifacts: { total: result.pagination.artifacts.total, returned: result.artifacts.length }, diagnostics: { total: diagnostics.length, returned: Math.min(10, diagnostics.length) } },
                     workstreamScope: result.workstreamScope, knowledgeProtocol: KNOWLEDGE_PROTOCOL, recommendedPlaybook,
                 });
             }

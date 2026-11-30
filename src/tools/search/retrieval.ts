@@ -5,7 +5,7 @@ import type { PermissionManager } from '../../core/permissions';
 import { redactText } from '../../shared/text-security';
 import { escapeSqlString } from '../internal/context';
 import { filterFullTextSearchResultByPermission } from './permission-filter';
-import { keywordSearchWithFallback } from './result-quality';
+import { keywordSearchWithFallback, priorArtKeywordTokens } from './result-quality';
 
 type Candidate = Record<string, any>;
 interface RetrievalArgs {
@@ -48,7 +48,8 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
     const [semantic, keyword] = await Promise.allSettled([
         hybrid ? retrieveHybridSemantic(client, semanticParams) : searchApi.semanticSearchBlock(client, semanticParams),
         hybrid ? keywordSearchWithFallback(client, { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types },
-            result => !!filterFullTextSearchResultByPermission(result, permMgr).blocks?.length) : Promise.resolve(null),
+            result => !!filterFullTextSearchResultByPermission(result, permMgr).blocks?.length,
+            true, args.retrievalMode === 'prior_art' ? priorArtKeywordTokens : undefined) : Promise.resolve(null),
     ]);
     const semanticTimedOut = semantic.status === 'rejected'
         && semantic.reason instanceof Error && /timeout/i.test(semantic.reason.message);

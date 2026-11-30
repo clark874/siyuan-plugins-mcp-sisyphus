@@ -1,3 +1,5 @@
+/// <reference lib="es2022.intl" />
+
 import type { SiYuanClient } from '../../api/client';
 import { fullTextSearchBlock } from '../../api/search';
 
@@ -8,6 +10,27 @@ type FulltextResponse = Awaited<ReturnType<typeof fullTextSearchBlock>>;
 export function splitSearchTokens(query: string): string[] {
     return [...new Set(query.split(/[\s,，。.；;：:、'"“”‘’()（）\[\]{}【】·！!？?]+/u)
         .map(token => token.trim()).filter(token => token.length >= 2 && /[\p{L}\p{N}]/u.test(token)))];
+}
+
+const hanWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+
+/** 查重的长中文主张只用有界词段做关键词回退。优先保留输入中的短语和符号。 */
+export function priorArtKeywordTokens(query: string): string[] {
+    const explicitTokens: string[] = [];
+    const segmentedTokens: string[] = [];
+    for (const token of splitSearchTokens(query)) {
+        for (const part of token.split(/(\p{Script=Han}{9,})/u)) {
+            if (part.length < 2 || !/[\p{L}\p{N}]/u.test(part)) continue;
+            if (!/^\p{Script=Han}{9,}$/u.test(part)) {
+                explicitTokens.push(part);
+                continue;
+            }
+            for (const { segment, isWordLike } of hanWordSegmenter.segment(part)) {
+                if (isWordLike && segment.length >= 2 && segment.length <= 16) segmentedTokens.push(segment);
+            }
+        }
+    }
+    return [...new Set([...explicitTokens, ...segmentedTokens.sort((left, right) => right.length - left.length)])];
 }
 
 const normalized = (text: string) => text.normalize('NFKC').toLowerCase();
@@ -39,12 +62,14 @@ export async function keywordSearchWithFallback(
     request: FulltextRequest,
     hasReadableHits: (response: FulltextResponse) => boolean,
     allowFallback = true,
+    selectTokens = splitSearchTokens,
 ) {
     const initial = await fullTextSearchBlock(client, request);
-    const tokens = splitSearchTokens(request.query).filter(token => token.length <= 128).slice(0, 8);
-    if (!allowFallback || (request.method ?? 0) !== 0 || (request.page ?? 1) !== 1 || tokens.length < 2 || hasReadableHits(initial)) {
+    if (!allowFallback || (request.method ?? 0) !== 0 || (request.page ?? 1) !== 1 || hasReadableHits(initial)) {
         return { result: initial };
     }
+    const tokens = selectTokens(request.query).filter(token => token.length <= 128).slice(0, 8);
+    if (tokens.length < 2) return { result: initial };
     const fallbackQuery = tokens.map(token => `"${token.replace(/"/g, '""')}"`).join(' OR ');
     try {
         const result = await fullTextSearchBlock(client, { ...request, method: 1, query: fallbackQuery });

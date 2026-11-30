@@ -32,6 +32,39 @@ describe('timeline 工具', () => {
         expect(result.stats.changedBlocks).toBe(1);
     });
 
+    it('通过标签的文档文件与实时正文比较，且检查历史笔记本读取权限', async () => {
+        const historicalNotebook = '20260805200000-abcdeft';
+        const tag = `sisyphustimeline_${DOC_ID}_节点`;
+        const snapshotId = 'a'.repeat(40);
+        const dom = (text: string) => `<div data-node-id="20260805200000-abcdefx" data-type="NodeParagraph"><div>${text}</div></div>`;
+        const request = vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+            if (endpoint === '/api/query/sql') return [{ id: DOC_ID, root_id: DOC_ID, box: 'nb-1', path: `/${DOC_ID}.sy`, type: 'd' }];
+            if (endpoint === '/api/attr/getBlockAttrs') return {
+                'custom-sisyphus-timeline': JSON.stringify([{ name: '节点', created: 123, scope: 'document', snapshotId, tag }]),
+            };
+            if (endpoint === '/api/repo/getRepoSnapshots' && data?.id === snapshotId && data?.includeFiles === true) {
+                return { snapshots: [{ id: snapshotId, tags: [tag], files: [{ id: 'file', path: `/${historicalNotebook}/${DOC_ID}.sy` }] }] };
+            }
+            if (endpoint === '/api/repo/openRepoSnapshotFile' && data?.id === 'file') return { content: dom('历史') };
+            if (endpoint === '/api/block/getBlockDOM') return { id: DOC_ID, dom: dom('当前') };
+            throw new Error(`未预期的调用 ${endpoint}`);
+        });
+        const client = createMockClient({ request });
+        const compare = (canRead?: (id: string) => boolean) => callTimelineTool(client, {
+            action: 'compare_node', documentId: DOC_ID, tag,
+        }, buildDefaultToolConfig().timeline, createMockPermissionManager({ canRead }));
+        expect(parseResult(await compare())).toMatchObject({
+            baselineDocumentFound: true, currentSource: 'live_document', currentSnapshotId: null, noChanges: false,
+            stats: { changedBlocks: 1 },
+            changes: [{ status: 'modified', old: { markdown: '历史' }, current: { markdown: '当前' } }],
+        });
+        expect(request.mock.calls.some(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toBe(false);
+        request.mockClear();
+        const denied = await compare(id => id !== historicalNotebook);
+        expect(parseResult(denied)).toMatchObject({ error: { type: 'permission_denied' } });
+        expect(request.mock.calls.some(([endpoint]) => endpoint === '/api/repo/openRepoSnapshotFile')).toBe(false);
+    });
+
     it('创建全局节点并返回稳定标签', async () => {
         let created = false;
         const client = createMockClient({ request: vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {

@@ -21,6 +21,7 @@ const CURSOR_ATTR = 'custom-progress-last-event-id';
 const UPDATED_ATTR = 'custom-progress-updated-at';
 const DAY_MS = 86_400_000;
 const ARCHIVE_ITEM_LIMIT = 40;
+const RECOMMENDED_MAX_HOT_ZONE_BYTES = 10_000;
 const ARCHIVE_MONTH_ATTR = 'custom-progress-archive-month';
 const ARCHIVE_ITEM_ATTR = 'custom-progress-archive-month-index';
 const CONTENT_DOM = /(<div\b[^>]*\bcontenteditable="true"[^>]*>)([\s\S]*?)(<\/div>)/;
@@ -28,7 +29,7 @@ const CONTENT_DOM = /(<div\b[^>]*\bcontenteditable="true"[^>]*>)([\s\S]*?)(<\/di
 const projectionLabels = {
     goal: ['项目目标', '目标'],
     phase: ['当前阶段', '阶段'],
-    progress: ['当前进度', '进度', '当前焦点', '焦点'],
+    progress: ['当前进展', '进展', '当前进度', '进度', '当前焦点', '焦点'],
     recentDone: ['最近完成', '最近完成事项'],
     nextStep: ['唯一下一步', '下一步'],
     blockers: ['当前阻塞', '阻塞'],
@@ -46,30 +47,32 @@ function sameType(block: Child, type: 'p' | 'l' | 'i' | 'h'): boolean {
 }
 
 function fieldLabel(value: string | undefined) {
-    return value?.trimStart().match(/^(?:[-*+] |\d+[.)] )?(\*{1,2})?([^：:\n*]{1,40})\1?\s*[：:]\1?[ \t]*/u);
+    return value?.trimStart().match(/^(?:[-*+] |\d+[.)] )?(\*{1,2})?([^：:\n*（(]{1,40}?)(?:[ \t]*(?:（[^）\n]{1,160}）|\([^)\n]{1,160}\)))?\1?[ \t]*[：:]\1?[ \t]*/u);
 }
 
 function matchField(items: Child[], labels: readonly string[]) {
     const fieldName = (item: Child) => fieldLabel(item.markdown)?.[2]?.trim() || '';
     const matches = items.filter(item => sameType(item, 'i') && labels.includes(fieldName(item)));
-    const explicitProgress = labels === projectionLabels.progress ? matches.filter(item => ['当前进度', '进度'].includes(fieldName(item))) : [];
+    const explicitProgress = labels === projectionLabels.progress ? matches.filter(item => ['当前进展', '进展', '当前进度', '进度'].includes(fieldName(item))) : [];
     return explicitProgress.length ? explicitProgress : matches;
 }
 
 export async function readWorkingProjection(client: SiYuanClient, id: string) {
     const fields: Partial<Record<keyof typeof projectionLabels, string>> = {};
     const truncatedFields: string[] = [];
+    let artifactMarkdown = '';
     const children = await childBlocks(client, id);
     for (const [key, labels] of Object.entries(projectionLabels) as Array<[keyof typeof projectionLabels, readonly string[]]>) {
         if (key === 'recentEvents' || key === 'history') continue;
         const matches = matchField(children, labels);
         if (matches.length !== 1) continue;
-        const markdown = matches[0].markdown || '';
+        const markdown = matches[0].markdown?.trimStart() || '';
         const value = markdown.slice(fieldLabel(markdown)?.[0].length).trim();
+        if (key === 'artifacts') artifactMarkdown = value;
         fields[key] = value.length > 1000 ? `${value.slice(0, 1000)}…` : value;
         if (value.length > 1000) truncatedFields.push(key);
     }
-    return { fields, truncatedFields };
+    return { fields, truncatedFields, artifactMarkdown };
 }
 
 function fail(message: string, code = 'invalid_arguments'): never {
@@ -119,7 +122,9 @@ async function readProgressScope(client: SiYuanClient, permMgr: PermissionManage
         const stream = role === 'project-state' ? 'project' : role === 'workstream-state' ? attributes['custom-progress-workstream'] : '';
         return stream ? [{ id: list.id, stream, attributes }] : [];
     });
-    return { pageId, hubId, context, children, projections };
+    const stageLedgerLists = lists.filter(({ id }) => attrs[id]?.['custom-progress-project-id'] === projectId
+        && attrs[id]?.['custom-progress-role'] === 'stage-ledger');
+    return { pageId, hubId, context, children, projections, stageLedgerLists };
 }
 
 function eventTime(value: string): number {
@@ -252,7 +257,7 @@ export async function advanceProjectProjection(client: SiYuanClient, permMgr: Pe
 function entryDate(markdown: string): string | undefined {
     const lead = markdown.trimStart().replace(/^(?:[-*+] |\d+[.)] )/, '').replace(/^(?:\*{1,2}|\[|【|\u00a0| )+/u, '');
     const date = /^(\d{4})[-年](\d{1,2})[-月](\d{1,2})(?:日|(?=$|\D))/u.exec(lead);
-    if (!date) return;
+    if (!date || /^(?:[\s*_）)】\]]*)(?:[-—–－~～]|至|到)\s*(?:[*_（(【\[]*)\d/u.test(lead.slice(date[0].length))) return;
     const iso = `${date[1]}-${date[2].padStart(2, '0')}-${date[3].padStart(2, '0')}`;
     const parsed = Date.parse(iso);
     if (Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === iso) return iso;
@@ -292,23 +297,39 @@ async function archivePlan(client: SiYuanClient, permMgr: PermissionManager, inp
     if (input.workstream && !projections.length) fail('找不到指定工作线的状态投影。');
     const nested = (await Promise.all(projections.map(item => completionLists(client, item.id)))).flat();
     const direct: Child[] = [];
+    const diagnostics: Array<{ code: string; message: string; blockIds?: string[]; count?: number }> = [];
+    const scannedSections = ['projection_recent_done', 'projection_history'];
+    const matchesMonth = (child: Child) => {
+        const date = entryDate(child.markdown || child.content || '');
+        return date !== undefined && date.startsWith(`${input.month}-`) && date < cut;
+    };
     if (!input.workstream) {
         let inHistory = false;
-        const projectionIds = new Set(scope.projections.map(item => item.id));
+        const reserved = new Set([...scope.projections, ...scope.stageLedgerLists].map(item => item.id));
         for (const child of scope.children) {
             if (sameType(child, 'h')) inHistory = child.content?.trim() === '历史进展';
-            else if (inHistory && sameType(child, 'l') && !projectionIds.has(child.id)) direct.push(child);
+            else if (inHistory && sameType(child, 'l') && !reserved.has(child.id)) direct.push(child);
         }
+        scannedSections.push('top_level_history_lists');
+        if (scope.stageLedgerLists.length === 1) {
+            direct.push(scope.stageLedgerLists[0]);
+            scannedSections.push('stage_ledger');
+        } else if (scope.stageLedgerLists.length > 1) {
+            diagnostics.push({ code: 'archive_stage_ledger_ambiguous', message: '发现多个阶段台账，须核对唯一台账后再纳入归档。', blockIds: scope.stageLedgerLists.map(item => item.id) });
+        }
+        const scanned = new Set(direct.map(item => item.id));
+        const unclassified = scope.children.filter(child => (sameType(child, 'p') || sameType(child, 'l'))
+            && !reserved.has(child.id) && !scanned.has(child.id) && matchesMonth(child));
+        if (unclassified.length) diagnostics.push({ code: 'archive_unclassified_top_level_history',
+            message: '这些顶层日期块未登记在历史归档范围内，请先核对归属，再移入明确的历史进展列表。',
+            blockIds: unclassified.slice(0, ARCHIVE_ITEM_LIMIT).map(item => item.id), count: unclassified.length });
     }
     const sources = [];
     let totalCandidates = 0;
     let pending = ARCHIVE_ITEM_LIMIT;
     for (const list of [...nested, ...direct]) {
         const children = await childBlocks(client, list.id);
-        const dated = children.filter(child => {
-            const date = entryDate(child.markdown || '');
-            return sameType(child, 'i') && date && date.startsWith(`${input.month}-`) && date < cut;
-        });
+        const dated = children.filter(child => sameType(child, 'i') && matchesMonth(child));
         totalCandidates += dated.length;
         const chosen = dated.slice(0, pending);
         pending -= chosen.length;
@@ -320,10 +341,14 @@ async function archivePlan(client: SiYuanClient, permMgr: PermissionManager, inp
         sources.push({ listId: list.id, indexIds, children, chosen });
     }
     const archive = await locateMonthlyArchive(client, scope, input.month);
-    const hotStateIds = new Set(projections.map(item => item.id));
-    const hotZoneBytes = [...scope.children.filter(child => hotStateIds.has(child.id)), ...direct]
+    const hotStateIds = new Set([...projections, ...direct].map(item => item.id));
+    const hotZoneBytes = scope.children.filter(child => hotStateIds.has(child.id))
         .reduce((bytes, child) => bytes + Buffer.byteLength(child.markdown || '', 'utf8'), 0);
-    return { scope, archive, sources, totalCandidates, hotZoneBytes };
+    if (!totalCandidates && hotZoneBytes > RECOMMENDED_MAX_HOT_ZONE_BYTES) {
+        diagnostics.push({ code: 'archive_no_eligible_items_in_scanned_sections',
+            message: '已扫描区域超过建议容量，本月没有单独标明日期且超过三十天的列表项。请根据扫描区段和旧格式提示核对原文。' });
+    }
+    return { scope, archive, sources, totalCandidates, hotZoneBytes, hotStateIds, scannedSections, diagnostics };
 }
 
 export async function readProjectArchiveWriteState(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>) {
@@ -334,7 +359,8 @@ export async function readProjectArchiveWriteState(client: SiYuanClient, permMgr
         targetIds: [plan.scope.pageId, ...plan.sources.map(list => list.listId)],
         summary: { projectId: input.projectId, month: input.month, archivePageId: plan.archive.id ?? null,
             candidateCount: plan.totalCandidates, movingBlockIds: plan.sources.flatMap(list => list.chosen.map(item => item.id)),
-            hotZoneBytes: plan.hotZoneBytes, recommendedMaxHotZoneBytes: 10_000 },
+            hotZoneBytes: plan.hotZoneBytes, recommendedMaxHotZoneBytes: RECOMMENDED_MAX_HOT_ZONE_BYTES,
+            scannedSections: plan.scannedSections, diagnostics: plan.diagnostics },
     };
 }
 
@@ -350,7 +376,8 @@ function archiveIndexDom(id: string, archiveId: string, month: string): string {
 export async function archiveProjectProgress(client: SiYuanClient, permMgr: PermissionManager, input: Archive, verifiedHash?: string) {
     const plan = await archivePlan(client, permMgr, input);
     if (verifiedHash && verifiedHash !== archiveHash(input, plan)) fail('归档范围在预检后变化，未执行写入。', 'state_changed');
-    const status = { projectId: input.projectId, pageId: plan.scope.pageId, month: input.month, recommendedMaxHotZoneBytes: 10_000 };
+    const status = { projectId: input.projectId, pageId: plan.scope.pageId, month: input.month,
+        recommendedMaxHotZoneBytes: RECOMMENDED_MAX_HOT_ZONE_BYTES, scannedSections: plan.scannedSections, diagnostics: plan.diagnostics };
     const selectedIds = plan.sources.flatMap(source => source.chosen.map(child => child.id));
     if (!selectedIds.length) return { ...status, status: 'unchanged', changed: false, archivePageId: plan.archive.id ?? null, movedBlockIds: [], hotZoneBytes: plan.hotZoneBytes };
     let archive = plan.archive;
@@ -399,8 +426,7 @@ export async function archiveProjectProgress(client: SiYuanClient, permMgr: Perm
             || source.chosen.some(item => actualById.get(item.id)?.markdown !== item.markdown)) fail('归档事务已提交，条目、原列表或索引回读不一致；请先核对。', 'readback_mismatch');
     }
     const currentPage = await childBlocks(client, plan.scope.pageId);
-    const hotStateIds = new Set([...plan.scope.projections.map(item => item.id), ...plan.sources.map(source => source.listId)]);
-    const hotZoneBytes = currentPage.filter(child => hotStateIds.has(child.id)).reduce((bytes, child) => bytes + Buffer.byteLength(child.markdown || '', 'utf8'), 0);
+    const hotZoneBytes = currentPage.filter(child => plan.hotStateIds.has(child.id)).reduce((bytes, child) => bytes + Buffer.byteLength(child.markdown || '', 'utf8'), 0);
     return { ...status, status: 'archived', changed: true, archivePageId: archiveId, movedBlockIds: selectedIds, hotZoneBytes,
         remainingCandidates: plan.totalCandidates - selectedIds.length, indexBlockIds: [...indexIds.values()] };
 }

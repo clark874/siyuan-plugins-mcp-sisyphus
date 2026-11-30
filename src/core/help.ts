@@ -168,7 +168,7 @@ export const TAG_ACTION_HINTS: Partial<Record<TagAction, string>> = {
 export const TIMELINE_ACTION_HINTS: Partial<Record<TimelineAction, string>> = {
     list_nodes: 'Use global scope without documentId or document/all scope with documentId.',
     create_node: '创建命名快照节点。文档节点也使用全局仓库，请逐次创建；超时后先查 list_nodes，再决定是否补建。',
-    compare_node: 'Compares one document with a tagged node.',
+    compare_node: '只读比较指定标签中的文档和当前正文。需要内核支持按快照 ID 读取文件清单，涉及历史笔记本时检查读取权限。',
     compare_recent: 'Reads the newest different native document-history checkpoint.',
 };
 export const SYSTEM_ACTION_HINTS: Partial<Record<SystemAction, string>> = {

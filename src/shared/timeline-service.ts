@@ -2,16 +2,13 @@ import * as blockApi from '../api/block';
 import type { SiYuanClient } from '../api/client';
 import * as repoApi from '../api/repo';
 import {
-    buildChangedFiles,
     diffSnapshotBlocks,
     getBlockDiffLineStats,
-    getDocumentIdFromSnapshotFile,
     getRestoreBlockPayload,
     getRestoreInsertPlan,
     getSnapshotFileId,
     getUpdateBlockPayload,
     type BlockDiffEntry,
-    type ChangedSnapshotFile,
     type SnapshotBlock,
 } from '../ui/version-control/block-diff';
 import {
@@ -76,7 +73,9 @@ export interface TimelineComparisonBlock {
 export interface TimelineComparisonResult {
     node: TimelineNodeRecord;
     documentId: string;
-    currentSnapshotId: string;
+    baselineDocumentFound: boolean;
+    currentSnapshotId: null;
+    currentSource: 'live_document';
     noChanges: boolean;
     stats: {
         addedLines: number;
@@ -93,13 +92,10 @@ export interface TimelineComparisonResult {
 }
 
 interface InternalTimelineComparison extends TimelineComparisonResult {
-    file?: ChangedSnapshotFile;
+    oldFile?: repoApi.RepoSnapshotFileChange;
     oldFileId: string;
-    currentFileId: string;
     allEntries: BlockDiffEntry[];
 }
-
-const CURRENT_SNAPSHOT_MEMO_PREFIX = '[Sisyphus Timeline Current]';
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -149,13 +145,14 @@ async function writeDocumentNodes(client: SiYuanClient, documentId: string, node
 async function createAndLocateSnapshot(client: SiYuanClient, memo: string): Promise<TimelineSnapshot> {
     const before = await repoApi.getRepoSnapshots(client, 1);
     const beforeIds = new Set((before.snapshots ?? []).map((snapshot) => snapshot.id));
-    await repoApi.createSnapshot(client, memo);
+    const result = await repoApi.createSnapshot(client, memo);
+    if (typeof result?.id === 'string' && result.id) return { id: result.id, memo };
     const after = await repoApi.getRepoSnapshots(client, 1);
     const ordered = sortSnapshotsNewestFirst(after.snapshots ?? []);
-    const created = ordered.find((snapshot) => snapshot.id && !beforeIds.has(snapshot.id) && snapshot.memo === memo)
-        ?? ordered.find((snapshot) => snapshot.id && !beforeIds.has(snapshot.id));
-    if (!created?.id) {
-        throw new Error('Snapshot was created, but the new snapshot could not be located.');
+    const matches = ordered.filter((snapshot) => snapshot.id && !beforeIds.has(snapshot.id) && snapshot.memo === memo);
+    const [created] = matches;
+    if (matches.length !== 1 || !created?.id) {
+        throw new Error('内核未返回快照 ID，无法按备注确定新快照。请先在时间线检查，再决定是否重试。');
     }
     return created;
 }
@@ -301,10 +298,41 @@ export async function deleteTimelineNode(
     };
 }
 
-function matchesDocument(file: ChangedSnapshotFile, documentId: string): boolean {
-    return file.documentId === documentId
-        || getDocumentIdFromSnapshotFile(file.oldFile) === documentId
-        || getDocumentIdFromSnapshotFile(file.newFile) === documentId;
+async function readTaggedDocumentManifest(client: SiYuanClient, tag: string, documentId: string) {
+    // 文档上的节点索引只是定位线索，仍用内核的快照标签复核。
+    if (extractTimelineDocumentId(tag) === documentId) {
+        const attrs = await blockApi.getBlockAttrs(client, documentId);
+        const node = parseTimelineNodeRecords(attrs?.[TIMELINE_NODE_ATTR_KEY])
+            .find((candidate) => candidate.scope === 'document' && candidate.tag === tag);
+        if (node && /^[0-9a-f]{40}$/u.test(node.snapshotId)) {
+            const manifest = await repoApi.getRepoSnapshotManifest(client, node.snapshotId);
+            const snapshot = manifest.snapshots?.find((candidate) => candidate.id === node.snapshotId && candidate.tags?.includes(tag));
+            if (snapshot) return { snapshot, node };
+        }
+    }
+    const { snapshot: tagged, node } = await resolveTaggedNode(client, tag, documentId);
+    const manifest = await repoApi.getRepoSnapshotManifest(client, tagged.id);
+    return { snapshot: manifest.snapshots?.find((candidate) => candidate.id === tagged.id), node };
+}
+
+function findTaggedDocumentFile(
+    snapshot: repoApi.RepoSnapshot | undefined,
+    documentId: string,
+    canReadHistoricalNotebook?: (id: string) => boolean,
+) {
+    if (!snapshot || (!Array.isArray(snapshot.files) && snapshot.count !== 0)) {
+        throw new Error('内核没有返回指定标签的快照文件清单，无法核对文档。可使用 compare_recent 比较近期文档历史。');
+    }
+    const matches = (snapshot.files ?? []).filter((file) => file.path?.split('/').at(-1) === `${documentId}.sy`);
+    if (matches.length > 1) throw new Error('指定快照有多个同 ID 的文档文件，无法确定比较基线。');
+    const [file] = matches;
+    if (file && canReadHistoricalNotebook) {
+        const notebook = file.path?.replace(/^\//, '').split('/')[0];
+        if (!notebook || !/^\d{14}-[a-z0-9]{7}$/u.test(notebook) || !canReadHistoricalNotebook(notebook)) {
+            throw Object.assign(new Error('该文档在历史快照中的笔记本不可读。'), { code: 'permission_denied' });
+        }
+    }
+    return file;
 }
 
 function publicBlock(block: SnapshotBlock | undefined): TimelineComparisonBlock | undefined {
@@ -340,21 +368,21 @@ async function compareTimelineNodeInternal(
         page?: number;
         pageSize?: number;
         includeUnchanged?: boolean;
+        canReadHistoricalNotebook?: (id: string) => boolean;
     },
 ): Promise<InternalTimelineComparison> {
-    const { snapshot, node } = await resolveTaggedNode(client, options.tag, options.documentId);
-    const currentMemo = `${CURRENT_SNAPSHOT_MEMO_PREFIX} ${options.documentId} ${new Date().toISOString()}`;
-    const currentSnapshot = await createAndLocateSnapshot(client, currentMemo);
-    const diff = await repoApi.diffRepoSnapshots(client, snapshot.id, currentSnapshot.id);
-    const file = buildChangedFiles(diff as Record<string, repoApi.RepoSnapshotFileChange[] | unknown>)
-        .find((item) => matchesDocument(item, options.documentId));
-    const oldFileId = getSnapshotFileId(file?.oldFile);
-    const currentFileId = getSnapshotFileId(file?.newFile);
-    const [oldFile, currentFile] = await Promise.all([
+    const { snapshot, node } = await readTaggedDocumentManifest(client, options.tag, options.documentId);
+    const oldFile = findTaggedDocumentFile(snapshot, options.documentId, options.canReadHistoricalNotebook);
+    const oldFileId = getSnapshotFileId(oldFile);
+    if (oldFile && !oldFileId) throw new Error('指定快照的文档文件缺少可读标识。');
+    const [historical, current] = await Promise.all([
         oldFileId ? repoApi.openRepoSnapshotFile(client, oldFileId) : Promise.resolve(undefined),
-        currentFileId ? repoApi.openRepoSnapshotFile(client, currentFileId) : Promise.resolve(undefined),
+        blockApi.getBlockDOM(client, options.documentId),
     ]);
-    const allEntries = diffSnapshotBlocks(oldFile?.content ?? '', currentFile?.content ?? '');
+    if (typeof current?.dom !== 'string' || (oldFileId && typeof historical?.content !== 'string')) {
+        throw new Error('无法读取完整的文档比较内容。');
+    }
+    const allEntries = diffSnapshotBlocks(historical?.content ?? '', current.dom);
     const visibleEntries = options.includeUnchanged ? allEntries : allEntries.filter((entry) => entry.status !== 'unchanged');
     const page = paginate(visibleEntries, options.page ?? 1, options.pageSize ?? 20);
     const lineStats = getBlockDiffLineStats(allEntries);
@@ -362,8 +390,10 @@ async function compareTimelineNodeInternal(
     return {
         node,
         documentId: options.documentId,
-        currentSnapshotId: currentSnapshot.id,
-        noChanges: !file || changed.length === 0,
+        baselineDocumentFound: Boolean(oldFile),
+        currentSnapshotId: null,
+        currentSource: 'live_document',
+        noChanges: changed.length === 0,
         stats: {
             addedLines: lineStats.added,
             removedLines: lineStats.removed,
@@ -376,9 +406,8 @@ async function compareTimelineNodeInternal(
         total: page.total,
         pageCount: page.pageCount,
         hasMore: page.hasMore,
-        file,
+        oldFile,
         oldFileId,
-        currentFileId,
         allEntries,
     };
 }
@@ -391,10 +420,11 @@ export async function compareTimelineNode(
         page?: number;
         pageSize?: number;
         includeUnchanged?: boolean;
+        canReadHistoricalNotebook?: (id: string) => boolean;
     },
 ): Promise<TimelineComparisonResult> {
     const result = await compareTimelineNodeInternal(client, options);
-    const { file: _file, oldFileId: _oldFileId, currentFileId: _currentFileId, allEntries: _allEntries, ...publicResult } = result;
+    const { oldFile: _oldFile, oldFileId: _oldFileId, allEntries: _allEntries, ...publicResult } = result;
     return publicResult;
 }
 
@@ -433,8 +463,7 @@ export async function rollbackTimelineBlock(
     } else if (entry.status === 'removed' && entry.oldBlock) {
         const plan = getRestoreInsertPlan(entry, comparison.allEntries, {
             documentId: options.documentId,
-            oldFile: comparison.file?.oldFile,
-            newFile: comparison.file?.newFile,
+            oldFile: comparison.oldFile,
         });
         if (plan.parentIDs.length === 0) throw new Error('No safe insertion position could be resolved for the removed block.');
         const payload = getRestoreBlockPayload(entry);

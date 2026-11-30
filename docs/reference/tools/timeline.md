@@ -6,7 +6,7 @@ Use `timeline` to list or create named snapshot nodes and compare one document w
 | --- | --- | --- |
 | `list_nodes` | `scope` | `document` and `all` also require `documentId`. |
 | `create_node` | `name`, `scope` | Document scope also requires `documentId`. |
-| `compare_node` | `documentId`, `tag` | Returns paginated block changes. |
+| `compare_node` | `documentId`, `tag` | 只读比较标签文档和当前正文（思源 3.8.6 起支持文件清单），返回分页块级差异。 |
 | `compare_recent` | `documentId` | Reads the newest different native history checkpoint. |
 
 Document nodes also use workspace-wide snapshots. Create one node at a time. Each repository snapshot or tag request has a 15-second timeout, including tag readback after a strict write. After a timeout, check the tag with `list_nodes` before creating another node.

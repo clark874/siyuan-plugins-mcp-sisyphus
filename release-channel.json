@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "version": "0.23.0",
-  "releaseUrl": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/tag/v0.23.0",
+  "version": "0.23.1",
+  "releaseUrl": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/tag/v0.23.1",
   "package": {
-    "url": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/download/v0.23.0/package.zip",
-    "sha256": "f116b84a3d2cb42ffd3244dce58192439b87e999f8a64a6aecf1c91d9ef028a8"
+    "url": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/download/v0.23.1/package.zip",
+    "sha256": "8c448abe25e16eaa60d5245a6fd5754d58e116c43738efdbc2bd206a8ddb80bf"
   },
   "agentKit": {
-    "url": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/download/v0.23.0/siyuan-agent-kit.zip",
-    "sha256": "f702cb667f2a4a96668cd7abd1f98df45413edcf4ca3aacdc94f9bae39c9d2c9"
+    "url": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus/releases/download/v0.23.1/siyuan-agent-kit.zip",
+    "sha256": "8f94ad940d3b86ab9c669cbde5abcba27e7ed96dc42509f630ffaeda2862714a"
   },
   "minimumSiYuanVersion": "2.9.0",
   "recommendedSiYuanVersion": "3.8.12"

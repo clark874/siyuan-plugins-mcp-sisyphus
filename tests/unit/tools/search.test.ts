@@ -119,20 +119,29 @@ describe('search tool filtering', () => {
         expect(withoutFallback.queryHint).toContain('不等于库中不存在');
     });
 
-    it('先行成果核对保留范围内已有证据的核验块，排除草稿和范围外的引用目标', async () => {
+    it('长中文主张通过分词召回，并区分已核验证据、来源核对和草稿', async () => {
         const verified = { id: '20261101000000-proved1', root_id: 'inside', box: 'allowed', path: '/inside.sy', type: 'p', content: '已核验推导结论' };
         const executed = { ...verified, id: '20261101000000-execut1', content: '已有执行记录' };
         const draft = { ...verified, id: '20261101000000-draft01', content: '新方案草稿' };
+        const sourceChecked = { ...verified, id: '20261101000000-source1', content: '统计识别条件的早期定理' };
         const ref = { ...verified, id: '20261101000000-ref0001' };
         const outside = { ...verified, id: '20261101000000-cover01', path: '/outside.sy' };
         const decision = { ...verified, id: '20261101000000-decide1', content: '经裁决排除在当前稿件之外' };
         const warning = { ...verified, id: '20261101000000-warn001', content: '证据范围警告' };
         const relationId = '20261101000000-link001';
+        const query = '这篇论文回顾交叉滞后理论与统计识别条件；识别';
+        let blocks = [draft, ref, executed, verified, decision, sourceChecked];
         const attr = (block: { id: string }, name: string, value: string) => ({ block_id: block.id, name, value });
         const request = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
             if (endpoint === '/api/search/semanticSearchBlock' || endpoint === '/api/search/fullTextSearchBlock') {
                 expect(body.paths).toEqual(['allowed/inside.sy']);
-                return { blocks: [draft, ref, executed, verified, decision], matchedBlockCount: 5, pageCount: 1 };
+                if (endpoint === '/api/search/semanticSearchBlock' || body.method !== 1) {
+                    expect(body.query).toBe(query);
+                    return { blocks: [] };
+                }
+                expect(body.query).toMatch(/"识别"/u);
+                expect(body.query).not.toContain(query);
+                return { blocks, matchedBlockCount: blocks.length, pageCount: 1 };
             }
             const stmt = String(body.stmt);
             if (stmt.includes('prior_art_project_paths')) return [verified, outside];
@@ -143,6 +152,8 @@ describe('search tool filtering', () => {
                 attr(verified, 'custom-verification-evidence', '复算记录'),
                 attr(executed, 'custom-verification-status', 'execution-verified'),
                 attr(executed, 'custom-verification-evidence', '执行记录'),
+                attr(sourceChecked, 'custom-atom-type', 'summary'),
+                attr(sourceChecked, 'custom-verification-status', 'source-checked'),
                 attr(decision, 'custom-atom-type', 'decision'),
                 attr(decision, 'custom-verification-status', 'source-checked'),
                 attr(warning, 'custom-atom-type', 'warning'),
@@ -150,7 +161,7 @@ describe('search tool filtering', () => {
             ];
             if (stmt.includes('SELECT id, root_id, box, path, hpath, type, subtype, name, alias, content, markdown,') && stmt.includes('FROM blocks WHERE id IN')) {
                 expect(stmt).toContain("scope.value='research'");
-                return [draft, ref, verified, outside, executed, decision];
+                return [draft, ref, verified, outside, executed, decision, sourceChecked];
             }
             if (stmt.includes('FROM attributes anchor')) return [{
                 relation_id: relationId, relation_box: 'allowed', kind: 'constrained-by',
@@ -161,20 +172,30 @@ describe('search tool filtering', () => {
             return [];
         });
         const permMgr = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
-        const result = parseResult(await callSearchTool(createMockClient({ request }), {
-            action: 'knowledge', retrievalMode: 'prior_art', namespaceMode: 'off', query: '核验 推导', paths: ['/inside.sy'], projectId: 'research',
+        const run = async () => parseResult(await callSearchTool(createMockClient({ request }), {
+            action: 'knowledge', retrievalMode: 'prior_art', namespaceMode: 'off', query, paths: ['/inside.sy'], projectId: 'research',
         }, buildDefaultToolConfig().search, permMgr as never));
-        expect(result).toMatchObject({
+        expect(await run()).toMatchObject({
             retrievalMode: 'prior_art',
+            keywordFallback: { status: 'applied', tokens: expect.arrayContaining(['识别']) },
             priorArt: {
                 scope: { projectId: 'research', searchedProjectPathCount: 1 },
-                recordedVerifiedCandidates: 2, excludedUnverified: 2, noveltyEstablished: false,
+                recordedVerifiedCandidates: 2, recordedSourceCheckedCandidates: 2, excludedUnverified: 1, noveltyEstablished: false,
                 precedents: [{ id: verified.id }, { id: executed.id }],
+                sourceCheckedPrecedents: [{ id: sourceChecked.id, verificationStatus: 'source-checked' }],
                 warnings: [{ id: warning.id, viaRelation: [{ fromId: verified.id, relationBlockId: relationId }] }],
                 decisions: [{ id: decision.id, verificationStatus: 'source-checked' }],
             },
             data: [{ id: verified.id, verificationStatus: 'evidence-verified', verificationEvidence: '复算记录' }, { id: executed.id }],
         });
+
+        blocks = [sourceChecked];
+        const sourcesOnly = await run();
+        expect(sourcesOnly).toMatchObject({
+            data: [], confidence: 'weak', matchedTokens: ['识别'],
+            priorArt: { sourceCheckedPrecedents: [{ id: sourceChecked.id }] },
+        });
+        expect(sourcesOnly).not.toHaveProperty('negativeResultScope');
     });
 
     it('按目录和原子元数据分页，只返回可读块', async () => {

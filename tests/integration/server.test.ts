@@ -86,6 +86,9 @@ describe('MCP 服务集成', () => {
         expect(bootstrap.isError).not.toBe(true);
         const { workflowRoutes: routes } = bootstrap.structuredContent as { workflowRoutes: Array<{ id: string; uri: string; intent: string }> };
         expect(routes.length).toBeLessThanOrEqual(8);
+        const { resources } = await client.listResources();
+        expect(resources.filter(({ uri }) => uri.startsWith('siyuan://playbooks/')).map(({ uri }) => uri))
+            .toEqual(routes.map(({ uri }) => uri));
         const route = routes.find(({ intent }) => intent.includes('先查内库先例'));
         expect(route).toMatchObject({ id: 'prior-art-gate', uri: 'siyuan://playbooks/prior-art-gate' });
         const uri = route!.uri;

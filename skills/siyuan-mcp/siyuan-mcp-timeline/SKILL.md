@@ -25,7 +25,7 @@ Keep the returned `tag` as the stable identifier. After content changes, compare
 timeline(action="compare_node", documentId="<doc-id>", tag="<timeline-tag>", page=1, pageSize=20, includeUnchanged=false)
 ```
 
-`compare_node` creates an untagged current-state workspace snapshot before calculating the document diff. Paginate changed blocks with `page` and `pageSize`; request unchanged blocks only when they are required for context.
+`compare_node` 读取该标签中的文档和当前正文（思源 3.8.6 起支持文件清单），分页返回差异。使用 `page` 与 `pageSize`，需要上下文时再读取未变更块。
 
 For a read-only answer to “what changed recently?”, use:
 

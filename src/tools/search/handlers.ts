@@ -565,7 +565,7 @@ function hasVerifiedPriorEvidence(metadata?: AnchorTrustMetadata): boolean {
     return Boolean(metadata?.verificationEvidence?.trim() && ['execution-verified', 'evidence-verified'].includes(metadata.verificationStatus ?? ''));
 }
 
-function isRecordedPriorGuard(metadata?: AnchorTrustMetadata): boolean {
+function hasRecordedPriorCheck(metadata?: AnchorTrustMetadata): boolean {
     return metadata?.verificationStatus === 'source-checked' || hasVerifiedPriorEvidence(metadata);
 }
 
@@ -586,7 +586,7 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
     matches: AnchorNamespaceRow[], trust: Map<string, AnchorTrustMetadata>, precedents: AnchorNamespaceRow[], pageSize: number) {
     const recorded = matches.flatMap(row => {
         const metadata = trust.get(readStringField(row, 'id'));
-        return isRecordedPriorGuard(metadata) ? [{ ...row, ...metadata }] : [];
+        return hasRecordedPriorCheck(metadata) ? [{ ...row, ...metadata }] : [];
     });
     const guards = new Map(recorded.filter(row => priorWarningTypes.has(row.atomType ?? '')).map(row => [readStringField(row, 'id'), row]));
     const decisions = recorded.filter(row => row.atomType === 'decision');
@@ -609,7 +609,7 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
             for (const row of readable) {
                 const id = readStringField(row, 'id');
                 const metadata = guardTrust.get(id);
-                if (!priorWarningTypes.has(metadata?.atomType ?? '') || !isRecordedPriorGuard(metadata)) continue;
+                if (!priorWarningTypes.has(metadata?.atomType ?? '') || !hasRecordedPriorCheck(metadata)) continue;
                 if (!guards.has(id)) guards.set(id, { ...row, ...metadata });
                 linked.set(id, links.filter(edge => edge.toId === id).map(({ fromId, relationBlockId }) => ({ fromId, relationBlockId })));
             }
@@ -617,23 +617,36 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
     } catch {
         relationWindow = { status: 'unavailable' };
     }
-    const verifiedPrecedents = precedents.filter(row => row.atomType !== 'decision' && !priorWarningTypes.has(String(row.atomType ?? '')));
+    const isPrecedent = (row: AnchorNamespaceRow) => row.atomType !== 'decision' && !priorWarningTypes.has(String(row.atomType ?? ''));
+    const verifiedPrecedents = precedents.filter(isPrecedent);
+    const sourceChecked = recorded.filter(row => row.verificationStatus === 'source-checked');
+    const sourceCheckedPrecedents = sourceChecked.filter(isPrecedent);
     const precedentPage = verifiedPrecedents.slice(0, pageSize);
-    const supersessionIds = [...guards.keys(), ...[...decisions, ...precedentPage].map(row => readStringField(row, 'id'))];
+    const sourceCheckedPage = sourceCheckedPrecedents.slice(0, pageSize);
+    const supersessionIds = [...guards.keys(), ...[...decisions, ...precedentPage, ...sourceCheckedPage].map(row => readStringField(row, 'id'))];
     const supersessions = await readKnowledgeSupersessions(client, permMgr, supersessionIds).catch(() => undefined);
     const superseded = supersessions?.byBlockId ?? {};
     const warnings = [...guards.entries()].filter(([id]) => !superseded[id]?.length)
         .map(([id, row]) => priorArtSummary(row, linked.get(id)));
     const activeDecisions = decisions.filter(row => !superseded[readStringField(row, 'id')]?.length)
         .map(row => priorArtSummary(row));
+    const summarizePrecedent = (row: AnchorNamespaceRow) => {
+        const supersededBy = superseded[readStringField(row, 'id')];
+        return { ...priorArtSummary(row), ...(supersededBy?.length ? { supersededBy } : {}) };
+    };
     return {
-        precedents: precedentPage.map(row => {
-            const supersededBy = superseded[readStringField(row, 'id')];
-            return { ...priorArtSummary(row), ...(supersededBy?.length ? { supersededBy } : {}) };
-        }),
+        precedents: precedentPage.map(summarizePrecedent),
+        sourceCheckedPrecedents: sourceCheckedPage.map(summarizePrecedent),
+        recordedSourceCheckedCandidates: sourceChecked.length,
+        excludedUnverified: matches.length - recorded.length,
         warnings: warnings.slice(0, pageSize),
         decisions: activeDecisions.slice(0, pageSize),
-        groupTruncated: { precedents: verifiedPrecedents.length > pageSize, warnings: warnings.length > pageSize, decisions: activeDecisions.length > pageSize },
+        groupTruncated: {
+            precedents: verifiedPrecedents.length > pageSize,
+            sourceCheckedPrecedents: sourceCheckedPrecedents.length > pageSize,
+            warnings: warnings.length > pageSize,
+            decisions: activeDecisions.length > pageSize,
+        },
         relationWindow,
         supersessionWindow: supersessions ? { status: 'read', hasMore: supersessions.hasMore } : { status: 'unavailable' },
         decisionBasis: '裁决候选须回读原块，确认其稿件、排除条件与适用范围。',
@@ -986,6 +999,9 @@ async function knowledgeSearch(
     }
     const data = candidates.slice(0, pageSize).map((item, index) => ({ ...item, deduplicatedRank: index + 1 }));
     const priorArtGroups = trust ? await groupPriorArt(client, permMgr, parsed, uniqueCandidates, trust, candidates, pageSize) : undefined;
+    const visiblePriorArt = priorArtGroups ? [
+        ...priorArtGroups.precedents, ...priorArtGroups.sourceCheckedPrecedents, ...priorArtGroups.warnings, ...priorArtGroups.decisions,
+    ].map(row => ({ name: row.name, content: row.preview })) : [];
     return createJsonResult({
         query: parsed.query,
         retrievalMode,
@@ -995,13 +1011,13 @@ async function knowledgeSearch(
         ...(rerankStatus ? { rerank: rerankStatus } : {}),
         namespaceSeeds: namespace.seeds.map((item) => ({ id: item.id, token: item.token, kind: item.kind })),
         data,
-        ...searchCoverage(parsed.query, data),
+        ...searchCoverage(parsed.query, [...data, ...visiblePriorArt]),
         duplicatesCollapsed,
         ...(priorArt ? { priorArt: {
             reviewedWindow: uniqueCandidates.length,
             recordedVerifiedCandidates: eligible.length,
             evidenceBasis: '已登记的核验状态及凭据，使用前须回读凭据和原块。',
-            excludedUnverified: uniqueCandidates.length - eligible.length,
+            sourceCheckedBasis: '此组仅登记了来源核对，尚缺执行或证据核验。',
             scope: {
                 projectId: parsed.projectId, notebooks: parsed.notebooks, paths: parsed.paths,
                 ...(projectScope ? { searchedProjectPathCount: projectScope.paths.length, projectPathWindowTruncated: projectScope.hasMore } : {}),

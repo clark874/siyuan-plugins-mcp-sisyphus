@@ -110,6 +110,7 @@ describe('project tool', () => {
         fs.mkdirSync(workspaceRoot, { recursive: true });
         process.env.SIYUAN_MCP_HOST_ID = 'host-test';
         fs.writeFileSync(path.join(workspaceRoot, 'result.txt'), 'ok');
+        fs.writeFileSync(path.join(workspaceRoot, 'overview.txt'), 'ok');
         const attrs: Record<string, Record<string, string>> = {
             page: { 'custom-progress-role': 'project-progress-page', 'custom-progress-project-id': 'project-a' },
             profile: { 'custom-progress-role': 'project-profile', 'custom-progress-project-id': 'project-a' },
@@ -175,7 +176,10 @@ describe('project tool', () => {
                 },
                 manifest: {
                     generatedAt: '2026-09-04T00:00:00.000Z', coverage: 'curated', revision: 'directory:test', manifestHash: 'sha256:v1:test', counts: { a: 1, b: 0, c: 0 },
-                    entries: [{ relativePath: 'result.txt', tier: 'A', role: 'output', type: 'text', size: 2, modifiedAt: '2026-09-04T00:00:00.000Z', sourceRevision: 'directory:test', hash: 'sha256:v1:file' }],
+                    entries: [
+                        { relativePath: 'result.txt', tier: 'A', role: 'output', type: 'text', size: 2, modifiedAt: '2026-09-04T00:00:00.000Z', sourceRevision: 'directory:test', hash: 'sha256:v1:file' },
+                        { relativePath: 'overview.txt', tier: 'B', type: 'text', size: 2, modifiedAt: '2026-09-04T00:00:00.000Z', sourceRevision: 'directory:test' },
+                    ],
                     exclusions: [], missingCore: [], truncated: false,
                 },
                 updatedAt: '2026-09-04T00:00:00.000Z',
@@ -252,7 +256,13 @@ describe('project tool', () => {
                 }
                 if (endpoint === '/api/attr/getBlockAttrs') return attrs[String(body?.id)] || {};
                 if (endpoint === '/api/block/getBlockKramdowns') {
-                    return Object.fromEntries((body?.ids as string[]).map((id) => [id, id === 'artifacts' ? '- output | result.txt | current' : rows[id]?.content || '']));
+                    return Object.fromEntries((body?.ids as string[]).map((id) => [id, id === 'artifacts' ? '- output | result.txt | current\n- overview.txt' : rows[id]?.content || '']));
+                }
+                if (endpoint === '/api/block/getChildBlocks') {
+                    const values = body?.id === 'state'
+                        ? ['- 当前焦点：界面摘要', '- **当前进展（2026-11-30 核对；区间：全量）** ：完整进展', '- 关键产物：overview.txt']
+                        : ['- 当前进展(日期已核对)：工作线进展', `- 产物：[工作线结果](file://${path.join(fs.realpathSync(workspaceRoot), 'result.txt')})；/tmp/other/overview.txt；overview.txt.old`];
+                    return values.map((markdown, index) => ({ id: `item-${index}`, type: 'i', markdown }));
                 }
                 throw new Error(`Unexpected endpoint: ${endpoint}`);
             },
@@ -284,6 +294,11 @@ describe('project tool', () => {
             expect(JSON.parse(result.projections.projectProfile.attributes['custom-progress-note'])).toEqual(JSON.parse(longJson));
             expect(result.artifacts[0].resolvedPath).toBe(path.join(fs.realpathSync(workspaceRoot), 'result.txt'));
             expect(result.artifacts[0].resolvedPath.length).toBeGreaterThan(320);
+            const scoped = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'working_set', workstreams: ['analysis'] }, buildDefaultToolConfig().project, permissions));
+            expect(scoped.current.fields).toEqual({ progress: '完整进展' });
+            expect(scoped.workstreams[0].fields.progress).toBe('工作线进展');
+            expect(scoped.artifacts.map((entry: { relativePath: string }) => entry.relativePath)).toEqual(['result.txt']);
+            expect(scoped.artifactScope).toMatchObject({ basis: 'declared_workstream_paths', projectIndexEntries: 2, matchedEntries: 1 });
             expect(result.diagnostics).toEqual(expect.arrayContaining([{ code: 'legacy_projection_layout', severity: 'warning', status: 'stale', message: expect.any(String) }, expect.objectContaining({ code: 'source_project_conflict', blockId: 'source-conflict' })]));
             expect(result.diagnostics).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: 'project_state_lagging' })]));
             expect(result.repairPlan).toMatchObject({
