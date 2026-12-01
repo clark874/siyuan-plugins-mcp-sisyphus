@@ -23,7 +23,7 @@ siyuan-sisyphus system bootstrap --json
 
 先使用当前客户端已连接的 Sisyphus MCP。若工具栏没有该入口，读取 [CLI 后备规程](references/cli.md)，直接检查已知本机命令。Agent Kit 支持显式安装 Antigravity 连接；客户端刷新由用户操作。
 
-新连接先只读启动：
+新连接需要发现操作入口时，先只读启动：
 
 ```bash
 siyuan-sisyphus system bootstrap --json
@@ -31,11 +31,17 @@ siyuan-sisyphus system bootstrap --json
 
 Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.6。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
 
-读取虚拟 /AGENTS.md 与 /USER_RULES.md；记忆为空时继续读取当前目录和契约指针，不先要求用户创建记忆。知识录入先读 [资料录入与接续契约](references/recording-contract.md)；既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
+已知入口时可单独刷新版本和实时权限：
+
+```bash
+siyuan-sisyphus system bootstrap --brief --json
+```
+
+读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
 
 项目已知稳定 projectId 时先用 project.snapshot。未知标识或目录未登记时，先用 file.list_project_sources 按项目关键词查找，原样使用返回的 projectId；hubBlockId 是文档身份，不能填入 projectId。文件夹显示名也未必等于登记项目名。not_found 后按响应的 nextStep 接续，不先扫描笔记本目录或自动登记当前目录。
 
-project.snapshot 的默认摘要用于发现当前状态、工作线和来源入口，避免先整篇读取含日常溯源事件的中枢。事件沿快照窗口按需读取。正文只围绕本次问题，按返回稳定块读取受控窗口，沿 nextWindow 继续。判断来源和新旧裁决；文献查读先看 bootstrap.literature.libraries 或项目文献目录。summary 只是索引，按返回总数和截断说明继续读稳定块或 full，不把未读部分当作不存在。普通非项目笔记直接定位目标。先索引，再围绕任务读取必要全文；不预设只能读几篇论文或几个块。
+project.snapshot 的默认摘要用于发现当前状态、工作线和来源入口。反复核对项目状态、事件头和绑定时用 view="compact"，按 omissions 了解省略范围。查知识产物或完整诊断再用 summary 或 full。正文围绕任务按稳定块读取受控窗口，沿 nextWindow 继续。文献查读先看 bootstrap.literature.libraries 或项目文献目录。普通非项目笔记直接定位目标。
 
 ## 按用户目标选择规程
 

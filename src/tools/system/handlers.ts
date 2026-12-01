@@ -1,7 +1,11 @@
 import * as notebookApi from '../../api/notebook';
 import * as packagesApi from '../../api/packages';
 import * as systemApi from '../../api/system';
-import { buildChangelogResponse } from '../../core/changelog';
+import path from 'node:path';
+import type { SiYuanClient } from '../../api/client';
+import { REQUIRED_PLUGIN_MANIFEST_PATH } from '../../cli/plugin-check';
+import { buildChangelogResponse, getBundledPluginVersion } from '../../core/changelog';
+import { getInvocationTransport } from '../../core/runtime';
 import {
     AGENT_MEMORY_VIRTUAL_PATH,
     AV_ACTIONS,
@@ -137,9 +141,30 @@ const handleChangelog: ToolActionHandler = async ({ rawArgs }) => {
     return createJsonResult(buildChangelogResponse(parsed));
 };
 
+async function readPluginVersion(client: SiYuanClient) {
+    if (getInvocationTransport() !== 'cli') {
+        return { pluginVersion: getBundledPluginVersion(), pluginVersionSource: 'running_bundle' };
+    }
+    const manifest = await client.readFile(REQUIRED_PLUGIN_MANIFEST_PATH).then(text => JSON.parse(text)).catch(() => null);
+    return typeof manifest?.version === 'string' && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(manifest.version)
+        ? { pluginVersion: manifest.version as string, pluginVersionSource: 'installed_manifest' }
+        : { pluginVersion: null, pluginVersionSource: 'unavailable' };
+}
+
+function getLocalWorkspacePath(client: SiYuanClient, rawConf: unknown): string | null {
+    const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'];
+    if (!loopback.includes(new URL(client.getBaseUrl()).hostname)
+        || !loopback.includes(process.env.SIYUAN_MCP_HOST ?? '127.0.0.1')) return null;
+    const conf = rawConf as { conf?: { system?: { workspaceDir?: unknown } }; system?: { workspaceDir?: unknown } } | null;
+    const candidates = [(conf?.conf ?? conf)?.system?.workspaceDir, process.env.SIYUAN_MCP_WORKSPACE_DIR];
+    return candidates.find((value): value is string => typeof value === 'string'
+        && (path.isAbsolute(value) || path.win32.isAbsolute(value))) ?? null;
+}
+
 const handleGetVersion: ToolActionHandler = async ({ client, rawArgs }) => {
     SystemGetVersionSchema.parse(rawArgs);
-    return createJsonResult({ version: await systemApi.getVersion(client) });
+    const [version, plugin] = await Promise.all([systemApi.getVersion(client), readPluginVersion(client)]);
+    return createJsonResult({ version, ...plugin });
 };
 
 const handleGetCurrentTime: ToolActionHandler = async ({ client, rawArgs }) => {
@@ -167,11 +192,12 @@ const handleAuditEnvironment: ToolActionHandler = async ({ client, rawArgs }) =>
         version,
         frontend,
         configuration: shallowConfiguration(rawConf),
+        ...(parsed.includeWorkspacePath ? { workspacePath: getLocalWorkspacePath(client, rawConf) } : {}),
         packages: {
             totals: Object.fromEntries(packagesApi.INSTALLED_PACKAGE_KINDS.map((kind) => [kind, packagesByKind[kind].length])),
             plugins: countPluginStates(packagesByKind.plugin),
         },
-        hints: ['This audit returns only shallow configuration keys and package counts; it never changes system state.'],
+        hints: ['只读返回配置键和扩展包数量。显式查询路径时，使用本机思源报告的工作区路径。'],
     });
 };
 
@@ -185,15 +211,16 @@ const handleValidateSourceAudit: ToolActionHandler = async ({ rawArgs }) => {
 };
 
 const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
-    const { playbook } = SystemBootstrapSchema.parse(rawArgs);
+    const { brief, playbook } = SystemBootstrapSchema.parse(rawArgs);
     if (playbook) return createJsonResult({
         playbook: workflowRecommendation(playbook),
         markdown: readWorkflowPlaybook(playbook),
     });
-    const [version, notebooksResult, toolConfigResult] = await Promise.all([
+    const [version, notebooksResult, toolConfigResult, plugin] = await Promise.all([
         systemApi.getVersion(client),
         notebookApi.listNotebooks(client),
         loadToolConfigFromApiFileWithStatus(client),
+        readPluginVersion(client),
         permMgr.reload(),
     ]);
     const allNotebooks = notebooksResult?.notebooks ?? [];
@@ -210,17 +237,11 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
             deletable: permission === 'rwd',
         }];
     });
-    const capabilities = buildBootstrapCapabilities(toolConfigResult.config);
-    const literature = capabilities.literature.actions.find_evidence
-        ? await discoverLiteratureLibraries(client, permMgr).then(libraries => ({ status: 'available', libraries }))
-            .catch(() => ({ status: 'unavailable', libraries: [] }))
-        : { status: 'disabled', libraries: [] };
-    const primaryOpenNotebook = notebooks.find((notebook) => !notebook.closed);
     const agentMemory = getAgentMemoryStatus(
         toolConfigResult.config.agentSiyuanMemoryText ?? '',
         toolConfigResult.config.agentSiyuanMemoryUpdatedAt ?? '',
     );
-    return createJsonResult({
+    const common = {
         schemaVersion: 3,
         bootstrap: true,
         operation: { action: 'system.bootstrap', readOnly: true },
@@ -231,6 +252,7 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
             deletableNotebookCount: notebooks.filter((notebook) => notebook.deletable).length,
         },
         version,
+        ...plugin,
         notebooks,
         restrictedNotebookCount: allNotebooks.length - notebooks.length,
         toolConfiguration: { current: toolConfigResult.ok, source: toolConfigResult.source },
@@ -239,9 +261,32 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
             protocol: toolConfigResult.config.writeSafety.strictMode ? 'preflight-lease-v1' : 'legacy-direct-write',
             helpResource: 'siyuan://help/write-safety',
         },
+        knowledgeProtocol: KNOWLEDGE_PROTOCOL,
+        memory: {
+            path: AGENT_MEMORY_VIRTUAL_PATH,
+            status: agentMemory.status,
+            updatedAt: agentMemory.updatedAtLabel,
+            age: agentMemory.ageLabel,
+            freshnessBasis: 'saved timestamp only',
+            contentVerified: false,
+        },
+    };
+    if (brief) return createJsonResult({
+        ...common,
+        brief: true,
+        omitted: ['capabilities', 'literature', 'workflowRoutes', 'pathGuide', 'nextCalls', 'skills', 'hints'],
+    });
+
+    const capabilities = buildBootstrapCapabilities(toolConfigResult.config);
+    const literature = capabilities.literature.actions.find_evidence
+        ? await discoverLiteratureLibraries(client, permMgr).then(libraries => ({ status: 'available', libraries }))
+            .catch(() => ({ status: 'unavailable', libraries: [] }))
+        : { status: 'disabled', libraries: [] };
+    const primaryOpenNotebook = notebooks.find((notebook) => !notebook.closed);
+    return createJsonResult({
+        ...common,
         capabilities,
         literature,
-        knowledgeProtocol: KNOWLEDGE_PROTOCOL,
         workflowRoutes: listWorkflowRoutes(),
         workflowHelp: '按任务读取单份指南；无法读 MCP 资源时，调用 system(action="bootstrap", playbook="<id>")。',
         pathGuide: {
@@ -252,14 +297,6 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
         nextCalls: buildBootstrapNextCalls(
             capabilities, primaryOpenNotebook?.name, agentMemory.status, literature.libraries.length > 0,
         ),
-        memory: {
-            path: AGENT_MEMORY_VIRTUAL_PATH,
-            status: agentMemory.status,
-            updatedAt: agentMemory.updatedAtLabel,
-            age: agentMemory.ageLabel,
-            freshnessBasis: 'saved timestamp only',
-            contentVerified: false,
-        },
         skills: [
             'siyuan-mcp-sisyphus',
             'siyuan-mcp-browse-read',

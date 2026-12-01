@@ -7,6 +7,14 @@ import { escapeSqlString } from '../context';
 
 type PermissionRequirement = 'read' | 'write' | 'delete';
 
+export const FS_MOVE_TARGET = Symbol('fsMoveTarget');
+
+export interface FsMoveVerificationTarget {
+    notebook: string;
+    path: string;
+    hPath: string;
+}
+
 export interface FsNotebook {
     id: string;
     name: string;

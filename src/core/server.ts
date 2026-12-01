@@ -42,6 +42,7 @@ import { listHelpResources, listHelpResourceTemplates, readHelpResource } from '
 import { assertConfiguredToolArgumentFields, GENERIC_TOOL_OUTPUT_SCHEMA, listAllTools, listConfiguredToolsForCategory, prepareAllTools, resolveCategory, TOOL_REGISTRY } from './tool-registry';
 import { createErrorResult } from '../tools/internal/shared';
 import { runToolCall } from './tool-lifecycle';
+import { applyResponseBudget, readResponseBudget } from './response-budget';
 import { getMcpPrompt, getSepSkill, listMcpPrompts, listSepSkillResources, listSepSkills, readSepSkillResource } from './skills';
 
 export { buildServerInstructions } from './server-instructions';
@@ -323,7 +324,9 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
     }
 
     server.setRequestHandler('tools/call', async (request, ctx) => {
-        const { name, arguments: args } = request.params;
+        const { name, arguments: submittedArgs } = request.params;
+        const { maxBytes: budgetInput, ...toolArgs } = submittedArgs ?? {};
+        const args = submittedArgs ? toolArgs : undefined;
         const requestedAction = typeof args?.action === 'string' ? args.action : 'unknown';
         const clientCapabilities = (
             ctx.mcpReq.envelope as { clientCapabilities?: Parameters<typeof supportsMcpApps>[0] } | undefined
@@ -348,7 +351,7 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
                 };
             }
             try {
-                const result = await callTimelineAppTool(client, permMgr, args, config.mcpApps.timeline);
+                const result = await callTimelineAppTool(client, permMgr, submittedArgs, config.mcpApps.timeline);
                 return server.projectCallToolResult(result, GENERIC_TOOL_OUTPUT_SCHEMA);
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
@@ -370,6 +373,14 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
             };
         }
         const action = normalizeActionAlias(category, requestedAction);
+        let maxBytes: number | undefined;
+        try {
+            maxBytes = readResponseBudget(budgetInput);
+        } catch (error) {
+            return server.projectCallToolResult(withStructuredContent(createErrorResult(error, {
+                tool: name, action, rawArgs: submittedArgs,
+            })), GENERIC_TOOL_OUTPUT_SCHEMA);
+        }
 
         const config = await getToolConfig();
         const appActionConfig = name === TIMELINE_APP_ACTION_TOOL_NAME ? config.mcpApps.timeline : undefined;
@@ -519,7 +530,7 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
         const projectedResult = withStructuredContent(result);
         if (validatesFields && args && projectedResult.structuredContent && typeof projectedResult.structuredContent === 'object') {
             // 回显收到的参数名。客户端可据此察觉发出前被剥离的字段，无需返回原值。
-            const receivedParams = Object.keys(args).sort();
+            const receivedParams = Object.keys(submittedArgs ?? {}).sort();
             projectedResult.structuredContent = { ...projectedResult.structuredContent, receivedParams };
             projectedResult.content = projectedResult.content.map((item) => {
                 if (item.type !== 'text' || !item.text.trimStart().startsWith('{')) return item;
@@ -543,7 +554,7 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
                     : item),
             };
         return server.projectCallToolResult(
-            serializedResult,
+            applyResponseBudget(serializedResult, maxBytes),
             GENERIC_TOOL_OUTPUT_SCHEMA,
         );
     });

@@ -87,6 +87,32 @@ describe('严格安全写入协调器', () => {
         expect(execute).not.toHaveBeenCalled();
     });
 
+    it('删除后人类路径索引尚未追平时按原文档 ID 核对，且只执行一次', async () => {
+        const id = '20260812000000-abcdefg';
+        let removed = false;
+        const read = vi.fn(async (endpoint: string) => {
+            if (endpoint === '/api/notebook/lsNotebooks') return { notebooks: [{ id: 'nb-1', name: '测试' }] };
+            if (endpoint === '/api/filetree/getIDsByHPath') {
+                if (removed) throw Object.assign(new Error('索引尚未就绪'), { reason: 'indexUnavailable' });
+                return [id];
+            }
+            if (endpoint === '/api/block/checkBlockExist') return !removed;
+            if (endpoint === '/api/block/getChildBlocks' || endpoint === '/api/query/sql') return [];
+            return null;
+        });
+        const client = { requestRead: read, readFile: vi.fn(async () => { throw new Error('HTTP error: 404'); }), writeFile: vi.fn() } as never;
+        const coordinator = new WriteSafetyCoordinator(client);
+        const execute = vi.fn(async () => { removed = true; return success({ success: true, id }); });
+        const base = { client, permMgr: createMockPermissionManager(), category: 'fs' as const, action: 'rm', strictMode: true, execute };
+        const args = { action: 'rm', path: '/测试/待删除' };
+        const plan = parseResult(await coordinator.run({ ...base, args: { ...args, validateOnly: true } }));
+        const result = parseResult(await coordinator.run({ ...base, args: { ...args, requestId: plan.issuedRequestId, expectedStateHash: plan.stateHash } }));
+
+        expect(result.safety).toMatchObject({ transactionState: 'committed' });
+        expect(read).toHaveBeenCalledWith('/api/block/checkBlockExist', { id });
+        expect(execute).toHaveBeenCalledTimes(1);
+    });
+
     it('创建时间线后按仓库专用时限回读标签，写入只执行一次', async () => {
         const requestRead = vi.fn(async (_endpoint: string, _args: object, options?: { timeoutMs?: number }) => {
             if (options?.timeoutMs !== 15_000) throw new Error('Request timeout after 5000ms');

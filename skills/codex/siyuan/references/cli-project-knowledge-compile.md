@@ -21,10 +21,10 @@ siyuan-sisyphus system bootstrap --json
 
 ## 一、开工与范围账本
 
-依次读取实时能力、工作区入口、用户规则和《知识编译契约》：
+已有明确任务入口时先核对实时权限。主会话派单附实际启动结果、项目 ID 及已读规程时，只有宿主明确继承同一有效 MCP 连接才复用已核实部分。其他情况先用精简启动。按需读取缺失或有变化的工作区入口、用户规则和《知识编译契约》：
 
 ```bash
-siyuan-sisyphus system bootstrap --json
+siyuan-sisyphus system bootstrap --brief --json
 ```
 ```bash
 siyuan-sisyphus fs read --path '/AGENTS.md' --block-start '0' --block-limit '80' --token-budget '3000' --json
@@ -51,10 +51,16 @@ siyuan-sisyphus file read-project-source --project-id '<registered-project-id>' 
 
 ## 二、编译计划与证据边界
 
-用知识检索定位既有项目中枢，读取完整中枢和必要上下文；命中只当候选：
+无中枢 ID 时用知识检索定位候选：
 
 ```bash
 siyuan-sisyphus search knowledge --query '<project name> 项目中枢' --page-size '10' --candidate-size '30' --json
+```
+
+已知 ID 后按本次证据需要读正文。仅确认新增块落点时，读取章节末块：
+
+```bash
+siyuan-sisyphus document get-insertion-points --id '<project-hub-block-id>' --json
 ```
 
 草稿可先用普通文档保存，允许保留未核对的工作笔记与问题。只有需要续用或交付时才读取草稿、按契约提炼原子清单。草稿文档本身不标为已编译，未覆盖的来源和待核证据记入原有批次账本。

@@ -4,6 +4,8 @@
 
 ## `snapshot`
 
+写后核对状态、事件头或绑定用 `view="compact"`。它返回 `current`、`projectHead`、`workstreamHeads` 和有界投影诊断，按 `omissions` 查看省略数量及范围。完整诊断、会话和知识产物仍用 `summary` 或 `full`，完整状态字段与产物入口用 `working_set`。
+
 日常接续用 `view="working_set"` 查看目标、进度、近期事件、阻塞和产物入口。传 `workstreams` 精确限定工作线，按需以 `eventLimit` 控制近期事件数量。
 
 必须在 `cwd`、`projectId`、`projectName` 中且仅选择一个。返回项目身份、进度投影、最近事件、会话、知识产物、已登记产物、服务端诊断和宿主本地探针基线。
@@ -22,7 +24,9 @@
 
 ## 更新进度与归档
 
-事件登记后，用 `advance_projection` 提交项目 ID、确切工作线（`project` 代表项目状态）、事件 ID、事实时间和要修改的字段。先预检，再使用回执提供的请求 ID 和状态哈希执行。动作验证事件是该投影的当前头部，将指定字段、最近事件和游标在同一事务内更新。
+事件登记后，用 `advance_projection` 提交项目 ID、确切工作线（`project` 代表项目状态）、事件 ID、事实时间和要修改的字段。按需传入 `phase`、`blockers`、`rejected`；用 `versions` 按维度传入核实过的 `code`、`published`、`installed` 或 `runtime`。正文、最近事件引用和已指定的版本属性在同一事务中更新。先严格预检，再原样传回请求 ID 和状态哈希。
+
+项目状态使用全项目最新事件，工作线默认使用本线最新事件。一个事实确实影响同项目另一条工作线时，明确传入 `sourceWorkstream` 指定事件来源。服务核对来源线头部，更新目标工作线正文并记录跨线引用，保留目标的本线游标和来源线投影。
 
 `archive_progress` 按 `YYYY-MM` 处理有明确日期且已满 30 天的历史子项。先核对预览给出的条目和落点，再严格提交。历史块 ID 保留，原位置保留按月查阅入口。
 

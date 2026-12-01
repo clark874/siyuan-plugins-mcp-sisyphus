@@ -91,14 +91,15 @@ export const FS_ACTION_HINTS: Partial<Record<FsAction, string>> = {
     read: 'Returns complete display-block windows with outline and continuation metadata.',
     write: 'Creates a missing document; overwrite of existing content requires strict state validation.',
     replace: 'Use exact old/new text copied from fs.read.',
-    rm: 'Requires explicit user confirmation and strict state validation.',
-    mv: 'Moves or renames by human-readable paths.',
+    rm: '须经用户确认并严格预检。按原文档 ID 核对删除；若结果未知，先回读再决定是否续接。',
+    mv: '须经用户确认并严格预检。按原文档 ID 核对目的笔记本及路径；若结果未知，先回读再决定是否续接。',
 };
 export const NOTEBOOK_ACTION_HINTS: Partial<Record<NotebookAction, string>> = {
     get_permissions: 'Omit notebook or pass notebook="all" for every visible notebook.',
     get_child_docs: 'Returns direct root children for one notebook ID.',
 };
 export const DOCUMENT_ACTION_HINTS: Partial<Record<DocumentAction, string>> = {
+    get_insertion_points: '按二级标题查新增段落的位置。使用返回的 previousID 调用 block.insert；空章节的 previousID 为标题自身。',
     create: 'Use notebook plus a notebook-local path or parentPath plus title.',
     lookup: 'Resolve one ID, storage path, or human-readable path reference.',
     move: 'Use stable IDs or storage paths returned by lookup.',
@@ -108,9 +109,9 @@ export const DOCUMENT_ACTION_HINTS: Partial<Record<DocumentAction, string>> = {
 };
 export const BLOCK_ACTION_HINTS: Partial<Record<BlockAction, string>> = {
     insert: 'Provide nextID, previousID, or parentID.',
-    append: 'Append Markdown to a document or block parent.',
+    append: '追加到文档或容器子块。标题没有子块，请用 block.insert 与 previousID 插入同级块。',
     update: 'Replace one block while preserving governed attributes.',
-    replace: 'Copy exact old text from get_kramdown.',
+    replace: '从 get_kramdown 复制精确旧文。保留内联代码时，old 和 new 使用对应的反引号片段。',
     move: 'Provide stable block IDs and a destination selector.',
     batch_kramdown: 'Reads up to 20 blocks while preserving order and per-item errors.',
     set_attrs: 'Use one id plus attrs or an atomic items batch.',
@@ -134,9 +135,9 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
-    snapshot: '恢复项目时用 working_set，workstreams 按准确工作线裁剪状态与事件；full 仍提供有界原文。',
+    snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
-    advance_projection: '用已登记的最新事件推进指定投影。workstream=project 指项目状态；分别更新工作线和项目状态。按严格预检与凭据提交。',
+    advance_projection: '用已登记的最新事件推进指定投影，按严格预检提交。按需传 phase、blockers、rejected 和 versions，一次更新正文和已核实版本属性。workstream=project 使用全项目头部；工作线可用 sourceWorkstream 显式引用本项目另一线头部。',
     archive_progress: '按月预检并归档明确日期且已满 30 天的条目；原块 ID、正文及热区引用保留。先核对预检的 movingBlockIds。',
 };
 export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
@@ -173,8 +174,8 @@ export const TIMELINE_ACTION_HINTS: Partial<Record<TimelineAction, string>> = {
 };
 export const SYSTEM_ACTION_HINTS: Partial<Record<SystemAction, string>> = {
     changelog: 'Read one version or changes since a known previous plugin version.',
-    bootstrap: 'Refreshes permissions and returns the effective configured capability surface.',
-    audit_environment: 'Returns masked configuration and package counts without reading third-party storage.',
+    bootstrap: '刷新实时权限。已知场景时用 brief=true，取版本、笔记本和写安全摘要；首次发现能力时用完整启动。',
+    audit_environment: '报告脱敏配置键和扩展包数量。本机排障可显式传 includeWorkspacePath=true，路径不可用时返回 null。',
     validate_source_audit: 'Validates a frozen external source-audit handoff.',
 };
 export const PROVENANCE_ACTION_HINTS: Partial<Record<ProvenanceAction, string>> = {

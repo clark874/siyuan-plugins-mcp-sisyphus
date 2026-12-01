@@ -43,11 +43,11 @@ function normalizeVersion(version: string): string {
     return version.trim().replace(/^v/i, '');
 }
 
-function getBundledPluginVersion(entries: ChangelogEntry[]): string {
+export function getBundledPluginVersion(entries?: ChangelogEntry[]): string {
     if (typeof __PLUGIN_VERSION__ === 'string' && __PLUGIN_VERSION__.trim()) {
         return normalizeVersion(__PLUGIN_VERSION__);
     }
-    return entries[0]?.version ?? '0.0.0';
+    return (entries ?? parseChangelog())[0]?.version ?? '0.0.0';
 }
 
 function compareVersions(left: string, right: string): number {

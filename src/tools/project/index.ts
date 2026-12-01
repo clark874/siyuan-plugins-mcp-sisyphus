@@ -24,7 +24,7 @@ import {
     validateLocalAgentSession,
 } from '../../core/provenance';
 import type { PermissionManager } from '../../core/permissions';
-import { ProjectActionSchema, ProjectAdvanceProjectionSchema, ProjectArchiveProgressSchema, ProjectSnapshotSchema, ProjectSyncMindmapSchema, type ProjectMindmapDisplay } from '../../core/types';
+import { PROJECT_PROGRESS_VERSION_PATTERN, ProjectActionSchema, ProjectAdvanceProjectionSchema, ProjectArchiveProgressSchema, ProjectSnapshotSchema, ProjectSyncMindmapSchema, type ProjectMindmapDisplay } from '../../core/types';
 import { ensurePermissionForDocumentId, escapeSqlString } from '../internal/context';
 import { defineTool } from '../internal/define-tool';
 import { createJsonResult, createZodActionVariant, type ActionVariant, type ToolResult } from '../internal/shared';
@@ -130,7 +130,7 @@ const PROJECT_VERSION_FIELDS = {
 
 function normalizedProjectVersion(value: unknown): string | undefined {
     if (typeof value !== 'string') return;
-    return /^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(value.trim())?.[1];
+    return PROJECT_PROGRESS_VERSION_PATTERN.exec(value.trim())?.[1];
 }
 
 async function readSourceFreshness(
@@ -534,6 +534,49 @@ async function buildProjectionRepairPlan(
     };
 }
 
+async function compactSnapshot(client: SiYuanClient, scope: {
+    project: { projectId: string; name: string; hubBlockId: string; sourceKind: string; bindingStatus?: string };
+    progressPageId?: string;
+    overview?: BlockRow & { attributes: Record<string, string> };
+    latestEvent?: SnapshotEvent;
+    chronologyComplete: boolean;
+    workstreamHeads: Map<string, SnapshotEvent>;
+    diagnostics: SnapshotDiagnostic[];
+    matchesWorkstream: (workstream?: string) => boolean;
+}) {
+    const { project, progressPageId, overview, latestEvent, chronologyComplete, matchesWorkstream } = scope;
+    const preview = overview?.type === 'l' ? (await readWorkingProjection(client, overview.id)).fields : {};
+    const keys = ['phase', 'progress', 'nextStep', 'blockers'] as const;
+    const fields = Object.fromEntries(keys.filter(key => preview[key]).map(key => [key, clip(preview[key], 88)]));
+    const clippedFields = keys.filter(key => (preview[key]?.length ?? 0) > 88);
+    // 用稳定块 ID 表示事件头，完整事件属性由普通快照提供。
+    const head = (event: SnapshotEvent) => ({ id: event.id, occurredAt: clip(event.occurredAt, 32) });
+    const selectedHeads = chronologyComplete ? [...scope.workstreamHeads].filter(([name]) => matchesWorkstream(name)) : [];
+    const workstreamHeads = selectedHeads.slice(0, 12).map(([workstream, event]) => ({ workstream, ...head(event) }));
+    const diagnostics = scope.diagnostics.slice(0, 10).map(row => ({ ...row, message: clip(row.message, 64) }));
+    const lastEventId = overview?.attributes['custom-progress-last-event-id'];
+    const result = {
+        action: 'snapshot', view: 'compact', status: progressPageId ? 'ready' : 'needs_initialization',
+        project: { ...project, name: clip(project.name, 64) }, progressPageId: progressPageId ?? null,
+        current: overview ? { id: overview.id, lastEventId: lastEventId && lastEventId.length <= 128 ? lastEventId : null, fields } : null,
+        projectHead: chronologyComplete && latestEvent ? head(latestEvent) : null, workstreamHeads,
+        diagnostics, chronologyComplete, knowledgeProtocol: KNOWLEDGE_PROTOCOL,
+        omissions: {
+            detail: '只检查投影、事件头和来源版本；完整资料、会话、关系和知识诊断用 summary 或 full。',
+            workstreamHeads: 0, diagnostics: 0, clippedFields, projectNameClipped: project.name.length > 64,
+            diagnosticMessagesClipped: scope.diagnostics.slice(0, 10).some(row => row.message.length > 64),
+        },
+    };
+    // 给外层参数回显留出空间。裁剪整条记录，保留每个返回项的完整定位标识。
+    while (Buffer.byteLength(JSON.stringify(result), 'utf8') > 4000 && (diagnostics.length > 0 || workstreamHeads.length > 0)) {
+        if (workstreamHeads.length >= diagnostics.length) workstreamHeads.pop();
+        else diagnostics.pop();
+    }
+    result.omissions.workstreamHeads = selectedHeads.length - workstreamHeads.length;
+    result.omissions.diagnostics = scope.diagnostics.length - diagnostics.length;
+    return result;
+}
+
 async function buildSnapshot(
     client: SiYuanClient,
     permMgr: PermissionManager,
@@ -565,9 +608,11 @@ async function buildSnapshot(
     const view = parsed.view ?? 'summary';
     const matchesWorkstream = (workstream?: string) => !parsed.workstreams || Boolean(workstream && parsed.workstreams.includes(workstream));
 
-    const projectionRowsRaw = await searchApi.querySQL(client, `SELECT b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type FROM blocks b WHERE EXISTS (SELECT 1 FROM attributes p WHERE p.block_id=b.id AND p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND EXISTS (SELECT 1 FROM attributes r WHERE r.block_id=b.id AND r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) LIMIT 100`);
+    const projectionColumns = view === 'compact' ? 'b.id, b.box, b.type' : 'b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
+    const projectionRowsRaw = await searchApi.querySQL(client, `SELECT ${projectionColumns} FROM blocks b WHERE EXISTS (SELECT 1 FROM attributes p WHERE p.block_id=b.id AND p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND EXISTS (SELECT 1 FROM attributes r WHERE r.block_id=b.id AND r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) LIMIT 100`);
     // 先按属性取得候选标识，避免 OR 相关子查询按 created 索引逐块扫描真实文库。
-    const allEventRowsRaw = await searchApi.querySQL(client, `SELECT b.id, b.box, b.root_id, b.content, b.created, b.updated, b.hpath, b.type FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name='custom-progress-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-progress-role' AND value='event') UNION SELECT block_id FROM attributes WHERE name='custom-provenance-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-provenance-kind' AND value='event')) ORDER BY b.created DESC LIMIT 501`);
+    const eventColumns = view === 'compact' ? 'b.id, b.box, b.created' : 'b.id, b.box, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
+    const allEventRowsRaw = await searchApi.querySQL(client, `SELECT ${eventColumns} FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name='custom-progress-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-progress-role' AND value='event') UNION SELECT block_id FROM attributes WHERE name='custom-provenance-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-provenance-kind' AND value='event')) ORDER BY b.created DESC LIMIT 501`);
 
     const projectionRows = projectionRowsRaw.map(asBlockRow).filter((row): row is BlockRow => Boolean(row));
     const chronologyComplete = allEventRowsRaw.length <= 500;
@@ -583,12 +628,14 @@ async function buildSnapshot(
     const knowledgeEventIds = allEventIds.filter((id) => allEventAttrs[id]?.['custom-provenance-kind'] === 'event');
     const scopedEvents = chronologicalEvents.filter(event => matchesWorkstream(event.attributes['custom-progress-workstream']));
     const visibleEventRows = scopedEvents.slice(0, eventLimit);
-    const detailIds = await readableIds(client, permMgr, [...projectionRows.map((row) => row.id), ...visibleEventRows.map((row) => row.id)]);
+    const detailIds = view === 'compact'
+        ? projectionRows.filter(row => row.box && permMgr.canRead(row.box)).map(row => row.id)
+        : await readableIds(client, permMgr, [...projectionRows.map(row => row.id), ...visibleEventRows.map(row => row.id)]);
     const attrsById = await batchAttrs(client, detailIds);
     const artifactIndexRow = projectionRows.find((row) => attrsById[row.id]?.['custom-progress-role'] === 'artifact-index');
     const kramdownIds = view === 'full'
         ? detailIds
-        : artifactIndexRow ? [artifactIndexRow.id] : [];
+        : view !== 'compact' && artifactIndexRow ? [artifactIndexRow.id] : [];
     const kramdownById = await batchKramdown(client, kramdownIds);
 
     const projections = projectionRows
@@ -604,6 +651,55 @@ async function buildSnapshot(
             } : {}),
             attributes: filteredAttrs(attrsById[row.id] || {}),
         }));
+    const progressPage = projections.filter((item) => item.role === 'project-progress-page');
+    const repairPlan = view === 'compact' ? null : await buildProjectionRepairPlan(client, projectId, progressPage[0]?.id, projections);
+    const diagnostics: SnapshotDiagnostic[] = [];
+    for (const role of SNAPSHOT_ROLES) {
+        const matching = projections.filter((item) => item.role === role);
+        const expectedMany = role === 'workstream-state';
+        if (!expectedMany && matching.length === 0) diagnostics.push({ code: `${role}_missing`, severity: 'warning', status: 'missing', message: `缺少 ${role} 投影。` });
+        if (!expectedMany && matching.length > 1) diagnostics.push({ code: `${role}_duplicate`, severity: 'error', status: 'invalid', message: `${role} 投影不唯一。` });
+    }
+    if (selection.bindingStatus && selection.bindingStatus !== 'available') diagnostics.push({ code: 'project_binding_stale', severity: 'warning', status: 'stale', message: `项目绑定状态为 ${selection.bindingStatus}。` });
+    if (!chronologyComplete) diagnostics.push({ code: 'event_chronology_truncated', severity: 'error', status: 'invalid', message: '事件超过 500 条，时间线窗口不完整；不得据此更新状态投影。' });
+    if (repairPlan || (view === 'compact' && projections.some(item => item.type === 'h' && item.role && item.role !== 'project-progress-page'))) {
+        diagnostics.push({ code: 'legacy_projection_layout', severity: 'warning', status: 'stale',
+            message: '检测到旧投影标题结构。使用 summary 读取修复预览。' });
+    }
+
+    const latestEvent = chronologicalEvents[0];
+    const projectState = projections.find((item) => item.role === 'project-state');
+    if (chronologyComplete && latestEvent && projectState && projectState.attributes['custom-progress-last-event-id'] !== latestEvent.id) {
+        diagnostics.push({ code: 'project_state_lagging', severity: 'warning', status: 'stale', blockId: projectState.id, message: '项目状态投影落后于事件流。' });
+    }
+    const sourceFreshness = sourceProbe ? await readSourceFreshness(client, record, projections, diagnostics, sourceProbe.allowed) : undefined;
+    const workstreamHeads = new Map<string, SnapshotEvent>();
+    for (const event of chronologicalEvents) {
+        const workstream = event.attributes['custom-progress-workstream'];
+        if (workstream && !workstreamHeads.has(workstream)) workstreamHeads.set(workstream, event);
+    }
+    for (const state of projections.filter((item) => item.role === 'workstream-state')) {
+        const latestId = workstreamHeads.get(state.workstream || '')?.id;
+        if (chronologyComplete && latestId && state.attributes['custom-progress-last-event-id'] !== latestId && matchesWorkstream(state.workstream)) diagnostics.push({ code: 'workstream_state_lagging', severity: 'warning', status: 'stale', blockId: state.id, workstream: state.workstream, message: `工作线 ${state.workstream || '未命名'} 的状态投影落后。` });
+    }
+
+    const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
+    const overview = projectState || projections.find(item => item.role === 'project-profile');
+    const project = {
+        projectId,
+        name: projectDisplayName(hub, projectId),
+        hubBlockId: record.hubBlockId,
+        sourceKind: record.sourceKind,
+        bindingStatus: selection.bindingStatus,
+        matchType: selection.matchType,
+    };
+    if (view === 'compact') {
+        return { compact: await compactSnapshot(client, {
+            project, progressPageId: progressPage[0]?.id, overview, latestEvent,
+            chronologyComplete, workstreamHeads, diagnostics, matchesWorkstream,
+        }) };
+    }
+
     const events = visibleEventRows
         .filter((row) => detailIds.includes(row.id))
         .map((row) => ({
@@ -680,35 +776,7 @@ async function buildSnapshot(
         } : {}),
     }));
 
-    const progressPage = projections.filter((item) => item.role === 'project-progress-page');
-    const repairPlan = await buildProjectionRepairPlan(client, projectId, progressPage[0]?.id, projections);
-    const diagnostics: SnapshotDiagnostic[] = [];
     for (const id of sourceConflicts) diagnostics.push({ code: 'source_project_conflict', severity: 'warning', status: 'invalid', blockId: id, message: '资料的显式项目归属属性冲突，已排除该资料；请核对原记录。' });
-    for (const role of SNAPSHOT_ROLES) {
-        const matching = projections.filter((item) => item.role === role);
-        const expectedMany = role === 'workstream-state';
-        if (!expectedMany && matching.length === 0) diagnostics.push({ code: `${role}_missing`, severity: 'warning', status: 'missing', message: `缺少 ${role} 投影。` });
-        if (!expectedMany && matching.length > 1) diagnostics.push({ code: `${role}_duplicate`, severity: 'error', status: 'invalid', message: `${role} 投影不唯一。` });
-    }
-    if (selection.bindingStatus && selection.bindingStatus !== 'available') diagnostics.push({ code: 'project_binding_stale', severity: 'warning', status: 'stale', message: `项目绑定状态为 ${selection.bindingStatus}。` });
-    if (!chronologyComplete) diagnostics.push({ code: 'event_chronology_truncated', severity: 'error', status: 'invalid', message: '事件超过 500 条，时间线窗口不完整；不得据此更新状态投影。' });
-    if (repairPlan) diagnostics.push({ code: 'legacy_projection_layout', severity: 'warning', status: 'stale', message: '检测到“标题块承载投影属性、内容块承载正文”的旧结构；可在建立文档时间线节点后执行 repairPlan。' });
-
-    const latestEvent = chronologicalEvents[0];
-    const projectState = projections.find((item) => item.role === 'project-state');
-    if (chronologyComplete && latestEvent && projectState && projectState.attributes['custom-progress-last-event-id'] !== latestEvent.id) {
-        diagnostics.push({ code: 'project_state_lagging', severity: 'warning', status: 'stale', blockId: projectState.id, message: '项目状态投影落后于事件流。' });
-    }
-    const sourceFreshness = sourceProbe ? await readSourceFreshness(client, record, projections, diagnostics, sourceProbe.allowed) : undefined;
-    const workstreamHeads = new Map<string, SnapshotEvent>();
-    for (const event of chronologicalEvents) {
-        const workstream = event.attributes['custom-progress-workstream'];
-        if (workstream && !workstreamHeads.has(workstream)) workstreamHeads.set(workstream, event);
-    }
-    for (const state of projections.filter((item) => item.role === 'workstream-state')) {
-        const latestId = workstreamHeads.get(state.workstream || '')?.id;
-        if (chronologyComplete && latestId && state.attributes['custom-progress-last-event-id'] !== latestId && matchesWorkstream(state.workstream)) diagnostics.push({ code: 'workstream_state_lagging', severity: 'warning', status: 'stale', blockId: state.id, workstream: state.workstream, message: `工作线 ${state.workstream || '未命名'} 的状态投影落后。` });
-    }
 
     const refsByEvent = new Map<string, string[]>();
     for (const row of refRows) {
@@ -756,8 +824,6 @@ async function buildSnapshot(
         if (ids.length > 1) diagnostics.push({ code: 'duplicate_atom_name', severity: 'error', status: 'invalid', message: `项目知识产物存在重复 name：${name}。` });
     }
 
-    const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
-    const overview = projectState || projections.find(item => item.role === 'project-profile');
     const workingSet = view === 'working_set' ? await Promise.all([
         overview ? readWorkingProjection(client, overview.id) : null,
         Promise.all(workstreams.slice(0, parsed.workstreams?.length ?? 10).map(async row => ({
@@ -791,14 +857,7 @@ async function buildSnapshot(
     return {
         view,
         status: progressPage.length === 0 ? 'needs_initialization' : 'ready',
-        project: {
-            projectId,
-            name: projectDisplayName(hub, projectId),
-            hubBlockId: record.hubBlockId,
-            sourceKind: record.sourceKind,
-            bindingStatus: selection.bindingStatus,
-            matchType: selection.matchType,
-        },
+        project,
         progressPage: progressPage[0] ? {
             id: progressPage[0].id,
             content: progressPage[0].content,
@@ -874,9 +933,9 @@ async function buildSnapshot(
 }
 
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
-    createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态；working_set 聚焦目标、工作线、近期事件和产物。'),
+    createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态。compact 核对当前状态和事件头，working_set 供项目接续。'),
     createZodActionVariant('sync_mindmap', ProjectSyncMindmapSchema, '在既有项目进度页生成或增量同步原生思维导图；要求思源 3.8.6，人工修改冲突时停止。'),
-    createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件更新当前项目或工作线的状态字段、最近事件引用和事件游标。'),
+    createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件，一次写入指定状态字段、版本属性和事件引用。'),
     createZodActionVariant('archive_progress', ProjectArchiveProgressSchema, '将指定月份的已满 30 天的历史进展移入归档页，保留原块标识及热区引用。'),
 ];
 
@@ -892,9 +951,9 @@ const projectTool = defineTool<ProjectAction>({
             '返回的绝对路径仅来自已登记 artifact-index，不包含 workspaceRoot，也不支持任意路径探测。',
         ],
         actionHints: {
-            snapshot: '默认 summary；聚焦接续任务时用 working_set 和 workstreams，查完整材料时用 full。',
+            snapshot: '默认 summary；只核对状态、事件头和绑定时用 compact；接续时用 working_set，查完整材料时用 full。',
             sync_mindmap: '先严格预检；只有 allowStaleWorkstreams 点名的滞后工作线可以带标记同步，其他阻塞须处理。',
-            advance_projection: '先登记事件，再用本动作一次推进指定投影。按工作线最新事实时间核对，不改其他投影。',
+            advance_projection: '先登记事件，再一次推进指定投影。用 sourceWorkstream 显式引用受核验的跨工作线事件，保留目标工作线自身游标。',
             archive_progress: '按月份严格预检，归档有明确日期且已满 30 天的历史条目；归档页保留原块标识，热区保留索引。',
         },
     },
@@ -928,7 +987,20 @@ const projectTool = defineTool<ProjectAction>({
                 allowed: config.ok && config.config.file.enabled === true && config.config.file.actions.read_project_source === true,
             });
             if ('denied' in result && result.denied) return result.denied as ToolResult;
+            if ('compact' in result && result.compact) return createJsonResult(result.compact);
+            if (parsed.view === 'compact') {
+                const candidates = 'candidates' in result ? result.candidates : undefined;
+                return createJsonResult({
+                    ...result, view: 'compact',
+                    ...(candidates ? {
+                        candidates: candidates.slice(0, 4).map(row => ({ ...row, name: clip(row.name, 60) })),
+                        candidatesTotal: candidates.length,
+                        candidatesTruncated: candidates.length > 4 || candidates.slice(0, 4).some(row => row.name.length > 60),
+                    } : {}),
+                });
+            }
             const projectId = result.project?.projectId;
+            const projectHubId = result.project && 'hubBlockId' in result.project ? result.project.hubBlockId : undefined;
             const diagnostics = 'diagnostics' in result ? result.diagnostics : [];
             const recommendedPlaybook = diagnostics.some(row => ['duplicate_atom_name', 'source_project_conflict', 'orphan_event_session', 'knowledge_event_invalid'].includes(row.code))
                 ? workflowRecommendation('kb-health-audit')
@@ -953,8 +1025,8 @@ const projectTool = defineTool<ProjectAction>({
             const products = 'knowledgeProducts' in result ? result.knowledgeProducts : [];
             const atoms = products.filter(row => row.atomType && !row.sourceRole);
             const [knowledgeUpdate, knowledgeCatalogs, knowledgeRelations] = await Promise.all([
-                projectId && result.project?.hubBlockId
-                    ? readKnowledgeUpdateLedger(client, result.project.hubBlockId, projectId).catch(() => ({ status: 'unavailable' }))
+                projectId && projectHubId
+                    ? readKnowledgeUpdateLedger(client, projectHubId, projectId).catch(() => ({ status: 'unavailable' }))
                     : undefined,
                 projectId && config.ok && config.config.av.enabled && config.config.av.actions.render
                     ? discoverProjectKnowledgeCatalogs(client, permMgr, projectId)

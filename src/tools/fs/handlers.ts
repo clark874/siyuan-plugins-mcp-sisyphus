@@ -18,6 +18,7 @@ import {
 import { ensurePermissionForNotebook, escapeSqlString, listChildDocumentsByPath } from '../internal/context';
 import type { ToolActionHandler } from '../internal/define-tool';
 import {
+    FS_MOVE_TARGET,
     getFsPathErrorCode,
     resolveFsCreateTarget,
     resolveFsDestinationTarget,
@@ -1187,7 +1188,7 @@ const handleRm: FsActionHandler = async ({ client, permMgr, rawArgs }) => {
     const denied = await ensurePermissionForNotebook(permMgr, scope.notebook, 'delete');
     if (denied) return denied;
     await documentApi.removeDocByID(client, scope.id);
-    return applyUiRefresh(client, createJsonResult({ success: true, path: scope.canonicalPath }), [
+    return applyUiRefresh(client, createJsonResult({ success: true, id: scope.id, path: scope.canonicalPath }), [
         { type: 'reloadProtyle', id: scope.id },
         { type: 'reloadFiletree' },
     ]);
@@ -1210,6 +1211,11 @@ const handleMv: FsActionHandler = async ({ client, permMgr, rawArgs }) => {
     if (sourceDenied) return sourceDenied;
     const destinationDenied = await ensurePermissionForNotebook(permMgr, destination.notebook, 'write');
     if (destinationDenied) return destinationDenied;
+    const target = {
+        notebook: destination.notebook,
+        path: `${destination.parentStoragePath.replace(/(?:\.sy)?\/?$/, '')}/${source.id}.sy`,
+        hPath: destination.hPath,
+    };
     try {
         const existingDestination = await resolveFsScopePath(client, permMgr, destination.canonicalPath, 'write');
         if (existingDestination.type === 'document' && existingDestination.id !== source.id) {
@@ -1221,18 +1227,26 @@ const handleMv: FsActionHandler = async ({ client, permMgr, rawArgs }) => {
         }
     }
 
-    await documentApi.moveDocsByID(client, [source.id], destination.parentId ?? destination.notebook);
-    if (source.name !== destination.title) {
-        await documentApi.renameDocByID(client, source.id, destination.title);
+    const changed = source.notebook !== target.notebook || source.storagePath !== target.path || source.hPath !== target.hPath;
+    if (changed) {
+        if (source.notebook !== target.notebook || source.storagePath !== target.path) {
+            await documentApi.moveDocsByID(client, [source.id], destination.parentId ?? destination.notebook);
+        }
+        if (source.name !== destination.title) {
+            await documentApi.renameDocByID(client, source.id, destination.title);
+        }
     }
-    return applyUiRefresh(client, createJsonResult({
+    const result = await applyUiRefresh(client, createJsonResult({
         success: true,
+        id: source.id,
         path: source.canonicalPath,
         movedTo: destination.canonicalPath,
-    }), [
+        changed,
+    }), changed ? [
         { type: 'reloadProtyle', id: source.id },
         { type: 'reloadFiletree' },
-    ]);
+    ] : []);
+    return Object.assign(result, { [FS_MOVE_TARGET]: target });
 };
 
 const handleReorder: FsActionHandler = async ({ client, permMgr, rawArgs }) => {

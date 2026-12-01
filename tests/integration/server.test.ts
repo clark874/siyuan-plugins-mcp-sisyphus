@@ -101,6 +101,19 @@ describe('MCP 服务集成', () => {
         expect(resource.contents[0]).toMatchObject({ uri, text: (guide.structuredContent as { markdown: string }).markdown });
     });
 
+    it('按 UTF-8 字节预算返回同一份省略回执', async () => {
+        const args = { action: 'changelog', limit: 50, includeRaw: true };
+        const full = await client.callTool({ name: 'system', arguments: args });
+        const result = await client.callTool({ name: 'system', arguments: { ...args, maxBytes: 2048 } });
+        const payload = result.structuredContent as { truncated: boolean; responseBudget: { originalBytes: number } };
+        const item = result.content[0];
+        if (item.type !== 'text') throw new Error('需要文本回执');
+        expect(payload).toMatchObject({ truncated: true, responseBudget: { maxBytes: 2048 } });
+        expect(payload.responseBudget.originalBytes).toBeGreaterThanOrEqual(Buffer.byteLength(JSON.stringify(full.structuredContent)));
+        expect(Buffer.byteLength(item.text)).toBeLessThanOrEqual(2048);
+        expect(JSON.parse(item.text)).toEqual(payload);
+    });
+
     it('拒绝多余参数并在成功时回显收到的参数名', async () => {
         const result = await client.callTool({ name: 'system', arguments: { action: 'get-version' } });
         expect(result.structuredContent).toMatchObject({ version: '3.8.4', receivedParams: ['action'] });

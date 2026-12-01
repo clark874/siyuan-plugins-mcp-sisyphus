@@ -4,7 +4,7 @@ import { encodeKernelJson, WriteOutcomeUnknownError } from '../api/client';
 import { assertMarkdownInput } from '../tools/internal/markdown-input';
 import { inspectWriteReferences, markdownWriteFragments, summarizeMarkdownDiff } from './write-diagnostics';
 import { normalizeToolArguments } from './argument-aliases';
-import { isDocumentAddressingError } from '../api/document';
+import { getHPathByID, getPathByID, isDocumentAddressingError } from '../api/document';
 import { getRepoTagSnapshots } from '../api/repo';
 import * as searchApi from '../api/search';
 import { validateBlockAttributeMutations } from './attribute-governance';
@@ -20,7 +20,7 @@ import {
     readDocumentReorderState,
     resolveFsReorderOrder,
 } from '../tools/internal/helpers/document-reorder';
-import { getFsPathErrorCode, resolveFsCreateTarget, resolveFsScopePath } from '../tools/internal/helpers/fs-path';
+import { FS_MOVE_TARGET, getFsPathErrorCode, resolveFsCreateTarget, resolveFsScopePath, type FsMoveVerificationTarget } from '../tools/internal/helpers/fs-path';
 import { ensurePermissionForDocumentId } from '../tools/internal/context';
 import {
     AGENT_MEMORY_VIRTUAL_PATH,
@@ -63,6 +63,8 @@ interface StateProbe {
     targetIds: string[];
     summary: Record<string, unknown>;
 }
+
+const READBACK_DELAYS_MS = [50, 100, 200, 400, 800];
 
 /**
  * 进程级修改协调器。HTTP 模式下所有会话共享同一个运行时，
@@ -308,15 +310,28 @@ export class WriteSafetyCoordinator {
         }
 
         let after: StateProbe | undefined;
+        const payload = parseResultObject(result);
+        const checksFsAddress = category === 'fs' && (action === 'rm' || action === 'mv') && payload?.virtual !== true;
         try {
-            const postWriteArgs = derivePostWriteProbeArgs(category, action, args, result);
-            after = await probePostWriteState(client, permMgr, category, action, postWriteArgs, policy, before);
-            await verifyPostWriteSemanticState(client, permMgr, category, action, args);
+            if (checksFsAddress) {
+                const target = (result as ToolResult & { [FS_MOVE_TARGET]?: FsMoveVerificationTarget })[FS_MOVE_TARGET];
+                after = await probeFsAddressAfterWrite(client, action, payload, target, before);
+            } else {
+                const postWriteArgs = derivePostWriteProbeArgs(category, action, args, result);
+                after = await probePostWriteState(client, permMgr, category, action, postWriteArgs, policy, before);
+                await verifyPostWriteSemanticState(client, permMgr, category, action, args);
+            }
         } catch (error) {
             await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error);
             if (activeLease) this.preflightLeases.consume(activeLease);
+            if (checksFsAddress && isRecord(error) && error.code === 'outcome_unknown') {
+                return writeSafetyFailureAfterAttempt('outcome_unknown', '思源已返回写入回执，但暂时无法按文档 ID 确认结果。请先核对当前状态。', {
+                    requestId, documentId: payload?.id, cause: error instanceof Error ? error.message : String(error),
+                });
+            }
             return writeSafetyFailureAfterAttempt('readback_mismatch', 'The write returned, but its result could not be read back. Do not retry automatically.', {
                 requestId,
+                ...(checksFsAddress ? { documentId: payload?.id } : {}),
                 cause: error instanceof Error ? error.message : String(error),
             });
         }
@@ -446,12 +461,53 @@ async function probePostWriteState(
     // 思源部分修改会在二级索引和派生文档树更新前先返回成功。
     // 有界回读轮询可避免把真实提交误判为 no_change，
     // 同时让合法幂等或无变化写入及时结束。
-    for (const delay of [50, 100, 200, 400, 800]) {
+    for (const delay of READBACK_DELAYS_MS) {
         await new Promise((resolve) => setTimeout(resolve, delay));
         after = await probeCurrentState(client, permMgr, category, action, args, policy);
         if (after.hash !== before.hash) break;
     }
     return after;
+}
+
+async function probeFsAddressAfterWrite(
+    client: SiYuanClient,
+    action: 'rm' | 'mv',
+    payload: Record<string, unknown> | null,
+    target: FsMoveVerificationTarget | undefined,
+    before: StateProbe | undefined,
+): Promise<StateProbe> {
+    const id = payload?.id;
+    if (typeof id !== 'string' || (action === 'mv' && !target)) {
+        throw safetyError('outcome_unknown', '回执缺少操作前解析的文档身份或目标位置。');
+    }
+    let lastObservation: 'mismatch' | 'unavailable' = 'unavailable';
+    for (const delay of [0, ...READBACK_DELAYS_MS]) {
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        try {
+            const exists = await client.requestRead<unknown>('/api/block/checkBlockExist', { id });
+            if (typeof exists !== 'boolean') throw safetyError('outcome_unknown', '内核未返回有效的文档存续状态。');
+            let actual: unknown = { id, exists };
+            let verified = action === 'rm' && !exists;
+            if (action === 'mv' && exists && target) {
+                const [location, hPath] = await Promise.all([getPathByID(client, id), getHPathByID(client, id)]);
+                actual = { id, ...location, hPath };
+                verified = location.notebook === target.notebook && location.path === target.path && hPath === target.hPath;
+            }
+            if (verified) {
+                const hash = payload?.changed === false && before ? before.hash : hashWriteState(actual);
+                return { hash, targetIds: [id], summary: {} };
+            }
+            lastObservation = 'mismatch';
+        } catch (error) {
+            if ((isRecord(error) && error.reason === 'indexUnavailable') || (error instanceof Error && /indexing/i.test(error.message))) {
+                lastObservation = 'unavailable';
+                continue;
+            }
+            throw safetyError('outcome_unknown', error instanceof Error ? error.message : String(error));
+        }
+    }
+    if (lastObservation === 'unavailable') throw safetyError('outcome_unknown', '文档位置索引尚未就绪。');
+    throw safetyError('readback_mismatch', action === 'rm' ? '有界回读结束时原文档仍存在。' : '有界回读结束时文档未位于指定笔记本、父路径或标题。');
 }
 
 async function probeCurrentState(

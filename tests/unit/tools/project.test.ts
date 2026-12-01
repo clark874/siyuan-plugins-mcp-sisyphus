@@ -294,6 +294,16 @@ describe('project tool', () => {
             expect(JSON.parse(result.projections.projectProfile.attributes['custom-progress-note'])).toEqual(JSON.parse(longJson));
             expect(result.artifacts[0].resolvedPath).toBe(path.join(fs.realpathSync(workspaceRoot), 'result.txt'));
             expect(result.artifacts[0].resolvedPath.length).toBeGreaterThan(320);
+            const requestSpy = vi.spyOn(client, 'requestRead');
+            const compact = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'compact', workstreams: ['analysis'] }, buildDefaultToolConfig().project, permissions));
+            expect(compact).toMatchObject({ view: 'compact', status: 'ready', project: { bindingStatus: 'available' },
+                current: { id: 'state', lastEventId: 'event' }, projectHead: { id: 'event' }, workstreamHeads: [{ id: 'event', workstream: 'analysis' }],
+                diagnostics: expect.arrayContaining([expect.objectContaining({ code: 'legacy_projection_layout' })]), omissions: { workstreamHeads: 0, diagnostics: 0 },
+            });
+            expect(Buffer.byteLength(JSON.stringify(compact), 'utf8')).toBeLessThan(5000);
+            expect(compact).not.toHaveProperty('knowledgeProducts');
+            expect(requestSpy.mock.calls.some(([, args]) => /custom-source-role|FROM refs/.test(String((args as { stmt?: string } | undefined)?.stmt)))).toBe(false);
+            requestSpy.mockRestore();
             const scoped = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'working_set', workstreams: ['analysis'] }, buildDefaultToolConfig().project, permissions));
             expect(scoped.current.fields).toEqual({ progress: '完整进展' });
             expect(scoped.workstreams[0].fields.progress).toBe('工作线进展');

@@ -79,7 +79,7 @@ export async function validateBlockAttributeMutation(
     const before = current['custom-verification-status'] || '';
     const after = next['custom-verification-status'];
     const managed = after === 'managed';
-    if (touchesStatus && !(managed ? before === '' || before === 'managed' : ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
+    if (touchesStatus && !(managed ? ['', 'source-checked', 'managed'].includes(before) : ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
         throw new Error(`非法知识验证状态迁移：${before || 'unset'} -> ${after || 'unset'}。`);
     }
     const touchesVerification = touchesStatus || Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-evidence');

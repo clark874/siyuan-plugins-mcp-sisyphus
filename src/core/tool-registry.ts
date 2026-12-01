@@ -1,5 +1,6 @@
 import type { SiYuanClient } from '../api/client';
 import { ZodError } from 'zod';
+import { RESPONSE_BUDGET_PROPERTY } from './response-budget';
 import { normalizeActionAlias } from './action-aliases';
 import { normalizeToolArguments } from './argument-aliases';
 import { AGENT_MEMORY_VIRTUAL_PATH, isDangerousAction, TOOL_CATEGORIES, USER_RULES_VIRTUAL_PATH, type ToolCategory, type ToolConfig } from './config';
@@ -196,8 +197,12 @@ export function listConfiguredToolsForCategory(
     runtime?: OfficialMcpRuntime,
 ): ToolDescriptor[] {
     const descriptors = TOOL_REGISTRY[category].listTools(config[category], runtime);
-    if (!config.writeSafety.strictMode) return descriptors;
-    return descriptors.map((descriptor) => decorateStrictWriteSchema(category, descriptor));
+    return descriptors.map((descriptor) => {
+        const tool = config.writeSafety.strictMode ? decorateStrictWriteSchema(category, descriptor) : descriptor;
+        const properties = tool.inputSchema.properties as Record<string, unknown> | undefined;
+        tool.inputSchema.properties = { ...properties, maxBytes: RESPONSE_BUDGET_PROPERTY };
+        return tool;
+    });
 }
 
 /** 聚合入口允许各客户端读取通用字段表，调用时按实际动作拒绝多余的字段。 */

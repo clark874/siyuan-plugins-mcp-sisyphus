@@ -40,7 +40,7 @@ export const ACTION_SAFETY_POLICIES: {
     },
     document: {
         lookup: read(), get_child_blocks: read(), get_child_docs: read(), list_tree: read(), search_docs: read(),
-        get_doc: read(), get_outline: read(), export_markdown: read(),
+        get_doc: read(), get_outline: read(), get_insertion_points: read(), export_markdown: read(),
         duplicate: mutation('state'),
         create: mutation(), rename: mutation('state'), move: mutation('structure'), reorder: mutation('structure'), set_attr: mutation('state'),
     },

@@ -1,12 +1,12 @@
 # Tools Index
 
-The maintained LLM Wiki surface contains 14 aggregated tools and 120 actions. Each tool also accepts `action="help"`; dynamic official-plugin actions discovered through `extension` are not counted.
+The maintained LLM Wiki surface contains 14 aggregated tools and 121 actions. Each tool also accepts `action="help"`; dynamic official-plugin actions discovered through `extension` are not counted.
 
 | Tool | Actions |
 | --- | --- |
 | `fs` | ls, tree, read, write, replace, rm, mv, reorder, search |
 | `notebook` | list, get_conf, get_permissions, get_child_docs |
-| `document` | create, lookup, rename, move, reorder, get_child_blocks, get_child_docs, set_attr, list_tree, search_docs, get_doc, get_outline |
+| `document` | create, lookup, rename, move, reorder, get_child_blocks, get_child_docs, set_attr, list_tree, search_docs, get_doc, get_outline, get_insertion_points, duplicate, export_markdown |
 | `block` | insert, prepend, append, update, replace, move, get_kramdown, batch_kramdown, get_children, transfer_references, set_attrs, get_attrs, info, breadcrumb, dom, docs_info |
 | `av` | get, render, get_attribute_view_keys, get_attribute_view_filter_sort, search, rename, add_rows, remove_rows, add_column, remove_column, set_cells, duplicate, get_primary_key_values |
 | `file` | register_project_source, identify_project, scan_project_manifest, resolve_project_source, read_project_source, list_project_sources |

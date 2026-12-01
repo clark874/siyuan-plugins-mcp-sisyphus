@@ -97,11 +97,14 @@ export const ProjectSnapshotSchema = z.object({
     validateSessions: z.boolean().optional().describe("Validate local session records, default true"),
     includeRelations: z.boolean().optional().describe('按需从快照中已收录的可读原子展开一跳关系。'),
     workstreams: ProjectWorkstreamsSchema.optional().describe('按工作线精确筛选状态与事件；省略则返回所有工作线。'),
-    view: z.enum(['summary', 'full', 'working_set']).optional().describe('默认 summary；full 附有界原文；working_set 仅给目标、当前状态、近期事件、阻塞与产物入口。'),
+    view: z.enum(['summary', 'full', 'working_set', 'compact']).optional().describe('默认 summary；full 附有界原文；working_set 聚焦接续；compact 只读当前状态、事件头、绑定与投影诊断。'),
 }).superRefine((value, ctx) => {
     const selectors = [value.cwd, value.projectId, value.projectName].filter((item) => typeof item === "string");
     if (selectors.length !== 1) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Provide exactly one of cwd, projectId, or projectName." });
+    }
+    if (value.view === 'compact' && value.includeRelations) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['includeRelations'], message: '关系探查请用 summary 或 full。' });
     }
 });
 
@@ -173,16 +176,28 @@ export const ProjectSyncMindmapSchema = z.object({
 });
 
 const ProjectProjectionFieldSchema = z.string().trim().min(1).max(3000).regex(/^[^\r\n]+$/, '按字段传单行 Markdown；保留其他列表项。');
+export const PROJECT_PROGRESS_VERSION_PATTERN = /^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/u;
+const ProjectProgressVersionSchema = z.string().trim().max(128).regex(PROJECT_PROGRESS_VERSION_PATTERN, '请传已核实的版本号。').optional();
 export const ProjectAdvanceProjectionSchema = z.object({
     action: z.literal('advance_projection'),
     projectId: z.string().trim().min(1).max(256),
     workstream: ProjectWorkstreamSchema.describe('准确工作线名称；project 表示当前项目状态。'),
+    sourceWorkstream: ProjectWorkstreamSchema.optional().describe('明确引用本项目另一工作线的最新事件；仍只修改目标工作线，并保留其本线游标。项目状态仍须使用全项目头部。'),
     eventId: z.string().trim().min(1).max(128).describe('已登记事件的稳定业务标识或思源块 ID。'),
     occurredAt: z.string().datetime({ offset: true }).describe('与已登记事件一致的事实时间。'),
+    phase: ProjectProjectionFieldSchema.optional().describe('更新当前阶段。'),
     progress: ProjectProjectionFieldSchema.optional().describe('更新当前进度；没有进度项时使用当前焦点项。'),
     recentDone: ProjectProjectionFieldSchema.optional().describe('更新最近完成项的首段；有日期的历史子项保留。'),
     nextStep: ProjectProjectionFieldSchema.optional().describe('更新唯一下一步。'),
+    blockers: ProjectProjectionFieldSchema.optional().describe('更新当前阻塞；无阻塞时可填写「无」。'),
+    rejected: ProjectProjectionFieldSchema.optional().describe('更新已否决方案的首段；保留其下既有条目。'),
     artifacts: ProjectProjectionFieldSchema.optional().describe('更新关键产物入口；用户可见的本地路径使用核实的绝对路径。'),
+    versions: z.object({
+        code: ProjectProgressVersionSchema,
+        published: ProjectProgressVersionSchema,
+        installed: ProjectProgressVersionSchema,
+        runtime: ProjectProgressVersionSchema,
+    }).strict().optional().describe('同一事务同步已核实的代码、发布、磁盘安装与运行版本属性，按维度传入；未指定的维度保留。'),
 });
 
 export const ProjectArchiveProgressSchema = z.object({
@@ -547,6 +562,11 @@ export const DocumentGetOutlineSchema = z.object({
     action: z.literal("get_outline"),
     id: z.string().describe("Document ID"),
     preview: z.boolean().optional().describe("Use SiYuan preview-mode outline semantics (default false)"),
+});
+
+export const DocumentGetInsertionPointsSchema = z.object({
+    action: z.literal('get_insertion_points'),
+    id: z.string().trim().min(1).describe('中枢或普通文档的根文档 ID'),
 });
 
 export const BlockInsertSchema = z.object({
@@ -1383,11 +1403,17 @@ const SystemFrontendSchema = z.enum(["desktop", "desktop-window", "mobile", "bro
 export const SystemAuditEnvironmentSchema = z.object({
     action: z.literal("audit_environment"),
     frontend: SystemFrontendSchema.optional().describe("SiYuan frontend used for plugin compatibility checks; defaults to desktop"),
+    includeWorkspacePath: z.boolean().optional().describe('排查本机路径时显式启用，仅使用本机思源报告的绝对路径'),
 });
 
 export const SystemBootstrapSchema = z.object({
     action: z.literal("bootstrap"),
     playbook: z.enum(PLAYBOOK_IDS).optional().describe("读取指定任务指南，适用于无法读取 MCP 资源的客户端"),
+    brief: z.boolean().optional().describe('刷新实时权限和版本，返回可访问笔记本及写安全摘要，略过能力表和资源发现。'),
+}).superRefine((value, ctx) => {
+    if (value.brief && value.playbook) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['brief'], message: '读取指定指南时请省略 brief。' });
+    }
 });
 
 export const SystemValidateSourceAuditSchema = z.object({

@@ -42,6 +42,10 @@ const FOOTNOTE_PATTERN = /\[\^\d+\]|^\[\^\d+\]:/m;
 const TAG_PATTERN = /#([^#\s][^#\n]*?)#/g;
 const TAG_DETECT_PATTERN = /#([^#\s][^#\n]*?)#/;
 const PROTECTED_INLINE_PATTERN = /\sdata-type=(?:"[^"]*\b(?:tag|block-ref)\b[^"]*"|'[^']*\b(?:tag|block-ref)\b[^']*')/i;
+const INLINE_CODE_DOM_PATTERN = /(<(code|span)\b[^>]*>)([^<>]*)(<\/\2\s*>)/gi;
+const INLINE_CODE_TAG_PATTERN = /^<code\b|\sdata-type=(?:"(?:[^"]*\s)?code(?:\s[^"]*)?"|'(?:[^']*\s)?code(?:\s[^']*)?')/i;
+const INLINE_CODE_MARKDOWN_PATTERN = /(?<![\\`])`([^`\r\n]+)`(?!`)/g;
+const INLINE_CODE_NEIGHBOR_MARKUP = /\*\*|__|~~|\*[^*]+\*|(?<![\p{L}\p{N}])_[^_]+_(?![\p{L}\p{N}])|\[[^\]]*\][([]|<\/?[a-z][^>]*>|\$[^$\r\n]+\$/iu;
 const VOID_TAG_PATTERN = /^<\s*(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\b/i;
 const ZERO_WIDTH_CHAR_PATTERN = /[\u200B\u200C\u200D\u2060\uFEFF]/;
 const ZERO_WIDTH_CHARS_PATTERN = /[\u200B\u200C\u200D\u2060\uFEFF]/g;
@@ -393,7 +397,7 @@ interface LogicalDomChar {
 }
 
 function pushLogicalToken(chars: LogicalDomChar[], value: string, start: number, end: number): void {
-    for (const char of value) {
+    for (const char of value.split('')) {
         if (ZERO_WIDTH_CHAR_PATTERN.test(char)) continue;
         chars.push({ value: char, start, end });
     }
@@ -469,8 +473,13 @@ function logicalTokenFromProtectedSpan(rawSpan: string): string | null {
     return null;
 }
 
-function buildLogicalDomChars(dom: string): LogicalDomChar[] {
+function readInlineCodeElements(dom: string): RegExpMatchArray[] {
+    return Array.from(dom.matchAll(INLINE_CODE_DOM_PATTERN)).filter((match) => INLINE_CODE_TAG_PATTERN.test(match[1]));
+}
+
+function buildLogicalDomChars(dom: string, withCodeDelimiters = false): LogicalDomChar[] {
     const chars: LogicalDomChar[] = [];
+    const codeByOffset = new Map(withCodeDelimiters ? readInlineCodeElements(dom).map((match) => [match.index, match]) : []);
     let cursor = 0;
     while (cursor < dom.length) {
         const tagStart = dom.indexOf('<', cursor);
@@ -483,6 +492,15 @@ function buildLogicalDomChars(dom: string): LogicalDomChar[] {
         const tagEnd = dom.indexOf('>', tagStart);
         if (tagEnd === -1) break;
         const tag = dom.slice(tagStart, tagEnd + 1);
+
+        const code = codeByOffset.get(tagStart);
+        if (code) {
+            const codeText = decodeHtml(code[3]).replace(ZERO_WIDTH_CHARS_PATTERN, '');
+            const codeEnd = tagStart + code[0].length;
+            pushLogicalToken(chars, `\`${codeText}\``, tagStart, codeEnd);
+            cursor = codeEnd;
+            continue;
+        }
 
         if (PROTECTED_INLINE_PATTERN.test(tag) && /^<\s*span\b/i.test(tag)) {
             const spanEnd = findClosingSpanEnd(dom, tagStart);
@@ -521,6 +539,42 @@ function buildLogicalDomChars(dom: string): LogicalDomChar[] {
         cursor = tagEnd + 1;
     }
     return chars;
+}
+
+function replaceDomInlineCodeContent(dom: string, edit: ExactReplaceEdit, maxReplacements: number): { dom: string; replaced: number } | null {
+    const codeCount = Array.from(edit.old.matchAll(INLINE_CODE_MARKDOWN_PATTERN)).length;
+    if (codeCount === 0 || !readInlineCodeElements(dom).length) return null;
+    const nextParts = edit.new.split(INLINE_CODE_MARKDOWN_PATTERN);
+    if (nextParts.length !== codeCount * 2 + 1 || /[\r\n]/.test(edit.new)) return { dom, replaced: 0 };
+    if (nextParts.some((part, i) => i % 2 === 0 && INLINE_CODE_NEIGHBOR_MARKUP.test(part))) return { dom, replaced: 0 };
+
+    const chars = buildLogicalDomChars(dom, true);
+    const logical = chars.map((char) => char.value).join('');
+    let output = '';
+    let cursor = 0;
+    let offset = 0;
+    let replaced = 0;
+    while (replaced < maxReplacements) {
+        const index = logical.indexOf(edit.old, offset);
+        if (index === -1) break;
+        offset = index + edit.old.length;
+        const start = chars[index].start;
+        const end = chars[offset - 1].end;
+        if (chars[index - 1]?.start === start || chars[offset]?.end === end) continue;
+
+        // 只允许一个连续文本区间，其中 HTML 仅能是完整代码节点。
+        const raw = dom.slice(start, end);
+        const code = readInlineCodeElements(raw);
+        if (code.length !== codeCount || /[<>]/.test(raw.replace(INLINE_CODE_DOM_PATTERN, (span, open) => INLINE_CODE_TAG_PATTERN.test(open) ? '' : span))) continue;
+        output += dom.slice(cursor, start) + renderInlineKramdown(nextParts[0]);
+        code.forEach((match, i) => {
+            const joiner = match[3].startsWith('\u2060') ? '\u2060' : '';
+            output += `${match[1]}${joiner}${escapeHtml(nextParts[i * 2 + 1])}${match[4]}${renderInlineKramdown(nextParts[i * 2 + 2])}`;
+        });
+        cursor = end;
+        replaced++;
+    }
+    return { dom: output + dom.slice(cursor), replaced };
 }
 
 function replaceDomLogicalContent(
@@ -597,7 +651,7 @@ function updateDomStack(tag: string, stack: boolean[]): void {
     if (/^<\s*[!?]/.test(tag) || /\/\s*>$/.test(tag) || VOID_TAG_PATTERN.test(tag)) {
         return;
     }
-    stack.push(PROTECTED_INLINE_PATTERN.test(tag));
+    stack.push(PROTECTED_INLINE_PATTERN.test(tag) || INLINE_CODE_TAG_PATTERN.test(tag));
 }
 
 function replaceDomTextContent(
@@ -609,6 +663,8 @@ function replaceDomTextContent(
 ): { dom: string; replaced: number } {
     const blockRefResult = replaceDomBlockRefToken(dom, edit, maxReplacements);
     if (blockRefResult) return blockRefResult;
+    const inlineCodeResult = replaceDomInlineCodeContent(dom, edit, maxReplacements);
+    if (inlineCodeResult) return inlineCodeResult;
 
     let output = '';
     let cursor = 0;
@@ -660,7 +716,9 @@ function assertDomReplacementMatchesKramdown(
 ): void {
     if (domReplaced === kramdownReplaced) return;
     const logicalOld = edit.old.replace(/\*\*|~~|`|(?<!\*)\*(?!\*)/g, '');
-    const inlineHint = logicalOld !== edit.old
+    const inlineHint = edit.old.match(INLINE_CODE_MARKDOWN_PATTERN)
+        ? ' 若改动包含完整内联代码，old 与 new 须保留相同数量的反引号片段；加粗、强调、链接等格式请单独修改。'
+        : logicalOld !== edit.old
         ? ` Remove Markdown style delimiters from old and match the rendered logical text instead, for example old=${JSON.stringify(logicalOld)}; existing inline formatting will be preserved.`
         : ' Narrow old to text inside one rendered inline node.';
     throw new Error(`${actionName} cannot safely map edit #${editIndex + 1} from kramdown to DOM. The match crosses unsupported inline formatting.${inlineHint} If a full rewrite is necessary, block.update now preserves existing IAL attributes; change attributes separately with block.set_attrs. Expected ${kramdownReplaced} DOM replacement(s), got ${domReplaced}.${summarizeDomMapping(dom, edit)}`);

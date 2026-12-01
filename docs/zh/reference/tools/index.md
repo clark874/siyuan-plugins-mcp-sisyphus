@@ -1,12 +1,12 @@
 # 工具索引
 
-当前 LLM Wiki 工具面包含 14 个聚合工具、120 个 action。每个工具还接受 `action="help"`；`extension` 动态发现的官方插件 action 不计入 120 个固定 action。
+当前 LLM Wiki 工具面包含 14 个聚合工具、121 个 action。每个工具还接受 `action="help"`；`extension` 动态发现的官方插件 action 不计入 121 个固定 action。
 
 | 工具 | 现行 action |
 | --- | --- |
 | `fs` | ls, tree, read, write, replace, rm, mv, reorder, search |
 | `notebook` | list, get_conf, get_permissions, get_child_docs |
-| `document` | create, lookup, rename, move, reorder, get_child_blocks, get_child_docs, set_attr, list_tree, search_docs, get_doc, get_outline |
+| `document` | create, lookup, rename, move, reorder, get_child_blocks, get_child_docs, set_attr, list_tree, search_docs, get_doc, get_outline, get_insertion_points, duplicate, export_markdown |
 | `block` | insert, prepend, append, update, replace, move, get_kramdown, batch_kramdown, get_children, transfer_references, set_attrs, get_attrs, info, breadcrumb, dom, docs_info |
 | `av` | get, render, get_attribute_view_keys, get_attribute_view_filter_sort, search, rename, add_rows, remove_rows, add_column, remove_column, set_cells, duplicate, get_primary_key_values |
 | `file` | register_project_source, identify_project, scan_project_manifest, resolve_project_source, read_project_source, list_project_sources |

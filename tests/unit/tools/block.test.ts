@@ -129,6 +129,12 @@ describe('block tool', () => {
         expect((await setHub()).verification).toMatchObject({ status: 'verified' });
         expect(attrs).toMatchObject(hubPatch);
         expect((await setHub()).success).toBe(true);
+        attrs = { 'custom-kb-type': 'navigation', 'custom-verification-status': 'source-checked' };
+        const upgradedNavigation = await callBlockTool(client, {
+            action: 'set_attrs', id: 'block-1', attrs: { 'custom-verification-status': 'managed' },
+        }, buildDefaultToolConfig().block, permMgr as never);
+        expect(parseResult(upgradedNavigation).verification).toMatchObject({ status: 'verified' });
+        expect(attrs).toEqual({ 'custom-kb-type': 'navigation', 'custom-verification-status': 'managed' });
         attrs = { 'custom-atom-type': 'evidence', 'custom-verification-status': 'evidence-verified' };
         expect((await setHub()).error.message).toContain('evidence-verified -> managed');
         expect(attrs['custom-verification-status']).toBe('evidence-verified');
@@ -553,6 +559,18 @@ describe('block tool', () => {
         });
     });
 
+    it('标题作为追加父块时返回可执行的同级插入指引', async () => {
+        const client = createBlockReplaceClient('# 标题', '<div data-node-id="block-1" data-type="NodeHeading">标题</div>');
+        const result = await callBlockTool(client, {
+            action: 'append', parentID: 'block-1', dataType: 'markdown', data: '新段落',
+        }, buildDefaultToolConfig().block, permMgr as never);
+
+        expect(result.isError).toBe(true);
+        expect(parseResult(result).error).toMatchObject({ code: 'append_parent_is_heading', blockId: 'block-1' });
+        expect(result.content[0].text).toContain('previousID');
+        expect(client.request).not.toHaveBeenCalledWith('/api/block/appendBlock', expect.anything());
+    });
+
     it('allows siyuan block links during markdown block update with a hint', async () => {
         const client = createBlockReplaceClient();
 
@@ -640,6 +658,20 @@ describe('block tool', () => {
             id: 'block-1',
             dataType: 'dom',
             data: '<div data-node-id="block-1" data-type="NodeParagraph">alpha<br>forecast line<br>budget tail</div>',
+        });
+    });
+
+    it('跨原生行内代码精确替换并保留节点属性', async () => {
+        const client = createBlockReplaceClient('📌 版本 `v0.23.3` 待更新',
+            '<div data-node-id="block-1" data-type="NodeParagraph">📌 版本 \u200b<span data-type="code" class="保留">\u2060v0.23.3</span>\u200b 待更新</div>');
+        const result = await callBlockTool(client, {
+            action: 'replace', id: 'block-1', edit: { old: '版本 `v0.23.3` 待更新', new: '版本 `v0.24.0` 已更新' },
+        }, buildDefaultToolConfig().block, permMgr as never);
+
+        expect(parseResult(result)).toMatchObject({ changed: true });
+        expect(client.request).toHaveBeenCalledWith('/api/block/updateBlock', {
+            id: 'block-1', dataType: 'dom',
+            data: '<div data-node-id="block-1" data-type="NodeParagraph">📌 版本 <span data-type="code" class="保留">\u2060v0.24.0</span> 已更新</div>',
         });
     });
 
@@ -821,16 +853,16 @@ describe('block tool', () => {
         });
     });
 
-    it('explains that inline formatting markers are not DOM logical text during block replace', async () => {
+    it('explains that bold formatting markers are not DOM logical text during block replace', async () => {
         const client = createBlockReplaceClient(
-            'alpha `w_natcs` tail\n{: id="block-1"}',
-            '<div data-node-id="block-1" data-type="NodeParagraph">alpha <code>w_natcs</code> tail</div>',
+            'alpha **w_natcs** tail\n{: id="block-1"}',
+            '<div data-node-id="block-1" data-type="NodeParagraph">alpha <strong>w_natcs</strong> tail</div>',
         );
 
         const result = await callBlockTool(client, {
             action: 'replace',
             id: 'block-1',
-            edit: { old: '`w_natcs`', new: '`w_natcs_new`' },
+            edit: { old: '**w_natcs**', new: '**w_natcs_new**' },
         }, buildDefaultToolConfig().block, permMgr as never);
 
         expect(result.isError).toBe(true);

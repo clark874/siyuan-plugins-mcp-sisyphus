@@ -277,6 +277,7 @@ export class HttpServerLauncher {
             SIYUAN_MCP_PORT: String(opts.port),
             SIYUAN_MCP_PARENT_PID: String(process.pid),
             SIYUAN_MCP_SERVER_SCRIPT: this.serverScriptPath,
+            SIYUAN_MCP_WORKSPACE_DIR: typeof window === "undefined" ? "" : getWorkspaceDir() ?? "",
             SIYUAN_MCP_INSTANCE_ID: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         };
         if (opts.token) env.SIYUAN_MCP_TOKEN = opts.token;

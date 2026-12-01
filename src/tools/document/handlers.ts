@@ -15,6 +15,7 @@ import {
     DocumentGetChildDocsSchema,
     DocumentGetDocSchema,
     DocumentGetOutlineSchema,
+    DocumentGetInsertionPointsSchema,
     DocumentListTreeSchema,
     DocumentMoveSchema,
     DocumentReorderSchema,
@@ -774,6 +775,38 @@ const handleGetOutline: DocumentActionHandler = async ({ client, permMgr, rawArg
     });
 };
 
+const handleGetInsertionPoints: DocumentActionHandler = async ({ client, permMgr, rawArgs }) => {
+    const { id } = DocumentGetInsertionPointsSchema.parse(rawArgs);
+    const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, id, 'read');
+    if (denied) return denied;
+    if (context.documentId !== id) throw createSemanticError('invalid_arguments', '插入位置查询需要根文档 ID。');
+
+    const blocks = await blockApi.getChildBlocks(client, id);
+    const sections: Array<{ headingId: string; title: string; lastBlockId: string | null; previousID: string; blockCount: number }> = [];
+    let section: typeof sections[number] | undefined;
+    for (const block of blocks) {
+        const level = block.type === 'h' ? (block.subType ?? block.subtype) : undefined;
+        if (level === 'h1') {
+            section = undefined;
+            continue;
+        }
+        if (level === 'h2') {
+            section = {
+                headingId: block.id,
+                title: Array.from(block.content ?? '').slice(0, 240).join(''),
+                lastBlockId: null,
+                previousID: block.id,
+                blockCount: 0,
+            };
+            sections.push(section);
+        } else if (section) {
+            section.lastBlockId = section.previousID = block.id;
+            section.blockCount += 1;
+        }
+    }
+    return createJsonResult({ id, sectionCount: sections.length, sections });
+};
+
 async function prepareDocumentDuplicate(client: SiYuanClient, permMgr: PermissionManager, id: string) {
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, id, 'write');
     if (denied) throw createSemanticError('permission_denied', '没有权限在原文档所属笔记本创建副本。');
@@ -838,4 +871,5 @@ export const DOCUMENT_ACTION_HANDLERS: Record<DocumentAction, DocumentActionHand
     search_docs: handleSearchDocs,
     get_doc: handleGetDoc,
     get_outline: handleGetOutline,
+    get_insertion_points: handleGetInsertionPoints,
 };

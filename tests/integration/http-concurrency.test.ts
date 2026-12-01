@@ -169,8 +169,8 @@ describe('HTTP MCP concurrency', () => {
 
         expect(toolsA.tools.map((tool) => tool.name)).toContain('system');
         expect(toolsB.tools.map((tool) => tool.name)).toContain('system');
-        expect(parseToolResultText(versionAResult)).toEqual({ version: '3.1.0', receivedParams: ['action'] });
-        expect(parseToolResultText(versionBResult)).toEqual({ version: '3.1.0', receivedParams: ['action'] });
+        expect(parseToolResultText(versionAResult)).toMatchObject({ version: '3.1.0', pluginVersion: expect.any(String), pluginVersionSource: 'running_bundle', receivedParams: ['action'] });
+        expect(parseToolResultText(versionBResult)).toMatchObject({ version: '3.1.0', pluginVersion: expect.any(String), pluginVersionSource: 'running_bundle', receivedParams: ['action'] });
         expect(storedFiles['/data/storage/petal/siyuan-plugins-mcp-sisyphus/puppyStats.json']).toBeUndefined();
     });
 
@@ -225,7 +225,7 @@ describe('HTTP MCP concurrency', () => {
 
         for (const round of rounds) {
             expect(round.tools.tools.map((tool) => tool.name)).toContain('system');
-            expect(round.version).toEqual({ version: '3.1.0', receivedParams: ['action'] });
+            expect(round.version).toMatchObject({ version: '3.1.0', pluginVersion: expect.any(String), pluginVersionSource: 'running_bundle', receivedParams: ['action'] });
             expect(round.currentTime).toEqual({
                 currentTime: 1712640000000,
                 iso: new Date(1712640000000).toISOString(),
@@ -272,7 +272,7 @@ describe('HTTP MCP concurrency', () => {
         expect(client.getDiscoverResult()?.supportedVersions).toContain('2026-07-28');
         expect(transport.sessionId).toBeUndefined();
         expect(tools.tools.map((tool) => tool.name)).toContain('system');
-        expect(parseToolResultText(versionResult)).toEqual({ version: '3.1.0', receivedParams: ['action'] });
+        expect(parseToolResultText(versionResult)).toMatchObject({ version: '3.1.0', pluginVersion: expect.any(String), pluginVersionSource: 'running_bundle', receivedParams: ['action'] });
         expect(confirm).not.toHaveBeenCalled();
         expect(removedResult.isError).toBe(true);
         expect(vi.mocked(global.fetch).mock.calls.some(([url]) => String(url).includes('/api/sync/performSync'))).toBe(false);

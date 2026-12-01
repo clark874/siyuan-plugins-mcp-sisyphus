@@ -129,6 +129,28 @@ describe('document.reorder', () => {
     });
 });
 
+it('用直属块顺序找二级章节的插入锚点，空节使用标题', async () => {
+    const request = vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/query/sql') return [{ id: 'doc', root_id: 'doc', box: 'nb', path: '/doc.sy', type: 'd' }];
+        if (endpoint === '/api/block/getChildBlocks') return [
+            { id: 'h2a', type: 'h', subType: 'h2', content: '第一节' },
+            { id: 'p', type: 'p', content: '不应返回正文' },
+            { id: 'h3', type: 'h', subType: 'h3' },
+            { id: 'h2b', type: 'h', subType: 'h2', content: '第二节' },
+            { id: 'h1', type: 'h', subType: 'h1' },
+            { id: 'p2', type: 'p' },
+        ];
+        throw new Error(endpoint);
+    });
+    const permissions = { reload: vi.fn(), canRead: () => true, get: () => 'r' };
+    const result = await callDocumentTool(createMockClient({ request }), { action: 'get_insertion_points', id: 'doc' },
+        buildDefaultToolConfig().document, permissions as never);
+    expect(parseResult(result)).toEqual({ id: 'doc', sectionCount: 2, sections: [
+        { headingId: 'h2a', title: '第一节', lastBlockId: 'h3', previousID: 'h3', blockCount: 2 },
+        { headingId: 'h2b', title: '第二节', lastBlockId: null, previousID: 'h2b', blockCount: 0 },
+    ] });
+});
+
 describe('document.get_outline', () => {
     it('returns the native heading tree after resolving document permission context', async () => {
         const outline = [{

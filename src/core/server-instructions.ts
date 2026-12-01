@@ -175,7 +175,7 @@ ${softErrorSection}
 
 ## Help and progressive disclosure
 
-- 用户的任务涉及已保存的笔记、接续项目、更新思源笔记或核读已入库论文时，在当前会话首次使用思源前调用 \`system(action="bootstrap")\`。按返回的权限和任务入口继续。若 workflowRoutes 有与任务相符的条目，按需读取该项指南。无关任务无需访问笔记。
+- 用户的任务涉及笔记、项目或入库论文时，新连接调用 \`system(action="bootstrap")\`；已知任务入口可用 \`system(action="bootstrap", brief=true)\`。主会话派单附实际启动摘要且宿主明确继承同一有效 MCP 连接时，可复用已核对的权限和规程。按需读取匹配的 workflowRoutes 指南。无关任务无需访问笔记。
 
 Each tool exposes common actions in its description. For detailed help on any action (including advanced ones):
 - For non-trivial workflows, read \`siyuan://skills/index\` first, then load the narrowest matching \`siyuan://skills/{name}\` scenario skill. Skills explain workflow and safety decisions; action help remains the source of truth for current parameters.

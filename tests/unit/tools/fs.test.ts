@@ -1982,7 +1982,7 @@ describe('fs tool', () => {
         });
     });
 
-    it('does not match inline formatting delimiters as DOM logical text during replace', async () => {
+    it('does not treat other inline formatting delimiters as logical text during replace', async () => {
         const baseClient = createFsClient();
         const client = createMockClient({
             request: vi.fn(async (endpoint: string, body?: Record<string, unknown>) => {
@@ -1991,10 +1991,10 @@ describe('fs tool', () => {
                     return [];
                 }
                 if (endpoint === '/api/block/getBlockKramdown') {
-                    return { id: 'block-1', kramdown: 'alpha `hello world` tail\n{: id="block-1"}' };
+                    return { id: 'block-1', kramdown: 'alpha **hello world** tail\n{: id="block-1"}' };
                 }
                 if (endpoint === '/api/block/getBlockDOM') {
-                    return { id: 'block-1', dom: '<div data-node-id="block-1" data-type="NodeParagraph">alpha <code>hello world</code> tail</div>' };
+                    return { id: 'block-1', dom: '<div data-node-id="block-1" data-type="NodeParagraph">alpha <strong>hello world</strong> tail</div>' };
                 }
                 return await baseClient.request(endpoint, body);
             }),
@@ -2003,7 +2003,7 @@ describe('fs tool', () => {
         const result = await callFsTool(client, {
             action: 'replace',
             path: '/Notebook/Doc 1',
-            edit: { old: '`hello world`', new: '`goodbye world`' },
+            edit: { old: '**hello world**', new: '**goodbye world**' },
         }, fsConfig(), createPermMgr());
 
         expect(result.isError).toBe(true);
@@ -2444,7 +2444,7 @@ describe('fs tool', () => {
         const parsed = parseResult(result);
 
         expect(parsed).toMatchObject({ success: true, path: '/Notebook/Doc 1', movedTo: '/Notebook/Renamed' });
-        expect(client.request).toHaveBeenCalledWith('/api/filetree/moveDocsByID', { fromIDs: ['doc-1'], toID: 'nb-1' });
+        expect(client.request).not.toHaveBeenCalledWith('/api/filetree/moveDocsByID', expect.anything());
         expect(client.request).toHaveBeenCalledWith('/api/filetree/renameDocByID', { id: 'doc-1', title: 'Renamed' });
         expect(parsed.uiRefresh.operations).toEqual([
             { type: 'reloadProtyle', id: 'doc-1' },
@@ -2479,7 +2479,7 @@ describe('fs tool', () => {
         const parsed = parseResult(result);
 
         expect(parsed).toMatchObject({ success: true, path: '/Notebook/Doc 1', movedTo: '/Notebook/Renamed' });
-        expect(client.request).toHaveBeenCalledWith('/api/filetree/moveDocsByID', { fromIDs: ['doc-1'], toID: 'nb-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/filetree/renameDocByID', { id: 'doc-1', title: 'Renamed' });
     });
 
     it('denies move when the destination notebook is not writable', async () => {

@@ -7,6 +7,7 @@ import {
 import { normalizeActionAlias } from '../core/action-aliases';
 import { assertConfiguredToolArgumentFields, listConfiguredToolsForCategory, prepareTool, TOOL_REGISTRY, resolveCategory } from '../core/tool-registry';
 import { runToolCall } from '../core/tool-lifecycle';
+import { applyResponseBudget, readResponseBudget } from '../core/response-budget';
 import { PRIMARY_CLI_COMMAND } from '../shared/constants';
 import { getExposedExtensionTools } from '../tools/extension';
 
@@ -99,11 +100,13 @@ export async function runDispatch(cli: ParsedArgs): Promise<number> {
             for (const w of warnings) process.stderr.write(`[warn] ${w}\n`);
         }
 
-        const basePayload = { action: normalizedAction, ...mappedArgs } as Record<string, unknown>;
+        const { maxBytes: budgetInput, ...basePayload } = { action: normalizedAction, ...mappedArgs } as Record<string, unknown>;
+        let maxBytes: number | undefined;
         try {
+            maxBytes = readResponseBudget(budgetInput);
             assertConfiguredToolArgumentFields(category, normalizedAction, basePayload, inputSchema);
         } catch (error) {
-            return renderToolResult(createErrorResult(error, { tool, action: normalizedAction, rawArgs: basePayload }), cli);
+            return renderToolResult(createErrorResult(error, { tool, action: normalizedAction, rawArgs: { ...basePayload, maxBytes: budgetInput } }), cli);
         }
         const requestText = [PRIMARY_CLI_COMMAND, tool, action, ...rest].join(' ').trim();
         const runPage = async (page?: number): Promise<ToolResult> => {
@@ -129,7 +132,7 @@ export async function runDispatch(cli: ParsedArgs): Promise<number> {
                         execute: executeDirect,
                     })
                     : () => executeDirect();
-            return runToolCall(
+            const result = await runToolCall(
                 {
                     client,
                     category,
@@ -143,6 +146,7 @@ export async function runDispatch(cli: ParsedArgs): Promise<number> {
                 },
                 invoke,
             );
+            return applyResponseBudget(result, maxBytes);
         };
 
         const result = await runPage();

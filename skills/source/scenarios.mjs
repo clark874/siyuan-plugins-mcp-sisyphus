@@ -17,17 +17,21 @@ export const scenarios = [
 
 先使用当前客户端已连接的 Sisyphus MCP。若工具栏没有该入口，读取 [CLI 后备规程](references/cli.md)，直接检查已知本机命令。Agent Kit 支持显式安装 Antigravity 连接；客户端刷新由用户操作。
 
-新连接先只读启动：
+新连接需要发现操作入口时，先只读启动：
 
 {{call bootstrap}}
 
 Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.6。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
 
-读取虚拟 /AGENTS.md 与 /USER_RULES.md；记忆为空时继续读取当前目录和契约指针，不先要求用户创建记忆。知识录入先读 [资料录入与接续契约](references/recording-contract.md)；既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
+已知入口时可单独刷新版本和实时权限：
+
+{{call bootstrapBrief}}
+
+读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
 
 项目已知稳定 projectId 时先用 project.snapshot。未知标识或目录未登记时，先用 file.list_project_sources 按项目关键词查找，原样使用返回的 projectId；hubBlockId 是文档身份，不能填入 projectId。文件夹显示名也未必等于登记项目名。not_found 后按响应的 nextStep 接续，不先扫描笔记本目录或自动登记当前目录。
 
-project.snapshot 的默认摘要用于发现当前状态、工作线和来源入口，避免先整篇读取含日常溯源事件的中枢。事件沿快照窗口按需读取。正文只围绕本次问题，按返回稳定块读取受控窗口，沿 nextWindow 继续。判断来源和新旧裁决；文献查读先看 bootstrap.literature.libraries 或项目文献目录。summary 只是索引，按返回总数和截断说明继续读稳定块或 full，不把未读部分当作不存在。普通非项目笔记直接定位目标。先索引，再围绕任务读取必要全文；不预设只能读几篇论文或几个块。
+project.snapshot 的默认摘要用于发现当前状态、工作线和来源入口。反复核对项目状态、事件头和绑定时用 view="compact"，按 omissions 了解省略范围。查知识产物或完整诊断再用 summary 或 full。正文围绕任务按稳定块读取受控窗口，沿 nextWindow 继续。文献查读先看 bootstrap.literature.libraries 或项目文献目录。普通非项目笔记直接定位目标。
 
 ## 按用户目标选择规程
 
@@ -64,6 +68,7 @@ name 是确定地址，必须读到承担回答的正文；标题锚点、数据
 `,
         calls: {
             bootstrap: call('system', 'bootstrap'),
+            bootstrapBrief: call('system', 'bootstrap', { brief: true }),
             playbook: call('system', 'bootstrap', { playbook: '<id>' }),
             tree: call('fs', 'tree', { path: '/Notebook', maxDepth: 3 }),
             read: call('fs', 'read', { path: '/Notebook/Folder/Doc', blockStart: 0, blockLimit: 50, tokenBudget: 2000 }),
@@ -389,7 +394,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 
 ## 一、开工与范围账本
 
-依次读取实时能力、工作区入口、用户规则和《知识编译契约》：
+已有明确任务入口时先核对实时权限。主会话派单附实际启动结果、项目 ID 及已读规程时，只有宿主明确继承同一有效 MCP 连接才复用已核实部分。其他情况先用精简启动。按需读取缺失或有变化的工作区入口、用户规则和《知识编译契约》：
 
 {{call bootstrap}}
 {{call memory}}
@@ -407,9 +412,13 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 
 ## 二、编译计划与证据边界
 
-用知识检索定位既有项目中枢，读取完整中枢和必要上下文；命中只当候选：
+无中枢 ID 时用知识检索定位候选：
 
 {{call projectHub}}
+
+已知 ID 后按本次证据需要读正文。仅确认新增块落点时，读取章节末块：
+
+{{call insertionPoints}}
 
 草稿可先用普通文档保存，允许保留未核对的工作笔记与问题。只有需要续用或交付时才读取草稿、按契约提炼原子清单。草稿文档本身不标为已编译，未覆盖的来源和待核证据记入原有批次账本。
 
@@ -525,13 +534,14 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 最终报告必须列出范围总数、已完整读取数、原子数、项目内关系数、公共候选数、排除/冲突/失败、恢复点、回读、refs、反向链接、检索复测和未完成项。
 `,
         calls: {
-            bootstrap: call('system', 'bootstrap'),
+            bootstrap: call('system', 'bootstrap', { brief: true }),
             memory: call('fs', 'read', { path: '/AGENTS.md', blockStart: 0, blockLimit: 80, tokenBudget: 3000 }),
             rules: call('fs', 'read', { path: '/USER_RULES.md', blockStart: 0, blockLimit: 80, tokenBudget: 2000 }),
             contract: call('fs', 'read', { path: '/工作日志/00 导航与说明/知识编译契约', blockStart: 0, blockLimit: 100, tokenBudget: 8000 }),
             projectSources: call('file', 'list_project_sources', { page: 1, pageSize: 20 }),
             projectFile: call('file', 'read_project_source', { projectId: '<registered-project-id>', relativePath: '<manifest-relative-path>', offset: 0, limit: 12000 }),
             projectHub: call('search', 'knowledge', { query: '<project name> 项目中枢', pageSize: 10, candidateSize: 30 }),
+            insertionPoints: call('document', 'get_insertion_points', { id: '<project-hub-block-id>' }),
             conflictName: call('search', 'check_anchor', { candidates: ['project-step'], candidateKind: 'name', excludeBlockIds: ['<block-id>'] }),
             conflictAlias: call('search', 'check_anchor', { candidates: ['自然语言召回词'], candidateKind: 'alias', excludeBlockIds: ['<block-id>'], activeScopes: ['<project-scope>'] }),
             snapshot: call('timeline', 'create_node', { name: '项目知识编译前恢复点-<date>', scope: 'document', documentId: '<document-id>' }),
@@ -699,7 +709,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 {{call appendProgressEvent}}
 {{call setProgressEventAttrs}}
 
-只有当前增量事件晚于此前对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。正文、最近事件引用与游标交给 \`project.advance_projection\` 一起更新。先严格预检，再原样使用签发的凭据执行。工作线与项目状态分别按其已登记事件更新；仅当事件是当前项目头部时才更新项目状态。执行后按受影响范围回读快照：
+只有当前增量事件晚于此前对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。用 \`project.advance_projection\` 一次更新正文、最近事件引用和已核实的版本属性；阶段、阻塞与否决分别传 \`phase\`、\`blockers\`、\`rejected\`。先严格预检，再原样使用签发的凭据执行。跨线事实使用 \`sourceWorkstream\` 指明来源线，保留目标的本线游标；项目状态使用全项目头部。执行后按受影响范围回读快照：
 
 {{call advanceProjection}}
 {{call readProjection}}

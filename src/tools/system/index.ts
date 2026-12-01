@@ -19,9 +19,9 @@ export const SYSTEM_TOOL_NAME = 'system';
 
 export const SYSTEM_VARIANTS: ActionVariant<SystemAction>[] = [
     createZodActionVariant('changelog', SystemChangelogSchema, 'Read the bundled plugin changelog with structured personalization-impact hints.'),
-    createZodActionVariant('get_version', SystemGetVersionSchema, 'Get the SiYuan system version.'),
+    createZodActionVariant('get_version', SystemGetVersionSchema, '返回思源内核版本与运行中的 Sisyphus 版本；直连 CLI 返回已安装清单版本。'),
     createZodActionVariant('get_current_time', SystemGetCurrentTimeSchema, 'Get the current system time.'),
-    createZodActionVariant('bootstrap', SystemBootstrapSchema, 'One-call agent onboarding with refreshed permissions, current configured capabilities, path guide, and enabled next calls. This action is read-only; the connection may not be.'),
+    createZodActionVariant('bootstrap', SystemBootstrapSchema, '刷新思源连接、权限和能力。已知任务入口时可用 brief=true，只取版本、权限、笔记本和写安全信息。调用本身只读。'),
     createZodActionVariant('audit_environment', SystemAuditEnvironmentSchema, 'Get a compact read-only summary of masked system configuration and installed package counts.'),
     createZodActionVariant('validate_source_audit', SystemValidateSourceAuditSchema, 'Validate a frozen external source-audit handoff without reading or comparing any source tree.'),
 ];

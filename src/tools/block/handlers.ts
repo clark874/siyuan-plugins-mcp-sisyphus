@@ -485,8 +485,23 @@ const handleAppend: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
     const parsed = BlockAppendSchema.parse(rawArgs);
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.parentID, 'write');
     if (denied) return denied;
+    if (parsed.parentID !== context.documentId) {
+        const current = await blockApi.getBlockDOM(client, parsed.parentID);
+        if (/^\s*<[^>]+\sdata-type=["']NodeHeading["']/.test(current?.dom ?? '')) {
+            return { ...createJsonResult({ error: {
+                type: 'validation_error', code: 'append_parent_is_heading', blockId: parsed.parentID,
+                message: '标题块没有子块。请用 block.insert 的 previousID 指定这个标题或该节最后一个块，以插入同级块。',
+            } }), isError: true };
+        }
+    }
     const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.append');
     const result = await blockApi.appendBlock(client, parsed.dataType, data, parsed.parentID);
+    if (extractBatchInsertCreatedBlockIds(result).length === 0) {
+        return { ...createJsonResult({ error: {
+            type: 'outcome_unknown', code: 'empty_transaction_result',
+            message: '思源未回传任何新块 ID。请核对父块下的实际内容，确认结果后再决定是否重试。',
+        } }), isError: true };
+    }
     return applyUiRefresh(client, createSlimWriteResult(result, withReferenceSemanticsHints({
         action: 'append',
         dataType: parsed.dataType,
