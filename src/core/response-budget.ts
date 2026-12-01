@@ -21,7 +21,7 @@ const RECEIPT_FIELDS = [
     'valueHash', 'manifestHash', 'sourceHash', 'hashPrefixLength', 'leaseExpiresAt', 'previousHash', 'resultHash',
     'expectedField', 'ledgerState', 'revalidateRequired', 'type', 'code', 'detailCode',
     'action', 'success', 'validateOnly', 'writeSafetyMode', 'writeSafetyGuaranteed', 'writeAttempted', 'writeExecuted',
-    'replayed', 'id', 'blockId', 'targetId', 'documentId', 'projectId',
+    'autoCheckpointRequired', 'replayed', 'id', 'blockId', 'targetId', 'documentId', 'projectId',
 ] as const;
 
 function asRecord(value: unknown) {
@@ -60,7 +60,16 @@ export function applyResponseBudget<T extends {
             hint: '超额正文已省略。读取请缩小原查询的窗口。写入请先按回执核对，勿为取回正文重发写入。',
         },
     };
+    const safety = asRecord(payload?.safety);
+    const checkpoint = asRecord(payload?.autoCheckpoint ?? safety?.autoCheckpoint);
+    const autoCheckpoint = checkpoint && typeof checkpoint.tag === 'string' && Buffer.byteLength(checkpoint.tag) <= 160
+        && typeof checkpoint.snapshotId === 'string' && /^[0-9a-f]{40}$/u.test(checkpoint.snapshotId)
+        && (checkpoint.scope === 'documents' || checkpoint.scope === 'workspace')
+        ? { tag: checkpoint.tag, snapshotId: checkpoint.snapshotId, scope: checkpoint.scope,
+            documentCount: Array.isArray(checkpoint.documentIds) ? checkpoint.documentIds.length : undefined }
+        : undefined;
     const reduced = {
+        ...(autoCheckpoint ? { autoCheckpoint } : {}),
         ...(payload?.error ? { error: pickReceipt(payload.error, true) } : {}),
         ...(payload?.safety ? { safety: pickReceipt(payload.safety) } : {}),
         ...pickReceipt(payload),

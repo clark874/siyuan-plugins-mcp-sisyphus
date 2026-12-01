@@ -62,7 +62,7 @@ siyuan extension search \
 
 - Before connecting to `/mcp`, Sisyphus checks the SiYuan version through `/api/system/version`. Versions below 3.7.0 are marked unsupported without contacting the official endpoint.
 - A connection is created only when `extension` is enabled, extension settings are inspected, or discovery is explicitly refreshed.
-- Tools without `readOnlyHint=true` require explicit user confirmation.
+- Extension calls outside the supported read policy are rejected. Use Sisyphus’s typed actions for protected writes.
 - Official MCP tool calls are sent once and are never retried. A transport failure after dispatch is reported as an unknown execution state.
 - Discovery may reconnect and retry once because it is read-only.
 - Initial discovery runs in the background for the outer MCP Server, so the remaining tool list is not blocked. Successful results are cached and emit a tool-list-changed notification.

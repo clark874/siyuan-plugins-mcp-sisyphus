@@ -29,7 +29,7 @@
 
 > Connect external AI agents, the existing Sisyphus toolset, and SiYuan's official MCP plugin ecosystem.
 
-> **开发树工具面：** 14 类、121 个动作。文献工具支持思源全文查读，以及 Zotero 书目、附件与批注查询。CLI `v0.6.0` 要求 Node.js 20+。
+> **开发树工具面：** 14 类、122 个动作。文献工具支持思源全文查读，以及 Zotero 书目、附件与批注查询。CLI `v0.6.0` 要求 Node.js 20+。
 
 思源文献库支持独立的只读证据查询。部署目录和查读方法见[文献库使用说明](docs/reference/tools/literature.md)。
 
@@ -39,7 +39,7 @@ I originally built SiYuan Sisyphus simply because I wanted my own SiYuan notes t
 
 The maintained LLM Wiki branch now uses a deliberately reduced surface:
 
-- 14 Sisyphus aggregate tools and 121 actions cover the current text-knowledge and read-only literature workflow;
+- 14 Sisyphus aggregate tools and 122 actions cover the current text-knowledge and read-only literature workflow;
 - Sisyphus now connects to SiYuan's official MCP endpoint and discovers tools registered by other plugins;
 - native SiYuan MCP tools can also be included explicitly, but remain disabled by default because they have a different security boundary;
 - permission management, the document timeline, and multiple connection options continue to be maintained.
@@ -58,7 +58,7 @@ The boundary is deliberate: Sisyphus-owned capabilities—including `fs`, the do
 |---|---|---|---|
 | **Sisyphus aggregate tools** | Enabled | Stable read, search, edit, database, project-source, permission, and provenance workflows | Maintained actions pass through Sisyphus permissions and dangerous-action controls |
 | **Official plugin MCP tools** | Enabled | New capabilities registered by other SiYuan plugins through official MCP | Dynamically discovered by `extension`; the official tool name becomes the action |
-| **Native SiYuan MCP tools** | Disabled | Testing and comparison in trusted local environments | Execute with the administrator session or API Token and bypass Sisyphus notebook permissions and dangerous-action confirmation |
+| **Native SiYuan MCP tools** | Disabled | Testing and comparison in trusted local environments | Execute with the administrator session or API Token and bypass Sisyphus notebook permissions and strict write safeguards |
 
 Existing users do not need to rewrite Sisyphus calls as official tools. The original tool surface remains available; official plugin tools add a new ecosystem entry point over the same connection.
 
@@ -99,7 +99,7 @@ For complete installation and connection instructions, see [Getting Started](./d
 - **AI-friendly note access**: use human-readable `fs` paths such as `/Notebook/Project/Note` without requiring agents to understand block IDs or document-tree internals.
 - **MCP and CLI entry points**: use MCP for multi-step agent workflows and CLI for scripts, automation, and small one-shot tasks.
 - **Notebook-level safety**: assign each notebook `none`, `r`, `rw`, or `rwd` access.
-- **低上下文工具设计**：121 个动作集中于 14 个工具。`system.bootstrap` 按任务提供工作流入口，命中时按需读取对应指南。
+- **低上下文工具设计**：122 个动作集中于 14 个工具。`system.bootstrap` 按任务提供工作流入口，命中时按需读取对应指南。
 - **Agent session provenance**: record source and compile sessions for project knowledgeization, query a project's cross-Agent session history, and resolve verified links or resume commands without placing session identifiers in note content.
 - **Scenario Skills for agents**: provide guidance for browsing, editing, search, knowledge ingestion, knowledge-atom governance, databases, project-source text, tags, document timelines, system safety, and SiYuan markup.
 - **MCP App view**: one dedicated launcher opens the document timeline for listing, creating, and comparing snapshots.
@@ -201,7 +201,7 @@ MCP and CLI share the same Sisyphus core call path, preventing one capability fr
 
 The server uses MCP TypeScript SDK v2. `stdio` automatically serves both protocol eras. HTTP uses the SDK classifier: MCP 2026-07-28 requests are stateless and carry per-request metadata, while 2025-era clients retain the existing isolated `mcp-session-id` sessions. The built-in official-SiYuan MCP bridge negotiates the newest mutually supported era and falls back to legacy automatically.
 
-Modern dangerous calls use MCP multi-round-trip input: the operation is not dispatched until an elicitation-capable client returns explicit approval. Legacy clients keep the existing instruction/help confirmation contract for compatibility. Browser requests are Origin-validated; configure extra allowed hostnames with `SIYUAN_MCP_ALLOWED_ORIGINS`.
+Both protocol versions use the same non-interactive policy. Protected destructive writes require strict preflight and an automatic recovery point. Configure trusted project roots under **Safety and Display** to allow project-source access. Browser requests are Origin-validated; configure extra allowed hostnames with `SIYUAN_MCP_ALLOWED_ORIGINS`.
 
 ## Scenario Skills For Agents
 

@@ -43,8 +43,8 @@ When `tree` expands a notebook root or `/`, top-level document subtrees are read
 
 ## High-risk Actions
 
-- `rm` deletes a document and requires explicit confirmation.
-- `mv` moves or renames a document and requires explicit confirmation.
+- `rm` deletes a document and requires strict preflight and an automatic recovery point.
+- `mv` moves or renames a document and requires strict preflight and an automatic recovery point.
 
 ## Examples
 

@@ -240,7 +240,7 @@ Use block \`update\` only when replacing the whole block is intended. Prefer a s
 
 {{call attrs}}
 
-Before rename, move, delete, or broad replacement, resolve the exact target, show the affected scope, and obtain approval. After every mutation, read by stable ID when possible. Use {{help block append}} when any parameter is uncertain.
+Before rename, move, delete, or broad replacement, resolve the exact target and keep the affected scope within the user’s authorization. Use strict preflight for protected writes. After every mutation, read by stable ID when possible. Use {{help block append}} when any parameter is uncertain.
 `,
         calls: {
             write: call('fs', 'write', { path: '/Notebook/Project/Notes', markdown: '# Notes\n\nInitial content.' }),
@@ -513,7 +513,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 
 ## 七、验收与幂等
 
-逐项回读原文副本、原子和关系块，分别报告全文保存、知识编译和项目接续的实际状态。新裁决已获批准时同步当前状态和资源入口，保留旧事件。强验证状态附可回读的 custom-verification-evidence；缺少依据时保留 draft 或 source-checked。并验证：
+逐项回读原文副本、原子和关系块，分别报告全文保存、知识编译和项目接续的实际状态。新裁决已获批准时同步当前状态和资源入口，保留旧事件。强验证状态附可回读的 custom-verification-evidence。新建原子如直接标 execution-verified，同次传绝对 custom-source-path、项目 ID 和同项目已登记会话或事件的块 ID（custom-verification-context）；缺少依据时保留 draft 或 source-checked。并验证：
 
 {{call readback}}
 {{call relationSql}}
@@ -905,7 +905,7 @@ SQL must be read-only and must include \`LIMIT\`. Useful tables include \`blocks
 
 ## Find and replace
 
-This action mutates content. First search, read each target, show the exact old/new text and IDs, and obtain explicit approval.
+This action mutates content. First search and read each authorized target by ID. Use the strict preflight and check the affected scope before committing.
 
 {{call findReplace}}
 
@@ -1051,7 +1051,7 @@ Before writing cells, render the current view and map column names to column IDs
         displayName: 'SiYuan Project Source',
         shortDescription: '登记并受控读取项目源文本',
         defaultPrompt: '使用 $NAME 安全登记、扫描或读取思源项目源。',
-        body: `项目笔记需要引用工作目录中的真实文件时，先登记稳定项目身份和当前主机绑定，再生成受限清单：
+        body: `项目笔记需要引用工作目录中的真实文件时，先在插件的「安全与显示」设置本机项目根目录白名单。一次严格预检和提交即可登记稳定项目身份、绑定当前主机并生成首次清单。后续文件或修订变化时再刷新清单：
 
 {{call registerProject}}
 {{call scanProject}}
@@ -1061,7 +1061,7 @@ Before writing cells, render the current view and map column names to column IDs
 
 \`projectId\`、思源项目中枢块 ID 与清单块 ID 属于可移植身份；\`workspaceRoot\` 只属于当前主机绑定。不得把本机绝对路径写成跨主机的项目身份。A 层核心文件必须由用户或项目契约显式指定；B 层只记录普通文件元数据；C 层记录排除项。扫描不返回文件内容，也不把目录加入 Agent 工作区。
 
-\`register_project_source\` 与 \`scan_project_manifest\` 会更新插件私有登记表，必须先确认；扫描同时受条目数、单文件哈希字节数和总哈希读取量限制。\`read_project_source\` 是只读动作，只允许读取当前清单中已列出、绑定可用且未逃逸根目录的安全 UTF-8 文本；单文件上限 1 MiB，每次最多返回 20,000 字符，分页在脱敏后进行，响应分别报告 \`listed\`、\`readable\`、\`contentRead\` 与 \`revisionVerified\`。二进制、敏感、超限、未列入清单或绑定陈旧的文件不返回内容。\`resolve_project_source\` 会披露一个本机绝对路径，必须先确认；除非确需把路径交给已有本机工作区权限的客户端，否则优先使用受控读取。不得把解析成功、清单收录或文件可读报告为内容已经核验。
+\`register_project_source\` 与 \`scan_project_manifest\` 会更新插件私有登记表，必须提交严格预检凭据。白名单外的项目源直接拒绝。默认随登记生成首次清单，扫描受条目数、单文件和总哈希字节预算限制。\`read_project_source\` 是只读动作，只允许读取当前清单中已列出、绑定可用且未逃逸根目录的安全 UTF-8 文本；单文件上限 1 MiB，每次最多返回 20,000 字符，分页在脱敏后进行，响应分别报告 \`listed\`、\`readable\`、\`contentRead\` 与 \`revisionVerified\`。二进制、敏感、超限、未列入清单或绑定陈旧的文件不返回内容。\`resolve_project_source\` 受本机白名单与清单限制。只在客户端确需本机地址时解析，取正文时优先使用受控读取。不得把解析成功、清单收录或文件可读报告为内容已经核验。
 `,
         calls: {
             registerProject: call('file', 'register_project_source', {
@@ -1124,7 +1124,7 @@ For a read-only answer to “what changed recently?”, use:
         cliName: 'siyuan-sisyphus-system-cli',
         mcpName: 'siyuan-mcp-system-safety',
         cliDescription: 'CLI-only guide for SiYuan Sisyphus setup, profiles, permissions, system actions, help discovery, JSON output, dangerous operations, and troubleshooting.',
-        mcpDescription: 'MCP guide for SiYuan system information, notebook permissions, action help, dangerous-operation confirmation, sensitive disclosures, and troubleshooting.',
+        mcpDescription: 'MCP guide for SiYuan system information, notebook permissions, action help, strict-write safeguards, sensitive disclosures, and troubleshooting.',
         title: 'SiYuan System and Safety',
         displayName: 'SiYuan System & Safety',
         shortDescription: 'Use SiYuan system tools with safeguards',
@@ -1137,9 +1137,9 @@ For a read-only answer to “what changed recently?”, use:
 
 Notebook permissions are \`rwd\`, \`rw\`, \`r\`, and \`none\`. Missing content can mean permission filtering rather than absence. Record the current value before proposing a permission change.
 
-## Confirmation boundary
+## 安全边界
 
-Obtain explicit approval before notebook/document/block deletion or move, bulk replacement, tag removal, permission changes, and workspace path disclosure. State the exact target and consequence. A prior request to inspect or diagnose is not approval to mutate.
+严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源必须在本机白名单内。只读审阅和排查按原授权范围执行。
 
 {{call audit}}
 If an action or field is rejected, inspect {{help * *}} instead of guessing. Search results can lag recent writes; direct ID/path reads do not depend on indexing.
@@ -1160,10 +1160,10 @@ For a frozen external source-audit handoff, validate its contract without readin
         runtime: {
             cli: `## CLI setup
 
-Use \`siyuan-sisyphus init\` and \`siyuan-sisyphus config list|get|set|use\` to manage profiles. Configuration precedence is command flags, environment variables, active profile, then defaults. Use \`--json\` for scripts. The CLI uses the same strict preflight and fresh request ID for protected writes; executing a command does not replace explicit user approval for risky operations.`,
+Use \`siyuan-sisyphus init\` and \`siyuan-sisyphus config list|get|set|use\` to manage profiles. Configuration precedence is command flags, environment variables, active profile, then defaults. Use \`--json\` for scripts. The CLI uses the same strict preflight and fresh request ID for protected writes within the user’s authorized scope.`,
             mcp: `## MCP safety
 
-Respect server permission errors and dangerous-action confirmation responses. Never bypass them with another action. The MCP server must not write skill files or configuration into the client machine.`,
+Respect server permission errors and strict write and recovery-point failures. Never bypass them with another action. The MCP server must not write skill files or configuration into the client machine.`,
         },
     },
     {

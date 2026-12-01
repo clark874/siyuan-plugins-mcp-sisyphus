@@ -1,4 +1,6 @@
 import type { FileAction } from '../../core/config';
+import type { SiYuanClient } from '../../api/client';
+import type { PermissionManager } from '../../core/permissions';
 import { VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
 import {
     FileIdentifyProjectSchema,
@@ -10,13 +12,28 @@ import {
 } from '../../core/types';
 import type { ToolActionHandler } from '../internal/define-tool';
 import { createJsonResult } from '../internal/shared';
+import { ensurePermissionForDocumentId } from '../internal/context';
+import { createSemanticError } from '../internal/validation';
 
 export const FILE_TOOL_NAME = 'file';
 
-const handleRegisterProjectSource: ToolActionHandler = async ({ client, rawArgs }) => {
+export function requireProjectSourceAnchorAccess(client: SiYuanClient, permissions: PermissionManager, mode: 'read' | 'write') {
+    return async (ids: string[]) => {
+        for (const id of ids) {
+            if ((await ensurePermissionForDocumentId(client, permissions, id, mode)).denied) {
+                throw createSemanticError('permission_denied', '项目中枢或清单所在笔记本不允许本次操作。', 'access_denied');
+            }
+        }
+    };
+}
+
+const handleRegisterProjectSource: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = FileRegisterProjectSourceSchema.parse(rawArgs);
     const { registerProjectSource } = await import('../../core/project-sources');
-    return createJsonResult(await registerProjectSource(client, parsed));
+    const verifiedStateHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
+    return createJsonResult(await registerProjectSource(client, parsed, {
+        verifiedStateHash, authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'write'),
+    }));
 };
 
 const handleIdentifyProject: ToolActionHandler = async ({ client, rawArgs }) => {
@@ -25,17 +42,21 @@ const handleIdentifyProject: ToolActionHandler = async ({ client, rawArgs }) => 
     return createJsonResult(await identifyProjectSource(client, parsed));
 };
 
-const handleScanProjectManifest: ToolActionHandler = async ({ client, rawArgs }) => {
+const handleScanProjectManifest: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = FileScanProjectManifestSchema.parse(rawArgs);
     const { scanProjectManifest } = await import('../../core/project-sources');
     const verifiedStateHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
-    return createJsonResult(await scanProjectManifest(client, parsed, { verifiedStateHash }));
+    return createJsonResult(await scanProjectManifest(client, parsed, {
+        verifiedStateHash, authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'write'),
+    }));
 };
 
-const handleResolveProjectSource: ToolActionHandler = async ({ client, rawArgs }) => {
+const handleResolveProjectSource: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = FileResolveProjectSourceSchema.parse(rawArgs);
     const { resolveProjectSource } = await import('../../core/project-sources');
-    return createJsonResult(await resolveProjectSource(client, parsed));
+    return createJsonResult(await resolveProjectSource(client, parsed, {
+        enforceWorkspacePolicy: true, authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'read'),
+    }));
 };
 
 const handleReadProjectSource: ToolActionHandler = async ({ client, rawArgs }) => {

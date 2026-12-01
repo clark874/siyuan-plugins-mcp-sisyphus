@@ -47,7 +47,7 @@ SQL must be read-only and must include `LIMIT`. Useful tables include `blocks`, 
 
 ## Find and replace
 
-This action mutates content. First search, read each target, show the exact old/new text and IDs, and obtain explicit approval.
+This action mutates content. First search and read each authorized target by ID. Use the strict preflight and check the affected scope before committing.
 
 ```text
 search(action="find_replace", k="old text", r="new text", ids=["<doc-id>"])

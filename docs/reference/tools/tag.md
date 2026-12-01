@@ -14,7 +14,7 @@ Related pages:
 |--------|-----------------|------|
 | `list` | none | Optional sort and list tuning |
 | `rename` | `oldLabel`, `newLabel` | Global rename |
-| `remove` | `label` | Confirmation required |
+| `remove` | `label` | Strict preflight and automatic workspace recovery point |
 
 ## Notes
 

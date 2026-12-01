@@ -63,4 +63,4 @@ siyuan-sisyphus block replace --id '<block-id>' --edit-json '{"old":"draft","new
 siyuan-sisyphus block set-attrs --id '<block-id>' --attrs-json '{"custom-source":"agent"}' --json
 ```
 
-Before rename, move, delete, or broad replacement, resolve the exact target, show the affected scope, and obtain approval. After every mutation, read by stable ID when possible. Use `siyuan-sisyphus help block append` when any parameter is uncertain.
+Before rename, move, delete, or broad replacement, resolve the exact target and keep the affected scope within the user’s authorization. Use strict preflight for protected writes. After every mutation, read by stable ID when possible. Use `siyuan-sisyphus help block append` when any parameter is uncertain.

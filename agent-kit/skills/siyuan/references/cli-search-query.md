@@ -58,7 +58,7 @@ SQL must be read-only and must include `LIMIT`. Useful tables include `blocks`, 
 
 ## Find and replace
 
-This action mutates content. First search, read each target, show the exact old/new text and IDs, and obtain explicit approval.
+This action mutates content. First search and read each authorized target by ID. Use the strict preflight and check the affected scope before committing.
 
 ```bash
 siyuan-sisyphus search find-replace --k 'old text' --r 'new text' --ids-json '["<doc-id>"]' --json

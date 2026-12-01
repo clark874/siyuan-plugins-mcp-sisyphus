@@ -69,7 +69,7 @@ describe('core/resources', () => {
         expect(empty?.text).toContain('- None');
         expect(configured?.text).toContain('- Rule one');
         expect(configured?.text).toContain('- Rule two');
-        expect(configured?.text).toContain('do not override safety confirmation requirements');
+        expect(configured?.text).toContain('do not override strict write safeguards');
     });
 
     it('returns null for unknown URIs and actions', () => {

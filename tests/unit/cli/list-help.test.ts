@@ -74,7 +74,7 @@ describe('cli/list-help', () => {
         io.restore();
     });
 
-    it('renders action tiers and confirmation markers for a specific tool', async () => {
+    it('renders action tiers and high-risk markers for a specific tool', async () => {
         const io = captureStdIO();
         const code = await runList({
             command: 'list',
@@ -87,7 +87,7 @@ describe('cli/list-help', () => {
         expect(code, io.stderr || io.stdout).toBe(0);
         expect(io.stdout).toContain('document actions');
         expect(io.stdout).toContain('create — common');
-        expect(io.stdout).toContain('move — advanced · confirmation required');
+        expect(io.stdout).toContain('move — advanced · high risk');
         expect(io.stdout).toContain('siyuan-sisyphus help document <action>');
         io.restore();
     });

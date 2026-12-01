@@ -8,7 +8,6 @@ import { normalizeActionAlias } from '../core/action-aliases';
 import { assertConfiguredToolArgumentFields, listConfiguredToolsForCategory, prepareTool, TOOL_REGISTRY, resolveCategory } from '../core/tool-registry';
 import { runToolCall } from '../core/tool-lifecycle';
 import { applyResponseBudget, readResponseBudget } from '../core/response-budget';
-import { isProjectSourceApprovalAction } from '../core/project-source-approval';
 import { PRIMARY_CLI_COMMAND } from '../shared/constants';
 import { getExposedExtensionTools } from '../tools/extension';
 
@@ -46,8 +45,7 @@ export async function runDispatch(cli: ParsedArgs): Promise<number> {
     process.env.SIYUAN_MCP_TRANSPORT = 'cli';
 
     try {
-        const projectSourceAction = isProjectSourceApprovalAction(category, normalizedAction);
-        const { client, toolConfig, permMgr, officialMcpRuntime, writeCoordinator } = await loadCliRuntimeState(cli, { requireWriteCoordinator: projectSourceAction });
+        const { client, toolConfig, permMgr, officialMcpRuntime, writeCoordinator } = await loadCliRuntimeState(cli);
         if (!toolConfig[category].enabled) {
             return renderToolResult({
                 content: [{ type: 'text', text: `Tool "${tool}" is disabled.` }],
@@ -121,16 +119,16 @@ export async function runDispatch(cli: ParsedArgs): Promise<number> {
                 permMgr,
                 officialMcpRuntime,
             );
-            const invoke = actionEnabled && (toolConfig.writeSafety.strictMode || projectSourceAction) && policy.mode === 'mutation'
+            const invoke = actionEnabled && toolConfig.writeSafety.strictMode && policy.mode === 'mutation'
                 ? () => callCliWriteCoordinator(writeCoordinator, tool, payload)
-                : actionEnabled && toolConfig.writeSafety.strictMode && policy.mode === 'external'
+                : actionEnabled && policy.mode !== 'read'
                     ? () => new WriteSafetyCoordinator(client).run({
                         client,
                         permMgr,
                         category,
                         action: normalizedAction,
                         args: payload,
-                        strictMode: true,
+                        strictMode: toolConfig.writeSafety.strictMode,
                         execute: executeDirect,
                     })
                     : () => executeDirect();

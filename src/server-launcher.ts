@@ -18,7 +18,6 @@ type SpawnSyncReturns<T> = import("child_process").SpawnSyncReturns<T>;
 type PathModule = typeof import("path");
 
 import { probeMcpGateway } from "./cli/mcp-probe";
-import type { ProjectSourceApprovalPrompt } from "./core/project-source-approval";
 
 const MAX_LOG_LINES = 200;
 const STALE_PROCESS_TERM_TIMEOUT_MS = 1500;
@@ -136,7 +135,6 @@ export type HttpServerReadinessProbe = (options: HttpServerLaunchOptions) => Pro
 
 export interface HttpServerLauncherDependencies {
     readinessProbe?: HttpServerReadinessProbe;
-    confirmProjectSource?: (prompt: ProjectSourceApprovalPrompt) => Promise<boolean>;
     startupDelayMs?: number;
 }
 
@@ -211,13 +209,11 @@ export class HttpServerLauncher {
     private logBuffer: string[] = [];
     private logListeners = new Set<(lines: string[]) => void>();
     private readonly readinessProbe: HttpServerReadinessProbe;
-    private readonly confirmProjectSource?: HttpServerLauncherDependencies["confirmProjectSource"];
     private readonly startupDelayMs: number;
 
     constructor(serverScriptPath: string, dependencies: HttpServerLauncherDependencies = {}) {
         this.serverScriptPath = serverScriptPath;
         this.readinessProbe = dependencies.readinessProbe ?? defaultReadinessProbe;
-        this.confirmProjectSource = dependencies.confirmProjectSource;
         this.startupDelayMs = dependencies.startupDelayMs ?? 500;
         const req = getNodeRequire();
         if (req) {
@@ -296,7 +292,7 @@ export class HttpServerLauncher {
         try {
             child = this.childProcess.spawn(process.execPath, [this.serverScriptPath, "--http"], {
                 env,
-                stdio: this.confirmProjectSource ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
+                stdio: ["ignore", "pipe", "pipe"],
                 windowsHide: true,
             });
         } catch (err) {
@@ -322,19 +318,6 @@ export class HttpServerLauncher {
 
         child.stdout?.on("data", (chunk: Buffer) => this.appendLog(chunk.toString("utf8")));
         child.stderr?.on("data", (chunk: Buffer) => this.appendLog(chunk.toString("utf8")));
-        const confirmProjectSource = this.confirmProjectSource;
-        if (confirmProjectSource) child.on("message", (value: unknown) => {
-            if (!value || typeof value !== "object") return;
-            const prompt = value as Partial<ProjectSourceApprovalPrompt>;
-            if (prompt.kind !== "sisyphus-project-source-approval" || typeof prompt.id !== "string"
-                || typeof prompt.preview !== "string" || typeof prompt.expiresAt !== "number"
-                || (prompt.action !== "register_project_source" && prompt.action !== "scan_project_manifest")) return;
-            void confirmProjectSource(prompt as ProjectSourceApprovalPrompt).catch(() => false).then(approved => {
-                if (this.child !== child || !child.connected || Date.now() >= prompt.expiresAt!) return;
-                child.send({ kind: "sisyphus-project-source-approval-result", id: prompt.id, approved }, () => undefined);
-            });
-        });
-
         child.on("error", (err) => {
             const msg = err instanceof Error ? err.message : String(err);
             this.appendLog(`[launcher] spawn error: ${msg}\n`);

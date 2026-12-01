@@ -1,5 +1,6 @@
 import type { SiYuanClient } from '../api/client';
 import { readAutomationStateHash, withAutomationWriteGuard } from './automation-safety';
+import { createAutoCheckpoint, readCheckpointScope, requiresAutoCheckpoint, type AutoCheckpointReceipt, type CheckpointScope } from './auto-checkpoint';
 import { encodeKernelJson, WriteOutcomeUnknownError } from '../api/client';
 import { assertMarkdownInput } from '../tools/internal/markdown-input';
 import { inspectWriteReferences, markdownWriteFragments, summarizeMarkdownDiff } from './write-diagnostics';
@@ -54,7 +55,6 @@ export interface WriteSafetyExecution {
     action: string;
     args: Record<string, unknown>;
     strictMode: boolean;
-    confirmBeforeWrite?: () => ToolResult | undefined;
     execute(args: Record<string, unknown>): Promise<ToolResult>;
 }
 
@@ -97,14 +97,12 @@ export class WriteSafetyCoordinator {
             });
         }
         if (!execution.strictMode) {
-            if (execution.args.validateOnly === true) {
+            if (execution.args.validateOnly === true || isDangerousAction(execution.category, execution.action)) {
                 return writeSafetyFailure(
                     'strict_mode_disabled',
-                    'Strict safe writes are disabled. The preflight did not execute the mutation.',
+                    '此请求需要严格写入模式。未执行目标操作。',
                 );
             }
-            const pendingApproval = execution.confirmBeforeWrite?.();
-            if (pendingApproval) return pendingApproval;
             const execute = () => withAutomationWriteGuard(execution.client, execution.permMgr, () => execution.execute(stripSafetyFields(execution.args)));
             const result = execution.category === 'timeline' ? await this.exclusive(execute) : await execute();
             return addSafetyMetadata(result, {
@@ -121,6 +119,7 @@ export class WriteSafetyCoordinator {
     ): Promise<ToolResult> {
         const { category, action, args, client, permMgr } = execution;
         const validateOnly = args.validateOnly === true;
+        const checkpointRequired = requiresAutoCheckpoint(category, action);
         const contentArgs = category === 'fs' && action === 'replace' ? normalizeToolArguments(category, args) : args;
         const fragments = markdownWriteFragments(category, action, contentArgs);
         const requestId = typeof args.requestId === 'string' ? args.requestId : '';
@@ -155,6 +154,7 @@ export class WriteSafetyCoordinator {
             ...(markdownWarnings.length ? { markdownWarnings: markdownWarnings.slice(0, 50), markdownWarningCount: markdownWarnings.length } : {}) });
 
         let before: StateProbe | undefined;
+        let checkpointScope: CheckpointScope | undefined;
         if (policy.precondition !== 'none') {
             const expectedField = PRECONDITION_FIELD[policy.precondition];
             const expected = args[expectedField] ?? (expectedField === 'expectedStateHash' ? args.expectedHash : undefined);
@@ -168,9 +168,13 @@ export class WriteSafetyCoordinator {
             }
             try {
                 before = await probeCurrentState(client, permMgr, category, action, contentArgs, policy);
+                if (checkpointRequired) {
+                    checkpointScope = await readCheckpointScope(client, permMgr, category, action, contentArgs);
+                }
             } catch (error) {
                 return fromSafetyError(error);
             }
+            const leaseStateHash = checkpointScope ? hashWriteState({ target: before.hash, checkpointScope }) : before.hash;
             const leaseScope: WritePreflightLeaseScope = {
                 tool: category,
                 action,
@@ -178,7 +182,7 @@ export class WriteSafetyCoordinator {
                 targetIds: before.targetIds,
             };
             if (validateOnly) {
-                const issued = this.preflightLeases.issue(leaseScope, before.hash);
+                const issued = this.preflightLeases.issue(leaseScope, leaseStateHash);
                 return jsonResult({
                     action,
                     validateOnly: true,
@@ -193,6 +197,7 @@ export class WriteSafetyCoordinator {
                     targetCount: before.targetIds.length,
                     ...before.summary,
                     ...await diagnostics(),
+                    ...(checkpointScope ? { autoCheckpointRequired: true } : {}),
                 });
             }
             const resolved = this.preflightLeases.resolve(leaseScope, digestPrefix!);
@@ -210,11 +215,11 @@ export class WriteSafetyCoordinator {
                 });
             }
             activeLease = resolved.lease;
-            if (activeLease.fullHash !== before.hash) {
+            if (activeLease.fullHash !== leaseStateHash) {
                 this.preflightLeases.consume(activeLease);
                 return writeSafetyFailure('state_changed', 'The target changed after it was read. No write was attempted.', {
                     expectedHash: expected,
-                    currentHash: before.hash,
+                    currentHash: leaseStateHash,
                     revalidateRequired: true,
                 });
             }
@@ -268,8 +273,6 @@ export class WriteSafetyCoordinator {
             });
         }
 
-        const pendingApproval = execution.confirmBeforeWrite?.();
-        if (pendingApproval) return pendingApproval;
         const targetIds = before?.targetIds ?? collectTargetSelectors(args);
         const referenceDiagnostics = await diagnostics();
         try {
@@ -285,9 +288,45 @@ export class WriteSafetyCoordinator {
             return fromSafetyError(error);
         }
 
+        let autoCheckpoint: AutoCheckpointReceipt | undefined;
+        if (checkpointRequired) {
+            let failureCode = 'checkpoint_failed';
+            try {
+                if (!before || !checkpointScope || !activeLease) {
+                    throw safetyError('checkpoint_scope_unverified', '缺少已验证的恢复范围或写入租约。');
+                }
+                autoCheckpoint = await createAutoCheckpoint(client, requestId, checkpointScope);
+                // 在原写入前落盘恢复回执，进程中断后仍可按同一请求编号取回。
+                await this.ledger.record({
+                    requestId, tool: category, action, argsHash: inspected!.argsHash, targetIds,
+                    state: 'executing', result: { autoCheckpoint },
+                });
+                failureCode = 'state_changed';
+                const scope = await readCheckpointScope(client, permMgr, category, action, contentArgs);
+                const current = await probeCurrentState(client, permMgr, category, action, contentArgs, policy);
+                if (hashWriteState({ target: current.hash, checkpointScope: scope }) !== activeLease.fullHash) {
+                    throw safetyError('state_changed', '创建恢复点期间，目标状态或范围已变化。');
+                }
+            } catch (error) {
+                if (activeLease) this.preflightLeases.consume(activeLease);
+                const message = error instanceof Error ? error.message : String(error);
+                try {
+                    await this.ledger.record({
+                        requestId, tool: category, action, argsHash: inspected!.argsHash, targetIds,
+                        state: 'failed_before_execute', result: { code: failureCode, ...(autoCheckpoint ? { autoCheckpoint } : {}) },
+                    });
+                } catch {
+                    // 已有执行中记录继续阻止重放，不影响本次提前停止。
+                }
+                return writeSafetyFailure(failureCode, `未执行目标写入。${message}`, {
+                    requestId, revalidateRequired: true, ...(autoCheckpoint ? { autoCheckpoint } : {}),
+                });
+            }
+        }
+        const recovery = autoCheckpoint ? { autoCheckpoint } : {};
         const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress')
-            || category === 'file' && action === 'scan_project_manifest'
-            || category === 'block' && action === 'replace';
+            || category === 'file' && (action === 'scan_project_manifest' || action === 'register_project_source')
+            || category === 'block' && (action === 'replace' || action === 'patch_table');
         const safeArgs = stripSafetyFields(args);
         const executionArgs = verifiesExecutionPlan && before
             ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash,
@@ -297,11 +336,12 @@ export class WriteSafetyCoordinator {
         try {
             result = await withAutomationWriteGuard(client, permMgr, () => execution.execute(executionArgs));
         } catch (error) {
-            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error);
+            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error, recovery);
             if (activeLease) this.preflightLeases.consume(activeLease);
             return writeSafetyFailureAfterAttempt('outcome_unknown', 'The write transport failed after execution began. Do not retry with a new requestId until the target has been inspected.', {
                 requestId,
                 cause: error instanceof Error ? error.message : String(error),
+                ...recovery,
             });
         }
 
@@ -318,7 +358,7 @@ export class WriteSafetyCoordinator {
                         argsHash: inspected!.argsHash,
                         targetIds,
                         state: 'failed_before_execute',
-                        result: { error: errorType },
+                        result: { error: errorType, ...recovery },
                     });
                 } catch {
                     // 处理器已经在修改前拒绝；保留其原始错误最有利于调用方处置。
@@ -330,9 +370,10 @@ export class WriteSafetyCoordinator {
                     writeExecuted: false,
                     replayed: false,
                     transactionState: 'rejected',
+                    ...recovery,
                 });
             }
-            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, new Error('handler returned an error after execution began'));
+            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, new Error('handler returned an error after execution began'), recovery);
             if (activeLease) this.preflightLeases.consume(activeLease);
             return addSafetyMetadata(result, {
                 requestId,
@@ -341,6 +382,7 @@ export class WriteSafetyCoordinator {
                 writeExecuted: false,
                 replayed: false,
                 transactionState: 'unknown',
+                ...recovery,
                 error: { code: 'outcome_unknown', hint: '此 requestId 已登记，不能用于修改后的请求。先回读目标确认实际结果；确需补写时重新预检，使用新签发的 requestId，禁止盲目重试。' },
             });
         }
@@ -368,17 +410,18 @@ export class WriteSafetyCoordinator {
                 await verifyPostWriteSemanticState(client, permMgr, category, action, args);
             }
         } catch (error) {
-            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error);
+            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error, recovery);
             if (activeLease) this.preflightLeases.consume(activeLease);
             if (checksFsAddress && isRecord(error) && error.code === 'outcome_unknown') {
                 return writeSafetyFailureAfterAttempt('outcome_unknown', '思源已返回写入回执，但暂时无法按文档 ID 确认结果。请先核对当前状态。', {
-                    requestId, documentId: payload?.id, cause: error instanceof Error ? error.message : String(error),
+                    requestId, documentId: payload?.id, cause: error instanceof Error ? error.message : String(error), ...recovery,
                 });
             }
             return writeSafetyFailureAfterAttempt('readback_mismatch', 'The write returned, but its result could not be read back. Do not retry automatically.', {
                 requestId,
                 ...(checksFsAddress ? { documentId: payload?.id } : {}),
                 cause: error instanceof Error ? error.message : String(error),
+                ...recovery,
             });
         }
 
@@ -390,12 +433,13 @@ export class WriteSafetyCoordinator {
                 inspected!.argsHash,
                 targetIds,
                 new Error('handler reported a mutation but readback state did not change'),
+                recovery,
             );
             if (activeLease) this.preflightLeases.consume(activeLease);
             return writeSafetyFailureAfterAttempt(
                 'readback_mismatch',
                 'The handler reported a mutation, but bounded readback did not observe the requested state change. Inspect the target before retrying.',
-                { requestId, previousHash: before.hash, resultHash: after.hash },
+                { requestId, previousHash: before.hash, resultHash: after.hash, ...recovery },
             );
         }
 
@@ -411,6 +455,7 @@ export class WriteSafetyCoordinator {
             previousHash: before?.hash,
             resultHash: after.hash,
             ...referenceDiagnostics,
+            ...recovery,
         };
         try {
             await this.ledger.record({
@@ -429,6 +474,7 @@ export class WriteSafetyCoordinator {
             return writeSafetyFailureAfterAttempt('outcome_unknown', 'The write was observed, but its idempotency record could not be committed. Do not retry automatically.', {
                 requestId,
                 resultHash: after.hash,
+                ...recovery,
             });
         }
         if (activeLease) this.preflightLeases.consume(activeLease);
@@ -442,6 +488,7 @@ export class WriteSafetyCoordinator {
         argsHash: string,
         targetIds: string[],
         error: unknown,
+        recovery: { autoCheckpoint?: AutoCheckpointReceipt },
     ): Promise<void> {
         try {
             await this.ledger.record({
@@ -453,6 +500,7 @@ export class WriteSafetyCoordinator {
                 state: 'unknown',
                 result: {
                     error: error instanceof WriteOutcomeUnknownError ? error.code : 'outcome_unknown',
+                    ...recovery,
                 },
             });
         } catch {
@@ -619,9 +667,17 @@ async function probeCurrentStateWithoutAutomation(
     } else if (category === 'file' && action === 'scan_project_manifest') {
         const { FileScanProjectManifestSchema } = await import('./types');
         const { readProjectManifestScanState } = await import('./project-sources');
-        return readProjectManifestScanState(client, FileScanProjectManifestSchema.parse(args));
-    } else if (category === 'file') {
-        await appendFileState(client, action, args, state);
+        const { requireProjectSourceAnchorAccess } = await import('../tools/file/handlers');
+        return readProjectManifestScanState(client, FileScanProjectManifestSchema.parse(args), {
+            authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'write'),
+        });
+    } else if (category === 'file' && action === 'register_project_source') {
+        const { FileRegisterProjectSourceSchema } = await import('./types');
+        const { readProjectSourceRegisterState } = await import('./project-sources');
+        const { requireProjectSourceAnchorAccess } = await import('../tools/file/handlers');
+        return readProjectSourceRegisterState(client, FileRegisterProjectSourceSchema.parse(args), {
+            authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'write'),
+        });
     } else if (category === 'project' && action === 'sync_mindmap') {
         const { readProjectMindmapWriteState } = await import('../tools/project');
         return readProjectMindmapWriteState(client, permMgr, args);
@@ -631,6 +687,9 @@ async function probeCurrentStateWithoutAutomation(
     } else if (category === 'project' && action === 'archive_progress') {
         const { readProjectArchiveWriteState } = await import('../tools/project');
         return readProjectArchiveWriteState(client, permMgr, args);
+    } else if (category === 'block' && action === 'patch_table') {
+        const { readBlockPatchTableState } = await import('../tools/block/handlers');
+        return readBlockPatchTableState(client, permMgr, args);
     } else if (category === 'block' && action === 'replace' && typeof args.id === 'string') {
         replaceTargetId = (args as { [VERIFIED_BLOCK_REPLACE_TARGET]?: string })[VERIFIED_BLOCK_REPLACE_TARGET];
         if (!replaceTargetId) {
@@ -813,20 +872,6 @@ async function probeDocumentReorderState(
         state: { ...current, requestedIDs: orderedIDs },
         targetIds: [...new Set([notebook, parentID, ...current.children.map((child) => child.id)])].sort(),
     };
-}
-
-async function appendFileState(
-    client: SiYuanClient,
-    action: string,
-    args: Record<string, unknown>,
-    state: Record<string, unknown>,
-): Promise<void> {
-    if (action === 'register_project_source' && typeof args.projectId === 'string') {
-        const { readProjectSourceState } = await import('./project-sources');
-        state.projectSource = await readProjectSourceState(client, args.projectId);
-        return;
-    }
-    await appendBlockRows(client, args, state);
 }
 
 async function appendHumanPathState(
@@ -1154,9 +1199,16 @@ function replayLedgerEntry(entry: WriteLedgerEntry): ToolResult {
             writeExecuted: false,
         });
     }
+    const recovery = entry.result?.autoCheckpoint ? { autoCheckpoint: entry.result.autoCheckpoint } : {};
+    if (entry.state === 'failed_before_execute' && typeof entry.result?.code === 'string') {
+        return writeSafetyFailure(entry.result.code, '此请求在目标写入前已停止。需要重试时请重新预检。', {
+            requestId: entry.requestId, revalidateRequired: true, ...recovery,
+        });
+    }
     return writeSafetyFailure('outcome_unknown', `requestId ${entry.requestId} is in ${entry.state} state. 该编号已登记；先回读目标，确需补写时重新预检并使用新签发的 requestId，禁止盲目重试。`, {
         requestId: entry.requestId,
         ledgerState: entry.state,
+        ...recovery,
     });
 }
 
@@ -1212,13 +1264,15 @@ function writeSafetyErrorType(code: string): string {
 }
 
 function writeSafetyFailure(code: string, message: string, details: Record<string, unknown> = {}): ToolResult {
+    const { autoCheckpoint, ...errorDetails } = details;
     return jsonResult({
         success: false,
         writeSafetyMode: 'strict',
         writeAttempted: false,
         writeExecuted: false,
         transactionState: code === 'outcome_unknown' || code === 'readback_mismatch' ? 'unknown' : 'rejected',
-        error: { type: writeSafetyErrorType(code), code, message, ...details },
+        ...(autoCheckpoint ? { autoCheckpoint } : {}),
+        error: { type: writeSafetyErrorType(code), code, message, ...errorDetails },
     }, true);
 }
 
@@ -1227,13 +1281,15 @@ function writeSafetyFailureAfterAttempt(
     message: string,
     details: Record<string, unknown> = {},
 ): ToolResult {
+    const { autoCheckpoint, ...errorDetails } = details;
     return jsonResult({
         success: false,
         writeSafetyMode: 'strict',
         writeAttempted: true,
         writeExecuted: false,
         transactionState: 'unknown',
-        error: { type: writeSafetyErrorType(code), code, message, hint: '此 requestId 已登记，不能用于修改后的请求。先回读目标确认实际结果；确需补写时重新预检，使用新签发的 requestId，禁止盲目重试。', ...details },
+        ...(autoCheckpoint ? { autoCheckpoint } : {}),
+        error: { type: writeSafetyErrorType(code), code, message, hint: '此 requestId 已登记，不能用于修改后的请求。先回读目标确认实际结果；确需补写时重新预检，使用新签发的 requestId，禁止盲目重试。', ...errorDetails },
     }, true);
 }
 

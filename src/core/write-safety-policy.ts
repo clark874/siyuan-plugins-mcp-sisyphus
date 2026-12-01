@@ -47,7 +47,7 @@ export const ACTION_SAFETY_POLICIES: {
     block: {
         get_kramdown: read(), batch_kramdown: read(), get_children: read(), get_attrs: read(), info: read(),
         breadcrumb: read(), dom: read(), docs_info: read(), insert: mutation(), prepend: mutation(), append: mutation(),
-        update: mutation('state'), replace: mutation('state'), move: mutation('structure'), transfer_references: mutation('manifest'), set_attrs: mutation('state'),
+        update: mutation('state'), replace: mutation('state'), patch_table: mutation('state'), move: mutation('structure'), transfer_references: mutation('manifest'), set_attrs: mutation('state'),
     },
     av: {
         get: read(), render: mutation(), get_attribute_view_keys: read(), get_attribute_view_filter_sort: read(),

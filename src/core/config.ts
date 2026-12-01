@@ -7,7 +7,7 @@ export type ToolCategory = typeof TOOL_CATEGORIES[number];
 export const FS_ACTIONS = ['ls', 'tree', 'read', 'write', 'write_atoms', 'link_knowledge', 'replace', 'rm', 'mv', 'reorder', 'search'] as const;
 export const NOTEBOOK_ACTIONS = ['list', 'get_conf', 'get_permissions', 'get_child_docs'] as const;
 export const DOCUMENT_ACTIONS = ['create', 'lookup', 'rename', 'move', 'reorder', 'get_child_blocks', 'get_child_docs', 'set_attr', 'list_tree', 'search_docs', 'get_doc', 'get_outline', 'get_insertion_points', 'duplicate', 'export_markdown'] as const;
-export const BLOCK_ACTIONS = ['insert', 'prepend', 'append', 'update', 'replace', 'move', 'get_kramdown', 'batch_kramdown', 'get_children', 'transfer_references', 'set_attrs', 'get_attrs', 'info', 'breadcrumb', 'dom', 'docs_info'] as const;
+export const BLOCK_ACTIONS = ['insert', 'prepend', 'append', 'update', 'replace', 'patch_table', 'move', 'get_kramdown', 'batch_kramdown', 'get_children', 'transfer_references', 'set_attrs', 'get_attrs', 'info', 'breadcrumb', 'dom', 'docs_info'] as const;
 export const AV_ACTIONS = ['get', 'render', 'view_get', 'view_configure', 'get_attribute_view_keys', 'get_attribute_view_filter_sort', 'search', 'rename', 'add_rows', 'remove_rows', 'add_column', 'remove_column', 'set_cells', 'duplicate', 'get_primary_key_values', 'get_automations', 'set_automations', 'preview_collection', 'collect_blocks', 'preview_template'] as const;
 export const FILE_ACTIONS = ['register_project_source', 'identify_project', 'scan_project_manifest', 'resolve_project_source', 'read_project_source', 'list_project_sources'] as const;
 export const PROJECT_ACTIONS = ['snapshot', 'sync_mindmap', 'advance_projection', 'archive_progress'] as const;
@@ -212,7 +212,7 @@ const ACTION_TIERS: Record<ToolCategory, Record<string, ActionTier>> = {
     block: {
         get_kramdown: 'basic', batch_kramdown: 'basic', get_children: 'basic', get_attrs: 'basic',
         info: 'basic', append: 'basic', prepend: 'basic',
-        insert: 'basic', update: 'basic', replace: 'basic',
+        insert: 'basic', update: 'basic', replace: 'basic', patch_table: 'basic',
         move: 'advanced',
         transfer_references: 'advanced', set_attrs: 'advanced', breadcrumb: 'advanced',
         dom: 'advanced', docs_info: 'advanced',

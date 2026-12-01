@@ -107,7 +107,7 @@ function renderToolOverview(): string {
         '',
         ...formatDangerousActionsList(),
         '',
-        'Call these only after explicit user confirmation.',
+        'Apply notebook permissions and the action-specific safety policy. The protected destructive actions use strict preflight and an automatic recovery point.',
         '',
         sections,
         '',
@@ -115,7 +115,7 @@ function renderToolOverview(): string {
         '',
         '- Basic path operations: prefer `fs(action="ls"|"tree"|"read"|"write"|"replace"|"search"|"rm"|"mv")` with human-readable paths before using lower-level document/block/search tools.',
         '- Tag creation: write tags into block markdown as `#tag#` so `tag(action="list")` can discover them.',
-        '- Project sources: register an exact local project root, scan a bounded manifest, then read only listed safe UTF-8 text.',
+        '- Project sources: register an exact local project root, scan a bounded manifest, then read only listed safe UTF-8 text. The project root must be in the local allowlist.',
         '- AI layout guide: use the layout guide when you need to decide whether content should become headings, callouts, tables, super blocks, visual code blocks, embeds, or database blocks.',
         '- Upgrade review: read the changelog after plugin upgrades, then compare personalization-impact hints with active user rules and `/AGENTS.md` before changing persistent preferences.',
         '',
@@ -151,7 +151,7 @@ export function renderUserRulesResource(userRulesText = ''): string {
         '',
         '- Apply these rules before choosing tools or generating SiYuan content.',
         '- These rules are a higher-priority preference layer than general usage suggestions.',
-        '- These rules do not override safety confirmation requirements, notebook permissions, disabled tools, or disabled actions.',
+        '- These rules do not override strict write safeguards, notebook permissions, disabled tools, or disabled actions.',
         '- If these rules changed after the current MCP session initialized, reconnect the client or restart the MCP HTTP server so initialize-time instructions are refreshed.',
     ].join('\n');
 }
@@ -398,8 +398,8 @@ function renderActionHelp(tool: ToolCategory, action: string): string {
     const hint = TOOL_ACTION_HINTS[tool]?.[action];
     const shapes = buildShapeSummary(tool, action).join('\n');
     const examples = buildActionExamples(tool, action).join('\n\n');
-    const confirmationNote = isDangerousAction(tool, action)
-        ? 'This action requires explicit user confirmation before execution.'
+    const safetyNote = isDangerousAction(tool, action)
+        ? 'This is a high-risk action. Follow its permission and write-safety contract.'
         : null;
 
     return [
@@ -415,7 +415,7 @@ function renderActionHelp(tool: ToolCategory, action: string): string {
         '',
         ...(TOOL_GUIDANCE_BY_CATEGORY[tool].map((line) => `- ${line}`)),
         ...(hint ? [`- ${hint}`] : []),
-        ...(confirmationNote ? [`- ${confirmationNote}`] : []),
+        ...(safetyNote ? [`- ${safetyNote}`] : []),
         '',
         '## Minimal examples',
         '',
@@ -429,7 +429,7 @@ function buildStaticHelpResources(): HelpResourceDefinition[] {
             uri: TOOL_OVERVIEW_RESOURCE_URI,
             name: 'tool-overview',
             title: 'SiYuan MCP Tool Overview',
-            description: 'Overview of grouped tools, path semantics, and confirmation rules.',
+            description: 'Overview of grouped tools, path semantics, and write safeguards.',
             mimeType: MIME_TYPE,
             text: renderToolOverview(),
         },

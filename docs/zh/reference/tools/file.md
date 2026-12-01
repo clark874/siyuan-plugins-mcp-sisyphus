@@ -4,14 +4,14 @@
 
 | action | 用途 |
 | --- | --- |
-| `register_project_source` | 将稳定项目身份绑定到一个明确的本机根目录。 |
+| `register_project_source` | 将稳定项目身份绑定到白名单内的真实项目目录，默认同时生成首次清单。 |
 | `identify_project` | 用调用方给出的工作目录匹配已登记项目，不返回本机路径。 |
 | `scan_project_manifest` | 生成受限 A/B/C 清单，不返回源文件内容。 |
-| `resolve_project_source` | 解析一个已入清单的相对路径；绝对路径披露需要确认。 |
+| `resolve_project_source` | 解析一个已入清单的相对路径；受本机白名单和清单边界约束。 |
 | `read_project_source` | 从当前清单受控读取已脱敏的安全 UTF-8 文本。 |
 | `list_project_sources` | 列出可移植身份和绑定状态，默认不暴露根目录。 |
 
-读取前先登记并扫描。二进制、敏感、超限、未入清单、绑定陈旧或逃逸根目录的路径均封闭失败。清单收录或读取成功不等于来源主张已经核验。
+读取前须有可用的主机绑定和清单。二进制、敏感、超限、未入清单、绑定陈旧或逃逸根目录的路径均封闭失败。清单收录或读取成功不等于来源主张已经核验。
 
 ### 刷新项目源清单
 
@@ -19,6 +19,8 @@
 
 扫描预检回显宿主编号、工作树 Git 修订与现有清单修订。常规扫描只接受同一修订或可证实的后继提交。确需切换到另一段历史，先核对并重新登记工作树，再重新预检。扫描期间如发现该项目登记或 Git HEAD 变化，停止写入。
 
-### 客户端没有确认弹窗
+### 本机项目根目录白名单
 
-通过 MCP 调用 `system.bootstrap` 或 `system.audit_environment` 时，`projectSourceConfirmation` 会报告项目源的确认通道。思源桌面插件网关启用严格写入后，项目源操作使用思源自己的确认窗。独立网关可以使用客户端提供的表单确认。连接桌面网关时，按通常步骤预检并提交。若收到 `project_source_approval_pending`，请由用户在思源窗口核对并批准。批准后，两分钟内原样续接同一请求，保留请求编号、预检凭据和全部参数。登记和刷新清单分别确认。CLI 也使用同一网关和桌面确认。
+在运行 MCP 网关的思源桌面端，打开 Sisyphus「安全与显示」，填写并保存允许访问的绝对目录。每行一个。默认留空，已有绑定也必须位于有效白名单内。白名单保存在本机用户目录，修改后下次调用生效。响应只公布是否已配置。
+
+登记和刷新清单使用同一套严格预检协议。先传 `validateOnly=true`，再原样提交参数、`issuedRequestId` 对应的 `requestId` 和 `stateHash` 对应的 `expectedStateHash`。默认一次登记即生成首次清单。只有显式 `scanImmediately=false` 才延后扫描。白名单外返回权限错误，细分原因为 `access_denied`。`system.bootstrap` 与 `system.audit_environment` 在 `executionPolicy` 中报告当前策略。

@@ -1,4 +1,6 @@
 import type { TimelineAction } from '../../core/config';
+import { checkBlockExist } from '../../api/block';
+import { isAutoCheckpointLabel, isAutoCheckpointTag } from '../../core/auto-checkpoint';
 import { TIMELINE_ACTION_HINTS, TIMELINE_GUIDANCE } from '../../core/help';
 import { workflowRecommendation } from '../../core/playbooks';
 import {
@@ -31,6 +33,9 @@ export const TIMELINE_VARIANTS: ActionVariant<TimelineAction>[] = [
 
 export async function prepareTimelineCreate({ client, permMgr, rawArgs }: ToolHandlerContext) {
     const parsed = TimelineCreateNodeSchema.parse(rawArgs);
+    if (isAutoCheckpointLabel(parsed.name)) {
+        throw Object.assign(new Error('该名称前缀保留给严格写入自动创建的恢复点。'), { code: 'invalid_arguments' });
+    }
     if (parsed.scope === 'global') return { parsed, documentIds: [], denied: null };
     const documentIds = parsed.documentIds ?? [parsed.documentId!];
     const contexts = await Promise.all(documentIds.map(id => resolveDocumentContextById(client, id)));
@@ -94,13 +99,20 @@ const timelineTool = defineTool<TimelineAction>({
         },
         compare_node: async ({ client, permMgr, rawArgs }) => {
             const parsed = TimelineCompareNodeSchema.parse(rawArgs);
-            const { context, denied } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId, 'read');
-            if (denied) return denied;
-            if (context.documentId !== parsed.documentId) {
-                throw Object.assign(new Error('compare_node 需要文档根块 ID。'), { code: 'invalid_arguments' });
+            const deletedDocument = isAutoCheckpointTag(parsed.tag)
+                && /^\d{14}-[a-z0-9]{7}$/u.test(parsed.documentId)
+                && await checkBlockExist(client, parsed.documentId) === false;
+            if (deletedDocument) {
+                await permMgr.reload();
+            } else {
+                const { context, denied } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId, 'read');
+                if (denied) return denied;
+                if (context.documentId !== parsed.documentId) {
+                    throw Object.assign(new Error('compare_node 需要文档根块 ID。'), { code: 'invalid_arguments' });
+                }
             }
             return createJsonResult(await compareTimelineNode(client, {
-                ...parsed, canReadHistoricalNotebook: (id) => permMgr.canRead(id),
+                ...parsed, deletedDocument, canReadHistoricalNotebook: (id) => permMgr.canRead(id),
             }));
         },
         compare_recent: async ({ client, permMgr, rawArgs }) => {

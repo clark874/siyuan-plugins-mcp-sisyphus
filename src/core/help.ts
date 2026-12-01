@@ -45,7 +45,7 @@ export const AV_GUIDANCE = [
 ];
 export const FILE_GUIDANCE = [
     'File actions are limited to registered text-only project sources.',
-    'Register the exact project root and explicit coreFiles before scanning or reading.',
+    'Register the exact root under the local project allowlist and specify coreFiles. First registration scans by default.',
     'Binary, image, OCR, archive, template, asset, import, and export workflows are outside this MCP surface.',
 ];
 export const PROJECT_GUIDANCE = [
@@ -91,8 +91,8 @@ export const FS_ACTION_HINTS: Partial<Record<FsAction, string>> = {
     read: 'Returns complete display-block windows with outline and continuation metadata.',
     write: 'Creates a missing document; overwrite of existing content requires strict state validation.',
     replace: 'Use exact old/new text copied from fs.read.',
-    rm: '须经用户确认并严格预检。按原文档 ID 核对删除；若结果未知，先回读再决定是否续接。',
-    mv: '须经用户确认并严格预检。按原文档 ID 核对目的笔记本及路径；若结果未知，先回读再决定是否续接。',
+    rm: '提交严格预检凭据，服务端先建立恢复点。按原文档 ID 核对删除；若结果未知，先回读再决定是否续接。',
+    mv: '提交严格预检凭据，服务端先建立恢复点。按原文档 ID 核对目的笔记本及路径；若结果未知，先回读再决定是否续接。',
 };
 export const NOTEBOOK_ACTION_HINTS: Partial<Record<NotebookAction, string>> = {
     get_permissions: 'Omit notebook or pass notebook="all" for every visible notebook.',
@@ -112,6 +112,7 @@ export const BLOCK_ACTION_HINTS: Partial<Record<BlockAction, string>> = {
     append: '追加到文档或容器子块。标题没有子块，请用 block.insert 与 previousID 插入同级块。',
     update: 'Replace one block while preserving governed attributes.',
     replace: '从 get_kramdown 复制精确旧文。保留内联代码时，old 和 new 使用对应的反引号片段。',
+    patch_table: '局部更新普通表格单元格或追加数据行。行列号从 1 开始，表头不计入行号。按列匹配时须在原表命中唯一行；预检可核对匹配后的行列号。',
     move: 'Provide stable block IDs and a destination selector.',
     batch_kramdown: 'Reads up to 20 blocks while preserving order and per-item errors.',
     set_attrs: 'Use one id plus attrs or an atomic items batch.',
@@ -128,9 +129,9 @@ export const AV_ACTION_HINTS: Partial<Record<AvAction, string>> = {
     duplicate: 'Matches SiYuan copy-as-mirror behavior: call the kernel duplicate API, spin the AV block DOM, then commit an insert transaction. previousID overrides the insertion target; otherwise MCP uses blockID or the resolved owning database block.',
 };
 export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
-    register_project_source: 'Register a portable project identity and the exact current-host root.',
+    register_project_source: '在本机白名单内登记真实根目录。默认随登记扫描首次清单，使用严格预检。',
     scan_project_manifest: '预检回显宿主与当前 Git 修订；无法证实接续既有清单时停止，请核对工作树。',
-    resolve_project_source: 'Resolve one registered relative path and report status without reading.',
+    resolve_project_source: '核对本机白名单、清单和笔记本权限后解析路径。优先受控读取正文。',
     read_project_source: 'Read bounded redacted UTF-8 text from a manifest-listed path.',
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };

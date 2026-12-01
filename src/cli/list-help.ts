@@ -69,8 +69,8 @@ export async function runList(cli: ParsedArgs): Promise<number> {
             : undefined;
         const tier = getActionTier(toolFilter, action) === 'basic' ? 'common' : 'advanced';
         const safety = extensionTool
-            ? extensionTool.readOnlyHint ? ' · declared read-only' : ' · confirmation required'
-            : isDangerousAction(toolFilter, action) ? ' · confirmation required' : '';
+            ? extensionTool.readOnlyHint ? ' · declared read-only' : ' · high risk'
+            : isDangerousAction(toolFilter, action) ? ' · high risk' : '';
         const source = extensionTool ? ` · ${extensionTool.source}` : '';
         return `${action} — ${tier}${source}${safety}`;
     }), out);

@@ -19,7 +19,7 @@ const EXTENSION_DESCRIPTION = [
     'Plugin tools are included by default; when includeNativeTools is enabled, native SiYuan tools are additionally restricted to a fixed read-oriented allowlist.',
     'Use action="list" to inspect discovery status; while native tools are disabled, it returns counts only and omits tool details.',
     'Every exposed tool keeps its official name as the action.',
-    'Pass downstream parameters inside arguments={...}. Tools without readOnlyHint=true may mutate data and require explicit user confirmation.',
+    'Pass downstream parameters inside arguments={...}. 只有能够核对权限范围的原生只读调用可以执行。',
 ].join(' ');
 const RESERVED_EXTENSION_ACTIONS = new Set(['help', 'list']);
 const SAFE_NATIVE_TOOL_NAMES = new Set<string>(SAFE_NATIVE_EXTENSION_TOOLS);
@@ -128,7 +128,7 @@ function filterExposedTools(
     const blocked = new Set(config.blockedTools);
     return tools.filter((tool) =>
         isSourceEnabled(tool, config)
-        && (tool.source !== 'native' || SAFE_NATIVE_TOOL_NAMES.has(tool.name))
+        && tool.source === 'native' && SAFE_NATIVE_TOOL_NAMES.has(tool.name)
         && !blocked.has(tool.name)
         && !RESERVED_EXTENSION_ACTIONS.has(tool.name),
     );
@@ -156,7 +156,7 @@ export function rebaseOfficialSchemaRefs(
 function actionVariant(tool: OfficialMcpTool, branchIndex: number): Record<string, unknown> {
     const safety = tool.readOnlyHint
         ? 'Declared read-only by the official MCP registry.'
-        : 'May modify data or trigger side effects. Explicit user confirmation is required before calling.';
+        : '仅允许显式白名单中的原生只读动作。';
     const degradation = tool.schemaDegraded
         ? ' The original input schema was invalid and has been degraded to a generic object.'
         : '';
@@ -342,7 +342,7 @@ function formatDiscovery(
                             : getNativeExtensionActionPolicy(tool.name)
                                 ? { mode: 'allowlist', allowedActions: [...getNativeExtensionActionPolicy(tool.name)!] }
                                 : { mode: 'blocked' }
-                        : { mode: 'plugin-owned' },
+                        : { mode: 'blocked' },
                     blocked: blocked.has(tool.name),
                     sourceEnabled: isSourceEnabled(tool, config),
                     reservedActionConflict: RESERVED_EXTENSION_ACTIONS.has(tool.name),
@@ -353,8 +353,8 @@ function formatDiscovery(
         hint: snapshot.error
             ? 'Official MCP tools require SiYuan 3.7.0+, an administrator session, and a valid API token.'
             : config.includeNativeTools
-                ? 'Plugin and native SiYuan tools are exposed. Call extension(action="<official tool name>", arguments={...}).'
-                : 'Plugin tools are exposed. Enable includeNativeTools in settings to expose native SiYuan tools.',
+                ? '可调用白名单内的思源原生只读工具。第三方工具仅供发现。'
+                : '已关闭思源原生只读工具。可在设置打开 includeNativeTools。',
     };
 }
 
@@ -368,14 +368,13 @@ function helpResult(
     if (topic && tool) {
         const sourceEnabled = isSourceEnabled(tool, config);
         const reservedActionConflict = RESERVED_EXTENSION_ACTIONS.has(tool.name);
-        const policyBlocked = tool.source === 'native' && !SAFE_NATIVE_TOOL_NAMES.has(tool.name);
+        const policyBlocked = tool.source !== 'native' || !SAFE_NATIVE_TOOL_NAMES.has(tool.name);
         return textResult({
             tool: tool.name,
             title: tool.title,
             description: tool.description,
             source: tool.source,
             readOnlyHint: tool.readOnlyHint,
-            requiresConfirmation: !tool.readOnlyHint,
             effectScope: tool.effectScope,
             blocked: config.blockedTools.includes(tool.name),
             policyBlocked,
@@ -392,7 +391,7 @@ function helpResult(
                     : getNativeExtensionActionPolicy(tool.name)
                         ? { mode: 'allowlist', allowedActions: [...getNativeExtensionActionPolicy(tool.name)!] }
                         : { mode: 'blocked' }
-                : { mode: 'plugin-owned' },
+                : { mode: 'blocked' },
             inputSchema: tool.inputSchema,
             call: {
                 action: tool.name,
@@ -483,6 +482,12 @@ export async function callExtensionTool(
     }
     if (!tool) {
         const discovered = runtime.bridge.getTools().find((candidate) => candidate.name === action);
+        if (discovered?.source === 'plugin') {
+            return textResult({ error: {
+                code: 'extension_scope_unverified',
+                message: '无法通过 Sisyphus 核对该第三方工具的权限和影响范围。',
+            } }, true);
+        }
         if (discovered?.source === 'native' && !config.includeNativeTools) {
             return textResult(
                 `Native SiYuan MCP tool "${action}" is disabled. Enable extension.includeNativeTools in Sisyphus settings first.`,

@@ -106,7 +106,7 @@ export function buildServerInstructions(input: string | ServerInstructionInput =
 
 These user custom rules are active for this MCP session. Apply them before choosing tools or generating SiYuan content.
 - User custom rules are a higher-priority preference layer than the general usage suggestions below.
-- User custom rules do not override safety confirmation requirements, notebook permissions, disabled tools, or disabled actions.
+- User custom rules do not override strict write safeguards, notebook permissions, disabled tools, or disabled actions.
 - If a user custom rule conflicts with a general recommendation in these instructions, follow the user custom rule unless it would violate one of those hard limits.
 - If the configured rules change, the client must reconnect or the MCP HTTP server must restart before updated rules enter initialize-time instructions.
 - To re-check the current configured rules, read \`fs(action="read", path="${USER_RULES_VIRTUAL_PATH}")\` or \`siyuan://help/user-rules\`.
@@ -126,7 +126,7 @@ ${formattedUserRules}
     const agentMemorySection = `
 # Agent siyuan memory
 
-This is a pointer to an AI-maintained routing summary of the current SiYuan workspace, stored as the virtual fs file \`/AGENTS.md\`. Read the file before workspace-aware planning, but treat it as lower priority than user requests, active user custom rules, safety confirmation requirements, notebook permissions, disabled tools, and disabled actions.
+This is a pointer to an AI-maintained routing summary of the current SiYuan workspace, stored as the virtual fs file \`/AGENTS.md\`. Read the file before workspace-aware planning, but treat it as lower priority than user requests, active user custom rules, strict write safeguards, notebook permissions, disabled tools, and disabled actions.
 - Status: ${agentMemoryStatus.status}
 - Last updated: ${agentMemoryStatus.updatedAtLabel}
 - Approximate age: ${agentMemoryStatus.ageLabel}
@@ -142,7 +142,7 @@ Keep this memory concise and durable. Prefer facts that help future agents orien
 - Workspace map: important notebooks, root folders, dashboards, inboxes, archives, and where active work lives.
 - Stable entry points: active project hubs, knowledge dashboards, and the narrow Skill or query that can retrieve live details.
 - User preferences learned from notes: naming conventions, icon/layout habits, language defaults, tagging style, and database usage.
-- Operating cautions: sensitive notebooks to avoid, workflows that require confirmation, conventions that prevent duplicate or misplaced notes.
+- Operating cautions: sensitive notebooks to avoid, workflows with strict write safeguards, conventions that prevent duplicate or misplaced notes.
 - Maintenance notes: what was inspected before updating the memory and which areas may still be stale.
 
 Avoid secrets, private credentials, long transcripts, volatile one-off task details, enumerated topic atoms, copied SQL reports, and dynamic counts. Keep topic facts in their knowledge hubs and repeatable governance procedures in Skills. Update this file through \`fs.write\` or \`fs.replace\` after the user agrees.
@@ -200,7 +200,7 @@ For basic path-style notebook and document operations, use \`fs\` whenever the t
 - Create or overwrite a document body: \`fs(action="write", path="/Notebook/Folder/Doc", markdown="...", overwrite=true)\`
 - Replace exact text in one document: \`fs(action="replace", path="/Notebook/Folder/Doc", edit={ old: "...", new: "..." })\`
 - Search Markdown under a path: \`fs(action="search", path="/Notebook/Folder", query="...")\`
-- Delete, move, or rename by path: \`fs(action="rm", path="/Notebook/Folder/Doc")\`, \`fs(action="mv", from="/Notebook/Old", to="/Notebook/New")\` after explicit confirmation.
+- Delete, move, or rename by path: \`fs(action="rm", path="/Notebook/Folder/Doc")\`, \`fs(action="mv", from="/Notebook/Old", to="/Notebook/New")\` with strict preflight and an automatic recovery point.
 
 \`fs\` paths are human-readable workspace paths and \`fs\` hides notebook IDs, block IDs, and storage paths. Prefer \`fs\` for basic browse/read/write/edit/search/move/delete workflows. Use the lower-level \`document\`, \`block\`, \`search\`, and \`av\` tools only when you need SiYuan-specific block layout, metadata, SQL, backlinks, database operations, or direct block IDs.
 
@@ -224,16 +224,11 @@ Safe workflow: call document(action=”lookup”, id=..., include=[”path”]) 
 WRONG: document(action=”rename”, notebook=”...”, path=”/Inbox/Weekly Note”, title=”New Title”) — this will fail because rename expects a storage path, not a human-readable path.
 CORRECT: document(action=”rename”, notebook=”...”, path=”/20240318112233-abc123.sy”, title=”New Title”)
 
-## High-risk operations confirmation
+## High-risk operations
 
-Before calling any of the following actions, you MUST clearly describe the action to the user and wait for explicit confirmation. Do not call them without user confirmation.
-
-**Actions that require confirmation:**
 ${dangerousActionsList}
 
-Flow: State “I will do X. Proceed?” and only call the tool after the user explicitly agrees.
-
-Additional rule: project-source registration and local absolute-path disclosure remain confirmation-gated. Prefer controlled UTF-8 text reads over path disclosure.
+Resolve the precise target and operate within the user’s authorized scope. Follow the action-specific permissions and preflight contract. Protected destructive writes create an automatic recovery point in strict mode. Project-source access is limited to the locally configured root allowlist. Prefer controlled UTF-8 text reads over disclosing local paths.
 
 ## Block insertion semantics
 
@@ -250,7 +245,7 @@ Additional rule: project-source registration and local absolute-path disclosure 
 - Example: block(action=”update”, dataType=”markdown”, data=”#holiday# #home#”)
 - To add tags, write #tag# through fs.write, fs.replace, document.create, block.append/insert/prepend/update, or block.replace.
 - To rename tags globally, use tag(action=”rename”, oldLabel=..., newLabel=...).
-- To delete a tag globally, use tag(action=”remove”, label=...) only after explicit user confirmation.
+- To delete a tag globally, use tag(action=”remove”, label=...) with strict preflight and an automatic workspace recovery point.
 - To modify one occurrence, use fs.replace or block.replace on the exact markdown text, replacing #old# with #new# or with plain text. Verify with tag(action=”list”, query=...) because tag indexing can lag briefly.
 
 ## Knowledge retrieval semantics

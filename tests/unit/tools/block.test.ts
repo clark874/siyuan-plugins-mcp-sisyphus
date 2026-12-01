@@ -88,7 +88,16 @@ describe('block tool', () => {
                     if (String(body?.stmt || '').includes("COALESCE(name, '')")) return duplicateName ? [{ id: 'other', box: 'nb-1', name: 'same-name' }] : [];
                     return [{ id: 'block-1', root_id: documentRoot ? 'block-1' : 'doc-1', box: 'nb-1', path: '/doc-1.sy', hpath: '/Doc 1', content: 'Atom', type: documentRoot ? 'd' : 'p' }];
                 }
-                if (endpoint === '/api/attr/getBlockAttrs') return attrs;
+                if (endpoint === '/api/attr/getBlockAttrs') {
+                    if (body?.id === '20261201090000-session') return {
+                        'custom-provenance-kind': 'session', 'custom-provenance-schema': '1',
+                        'custom-provenance-project-id': 'project-test', 'custom-provenance-session-id': 'test-session',
+                        'custom-provenance-session-key': 'session-key', 'custom-provenance-provider': 'other',
+                        'custom-provenance-first-seen-at': '2026-12-01T00:00:00.000Z',
+                    };
+                    return attrs;
+                }
+                if (endpoint === '/api/block/getChildBlocks') return [{ id: 'index', type: 'h' }];
                 if (endpoint === '/api/transactions') {
                     const data = body?.transactions?.[0]?.doOperations?.[0]?.data;
                     attrs = { ...attrs, ...JSON.parse(String(data || '{}')) };
@@ -118,7 +127,18 @@ describe('block tool', () => {
         expect(attrs['custom-verification-status']).toBe('execution-verified');
         expect(attrs).not.toHaveProperty('custom-verification-evidence');
 
-        const hubPatch = { 'custom-kb-type': 'project-hub', 'custom-verification-status': 'managed' };
+        attrs = {};
+        const upgrade = (patch: Record<string, string>) => callBlockTool(client, {
+            action: 'set_attrs', id: 'block-1', attrs: { 'custom-verification-status': 'execution-verified', ...patch },
+        }, buildDefaultToolConfig().block, permMgr as never);
+        const executionAttrs = {
+            'custom-source-path': '/absolute/source.md', 'custom-verification-evidence': '真实核验依据',
+            'custom-knowledge-project-id': 'project-test',
+        };
+        expect(parseResult(await upgrade(executionAttrs)).error.message).toContain('custom-verification-context');
+        expect(parseResult(await upgrade({ ...executionAttrs, 'custom-verification-context': '20261201090000-session' })).success).toBe(true);
+
+        const hubPatch = { 'custom-kb-type': 'project-hub', 'custom-verification-status': 'managed', icon: '1f4da' };
         const setHub = async () => parseResult(await callBlockTool(client, {
             action: 'set_attrs', id: 'block-1', attrs: hubPatch,
         }, buildDefaultToolConfig().block, permMgr as never));
@@ -129,12 +149,12 @@ describe('block tool', () => {
         expect((await setHub()).verification).toMatchObject({ status: 'verified' });
         expect(attrs).toMatchObject(hubPatch);
         expect((await setHub()).success).toBe(true);
-        attrs = { 'custom-kb-type': 'navigation', 'custom-verification-status': 'source-checked' };
+        attrs = { icon: '1f4da', 'custom-kb-type': 'navigation', 'custom-verification-status': 'source-checked' };
         const upgradedNavigation = await callBlockTool(client, {
             action: 'set_attrs', id: 'block-1', attrs: { 'custom-verification-status': 'managed' },
         }, buildDefaultToolConfig().block, permMgr as never);
         expect(parseResult(upgradedNavigation).verification).toMatchObject({ status: 'verified' });
-        expect(attrs).toEqual({ 'custom-kb-type': 'navigation', 'custom-verification-status': 'managed' });
+        expect(attrs).toEqual({ icon: '1f4da', 'custom-kb-type': 'navigation', 'custom-verification-status': 'managed' });
         attrs = { 'custom-atom-type': 'evidence', 'custom-verification-status': 'evidence-verified' };
         expect((await setHub()).error.message).toContain('evidence-verified -> managed');
         expect(attrs['custom-verification-status']).toBe('evidence-verified');

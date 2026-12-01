@@ -441,10 +441,10 @@ function renderHelpIndex(obj: Record<string, unknown>, out: OutputStream): void 
     renderActionGroup('Common Actions', toStringArray(obj.commonActions), obj.actionSummaries, out);
     renderActionGroup('Advanced Actions', toStringArray(obj.advancedActions), obj.actionSummaries, out);
 
-    const confirmation = toStringArray(obj.requiresConfirmation);
-    if (confirmation.length > 0) {
-        writeSection('Confirmation', out);
-        writeBulletList(confirmation.map((action) => `${action} requires explicit confirmation.`), out, 'warning');
+    const highRisk = toStringArray(obj.highRiskActions);
+    if (highRisk.length > 0) {
+        writeSection('高风险动作', out);
+        writeBulletList(highRisk, out, 'warning');
     }
 
     if (typeof obj.detailsHint === 'string' && obj.detailsHint) {
@@ -489,9 +489,9 @@ function renderActionHelp(obj: Record<string, unknown>, out: OutputStream): void
         writeBulletList(guidance, out);
     }
 
-    if (obj.requiresConfirmation === true) {
+    if (obj.highRisk === true) {
         writeSection('Safety', out);
-        writeBulletList(['This action requires explicit confirmation.'], out, 'warning');
+        writeBulletList(['请遵循此动作的权限和预检要求。'], out, 'warning');
     }
 
     if (typeof obj.fullDocResource === 'string' && obj.fullDocResource) {

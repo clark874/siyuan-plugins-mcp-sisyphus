@@ -1,6 +1,6 @@
 # Permissions
 
-This page explains notebook-level access control and confirmation rules.
+This page explains notebook-level access control and write safeguards.
 
 When to read this page: you see permission errors or need to reason about write and delete boundaries.
 
@@ -32,16 +32,13 @@ Click a badge to cycle through `NONE → R → RW → RWD → NONE` and save imm
 
 ## High-Risk Actions
 
-These currently exposed destructive or structure-changing actions require explicit user confirmation:
+Strict preflight and an automatic recovery point protect these destructive or structure-changing actions:
 
 - `fs.rm`
 - `fs.mv`
 - `document.move`
 - `block.move`
-- `av.remove_rows`
-- `av.remove_column`
 - `search.find_replace`
-- `search.criteria_remove`
 - `tag.remove`
 
-The `file` category only manages registered project-source text. It does not upload, export, or delete SiYuan assets.
+The `file` category only manages registered project-source text under the local allowlist. It does not upload, export, or delete SiYuan assets.

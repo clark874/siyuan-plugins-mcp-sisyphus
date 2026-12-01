@@ -18,6 +18,7 @@ import {
     BlockInfoSchema,
     BlockInsertSchema,
     BlockMoveSchema,
+    BlockPatchTableSchema,
     BlockPrependSchema,
     BlockReplaceSchema,
     BlockSetAttrsSchema,
@@ -34,7 +35,8 @@ import { applyUiRefresh } from '../internal/ui-refresh';
 import { createFootnoteReferenceHint, createSiyuanBlockLinkHint, createUnresolvedBlockRefHint, hasBlockRefIdFallbackAnchors, hasFootnoteReferences, hasSiyuanBlockLinks, normalizeDomInlineRefsAndTags, replaceEditTouchesIndexedInline, replaceSingleKramdownBlockContentInDom } from '../internal/kramdown-safe';
 import { normalizeMarkdownInputRefs, normalizeReplaceEditsRefs } from '../internal/markdown-input';
 import { summarizeMarkdownDiff } from '../../core/write-diagnostics';
-import { VERIFIED_BLOCK_REPLACE_TARGET } from '../../core/write-safety-hash';
+import { VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
+import { loadTablePatch, planTablePatch, verifyTablePatch } from './table-patch';
 
 
 type RecentUpdatedDocumentSummary = {
@@ -681,6 +683,41 @@ const handleReplace: BlockActionHandler = async ({ client, permMgr, rawArgs }) =
     }), changed ? [{ type: 'reloadProtyle', id: context.documentId }] : []);
 };
 
+export async function readBlockPatchTableState(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>) {
+    const loaded = await loadTablePatch(client, permMgr, BlockPatchTableSchema.parse(args));
+    const preview = args.validateOnly === true ? (await planTablePatch(client, permMgr, loaded)).summary : undefined;
+    return { hash: loaded.hash, targetIds: [loaded.input.id], summary: { targetCount: 1, ...(preview ? { tablePatch: preview } : {}) } };
+}
+
+const handlePatchTable: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
+    const parsed = BlockPatchTableSchema.parse(rawArgs);
+    const loaded = await loadTablePatch(client, permMgr, parsed);
+    const plan = await planTablePatch(client, permMgr, loaded);
+    const expectedHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
+    if (expectedHash && (loaded.hash !== expectedHash || (await loadTablePatch(client, permMgr, parsed)).hash !== expectedHash)) {
+        throw createSemanticError('state_changed', '表格在预检后发生变化，请重新规划补丁。');
+    }
+    const changed = loaded.dom !== plan.patched;
+    if (changed) {
+        await updateBlockPreservingAttrs(client, { id: parsed.id, dataType: 'dom', data: plan.patched });
+        const { dom } = await blockApi.getBlockDOM(client, parsed.id);
+        if (!verifyTablePatch(dom, parsed.id, plan)) {
+            return { ...createJsonResult({
+                error: { type: 'readback_mismatch', code: 'table_patch_readback_mismatch', message: '内核已接受表格补丁，但回读未通过，请先核对表格，不要重试。' },
+                id: parsed.id,
+            }), isError: true };
+        }
+    }
+    return applyUiRefresh(client, createJsonResult({
+        success: true,
+        action: 'patch_table',
+        id: parsed.id,
+        changed,
+        ...plan.summary,
+        verified: true,
+    }), changed ? [{ type: 'reloadProtyle', id: loaded.context.documentId }] : []);
+};
+
 const handleMove: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = BlockMoveSchema.parse(rawArgs);
     const sourceIds = parsed.ids ?? [parsed.id!];
@@ -949,6 +986,7 @@ export const BLOCK_ACTION_HANDLERS: Record<BlockAction, BlockActionHandler> = {
     append: handleAppend,
     update: handleUpdate,
     replace: handleReplace,
+    patch_table: handlePatchTable,
     move: handleMove,
     get_kramdown: handleGetKramdown,
     batch_kramdown: handleBatchKramdown,

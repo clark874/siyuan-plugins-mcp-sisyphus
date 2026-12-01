@@ -39,9 +39,9 @@ siyuan-sisyphus notebook get-permissions --json
 
 Notebook permissions are `rwd`, `rw`, `r`, and `none`. Missing content can mean permission filtering rather than absence. Record the current value before proposing a permission change.
 
-## Confirmation boundary
+## 安全边界
 
-Obtain explicit approval before notebook/document/block deletion or move, bulk replacement, tag removal, permission changes, and workspace path disclosure. State the exact target and consequence. A prior request to inspect or diagnose is not approval to mutate.
+严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源必须在本机白名单内。只读审阅和排查按原授权范围执行。
 
 ```bash
 siyuan-sisyphus system audit-environment --json
@@ -56,4 +56,4 @@ siyuan-sisyphus system validate-source-audit --inventory '<parsed-inventory-json
 
 ## CLI setup
 
-Use `siyuan-sisyphus init` and `siyuan-sisyphus config list|get|set|use` to manage profiles. Configuration precedence is command flags, environment variables, active profile, then defaults. Use `--json` for scripts. The CLI uses the same strict preflight and fresh request ID for protected writes; executing a command does not replace explicit user approval for risky operations.
+Use `siyuan-sisyphus init` and `siyuan-sisyphus config list|get|set|use` to manage profiles. Configuration precedence is command flags, environment variables, active profile, then defaults. Use `--json` for scripts. The CLI uses the same strict preflight and fresh request ID for protected writes within the user’s authorized scope.

@@ -2,7 +2,7 @@ import { batchGetBlockAttrs } from '../../api/block';
 import { hashWriteState } from '../../core/write-safety-hash';
 import type { SiYuanClient } from '../../api/client';
 import { querySQLWithMeta } from '../../api/search';
-import { MANAGED_DOCUMENT_KB_TYPES, normalizeAnchorToken } from '../../core/attribute-governance';
+import { listManagedDocumentIssues, MANAGED_DOCUMENT_KB_TYPES, normalizeAnchorToken } from '../../core/attribute-governance';
 import type { PermissionManager } from '../../core/permissions';
 import type { SearchLintSchema } from '../../core/types';
 import { escapeSqlString, ensurePermissionForDocumentId, ensurePermissionForNotebook } from '../internal/context';
@@ -239,14 +239,14 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         afterUpdated: last.updated, afterId: last.id, previousPagesComplete: completeThroughPage,
     } : undefined;
     const documentAttrs = roots.length ? await batchGetBlockAttrs(client, roots) : undefined;
-    const documentChecks = documentAttrs ? roots.map(id => {
+    const documentChecks = documentAttrs ? await Promise.all(roots.map(async id => {
         const attrs = documentAttrs[id];
         const managedExpected = Boolean(attrs && MANAGED_DOCUMENT_KB_TYPES.has(attrs['custom-kb-type']));
-        return {
-            id, iconPresent: attrs ? Boolean(attrs.icon?.trim()) : null, managedExpected,
-            managed: attrs ? attrs['custom-verification-status'] === 'managed' : null,
-        };
-    }) : undefined;
+        const managed = attrs ? attrs['custom-verification-status'] === 'managed' : null;
+        const issues = managedExpected ? await listManagedDocumentIssues(client, id, attrs) : [];
+        if (managedExpected && !managed) issues.push('missing_managed_status');
+        return { id, iconPresent: attrs ? Boolean(attrs.icon?.trim()) : null, managedExpected, managed, issues };
+    })) : undefined;
     return createJsonResult({
         scope: roots.length ? { documentIds: roots } : { notebook: box, ...(rootId ? { documentId: rootId } : {}) },
         ...(documentChecks ? { documentChecks } : {}), scannedBlocks: blocks.length,

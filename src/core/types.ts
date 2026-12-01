@@ -652,6 +652,27 @@ export const BlockReplaceSchema = z.object({
     ]).describe("One replacement edit or an array of edits to apply sequentially within the same block kramdown"),
 });
 
+const TableCellValueSchema = z.string().max(4_000).refine(value => !/[\r\n\0]/u.test(value), '单元格只接受单行 Markdown。');
+const TableColumnSchema = z.number().int().min(1).max(128);
+
+export const BlockPatchTableSchema = z.object({
+    action: z.literal('patch_table'),
+    id: z.string().regex(/^\d{14}-[a-z0-9]{7}$/u).describe('普通表格的块 ID'),
+    appendRows: z.array(z.array(TableCellValueSchema).min(1).max(128)).min(1).max(50).optional()
+        .describe('追加到表尾的数据行，列数须与表头一致'),
+    updateCells: z.array(z.object({
+        rowIndex: z.number().int().min(1).optional().describe('数据行号，从 1 开始，不计表头'),
+        matchRow: z.object({ col: TableColumnSchema, equals: z.string().max(4_000) }).strict().optional()
+            .describe('在原表中按指定列的显示文本精确匹配唯一数据行，列号从 1 开始'),
+        col: TableColumnSchema.describe('要更新的列号，从 1 开始'),
+        value: TableCellValueSchema.describe('新值为单行 Markdown'),
+    }).strict().refine(({ rowIndex, matchRow }) => (rowIndex === undefined) !== (matchRow === undefined), {
+        message: 'rowIndex 与 matchRow 必须且只能提供一个。',
+    })).min(1).max(50).optional(),
+}).refine(({ appendRows, updateCells }) => appendRows !== undefined || updateCells !== undefined, {
+    message: '至少提供 appendRows 或 updateCells。',
+});
+
 export const BlockMoveSchema = z.object({
     action: z.literal("move"),
     id: z.string().optional().describe("Single block ID"),
@@ -1091,6 +1112,12 @@ const ProjectExclusionRuleSchema = z.object({
     reason: z.string().min(1).max(200).describe("Human-readable reason for excluding this path prefix."),
 });
 
+const ProjectManifestBudgetShape = {
+    maxEntries: z.number().int().min(1).max(50000).optional().describe('扫描条目上限，默认 20000。'),
+    maxHashBytes: z.number().int().min(1).max(536870912).optional().describe('单个核心文件的哈希读取上限，默认 64 MiB。'),
+    maxTotalHashBytes: z.number().int().min(1).max(2147483648).optional().describe('核心文件的总哈希读取上限，默认 512 MiB。'),
+};
+
 export const FileRegisterProjectSourceSchema = z.object({
     action: z.literal("register_project_source"),
     projectId: z.string().min(3).max(128).describe("Stable portable project identifier. Use the same value across machines."),
@@ -1104,14 +1131,14 @@ export const FileRegisterProjectSourceSchema = z.object({
     coreFiles: z.array(ProjectCoreFileSchema).max(1000).optional().describe("Explicit A-tier core files and roles. The scanner does not infer research importance from filenames."),
     includePaths: z.array(z.string().min(1)).max(1000).optional().describe("Explicit project-relative roots for curated or partial coverage."),
     exclusions: z.array(ProjectExclusionRuleSchema).max(1000).optional().describe("Additional project-relative exclusions with reasons. Built-in cache and generated directories are excluded separately."),
+    scanImmediately: z.boolean().optional().describe('默认同时完成首次清单扫描；显式 false 时只登记。'),
+    ...ProjectManifestBudgetShape,
 });
 
 export const FileScanProjectManifestSchema = z.object({
     action: z.literal("scan_project_manifest"),
     projectId: z.string().min(3).max(128).describe("Registered project identifier."),
-    maxEntries: z.number().int().min(1).max(50000).optional().describe("Fail-closed manifest entry ceiling, default 20000."),
-    maxHashBytes: z.number().int().min(1).max(536870912).optional().describe("Maximum size hashed for each A-tier core file, default 64 MiB. Larger files remain listed with hashStatus=skipped_too_large."),
-    maxTotalHashBytes: z.number().int().min(1).max(2147483648).optional().describe("Total A-tier hash-read budget, default 512 MiB. Later files remain listed with hashStatus=skipped_total_budget."),
+    ...ProjectManifestBudgetShape,
 });
 
 export const FileIdentifyProjectSchema = z.object({

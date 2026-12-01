@@ -1,6 +1,6 @@
 import type { SiYuanClient } from '../../api/client';
 import * as blocks from '../../api/block';
-import { findReadableNameClaimCollisions, normalizeAnchorToken } from '../../core/attribute-governance';
+import { findReadableNameClaimCollisions, normalizeAnchorToken, validateExecutionVerification } from '../../core/attribute-governance';
 import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
 import { validateKnowledgeRelationMutation } from '../../core/knowledge-relations';
 import { ATOM_WRITE_ATTRIBUTES, EVIDENCE_DIGESTS_ATTRIBUTE } from '../../core/knowledge-write-contract';
@@ -96,7 +96,9 @@ function makeAtom(documentId: string, batchId: string, index: number, input: Ato
     }
     if (!attrs.name?.trim() || !attrs['custom-atom-type']?.trim()) throw new Error('须提供 name 和 custom-atom-type。');
     const status = attrs['custom-verification-status'] ?? 'draft';
-    if (!['draft', 'source-checked', 'evidence-verified'].includes(status)) throw new Error('新原子只接受 draft、source-checked 或带产物摘要的 evidence-verified。');
+    if (!['draft', 'source-checked', 'execution-verified', 'evidence-verified'].includes(status)) {
+        throw new Error('新原子仅支持 draft、source-checked、具备溯源上下文的 execution-verified 或带产物摘要的 evidence-verified。');
+    }
     if (status === 'evidence-verified' && (!input.artifactDigests || !attrs['custom-knowledge-project-id']?.trim()
         || !attrs['custom-verification-evidence']?.trim())) {
         throw new Error('evidence-verified 须提供项目 ID、核验依据及 artifactDigests，由服务端实算清单产物的 SHA-256。');
@@ -228,9 +230,13 @@ async function prepare(
             throw safetyError('invalid_arguments', '同一原子批次须给每条设置不同的 itemKey，或者全部省略并保留原有次序。');
         }
         const names = new Map<string, number>();
+        const verifiedContexts = new Set<string>();
         for (const [index, atom] of atoms.entries()) {
             try {
                 const item = makeAtom(scope.id, batch!.batchId, index, atom);
+                if (item.attrs['custom-verification-status'] === 'execution-verified') {
+                    await validateExecutionVerification(client, permMgr, item.attrs, verifiedContexts);
+                }
                 const name = normalizeAnchorToken(item.attrs.name);
                 if (names.has(name)) throw new Error(`name 与第 ${names.get(name)! + 1} 项重复。`);
                 names.set(name, index);

@@ -48,4 +48,4 @@ block(action="replace", id="<block-id>", edit={"old":"draft","new":"final"})
 block(action="set_attrs", id="<block-id>", attrs={"custom-source":"agent"})
 ```
 
-Before rename, move, delete, or broad replacement, resolve the exact target, show the affected scope, and obtain approval. After every mutation, read by stable ID when possible. Use `siyuan://help/action/block/append` when any parameter is uncertain.
+Before rename, move, delete, or broad replacement, resolve the exact target and keep the affected scope within the user’s authorization. Use strict preflight for protected writes. After every mutation, read by stable ID when possible. Use `siyuan://help/action/block/append` when any parameter is uncertain.

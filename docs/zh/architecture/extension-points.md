@@ -168,7 +168,7 @@ CLI 的结果渲染在 `src/cli/render.ts` 中。如需支持新的 payload 类�
 | **笔记本权限必须继续生效** | 任何 notebook-scoped 的 mutation 操作前必须调用 `ensurePermissionForDocumentId` / `ensurePermissionForNotebook` | 违反会导致权限模型形同虚设 |
 | **高危操作必须标记** | 新增 destructive action 必须加入 `DANGEROUS_ACTIONS` | 违反会导致 AI 意外执行危险操作 |
 | **HTTP 非 loopback 必须启用 token** | 若 HTTP server 绑定到非 127.0.0.1，必须有 token 鉴权 | 违反会导致未授权远程访问 |
-| **CLI 不做二次确认** | CLI 的危险动作不弹窗确认（用户主动输入即确认） | 不要试图在 CLI 中添加交互式确认，会破坏脚本化使用 |
+| **CLI 不做二次确认** | CLI 和 MCP 使用同一套权限、预检和恢复点策略 | 不要试图在 CLI 中添加交互式确认，会破坏脚本化使用 |
 
 ### 代码边界
 

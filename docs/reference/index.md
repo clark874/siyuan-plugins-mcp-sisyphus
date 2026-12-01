@@ -16,7 +16,7 @@ Related pages:
 ## What Lives Here
 
 - Workflow-oriented examples
-- Permission model and confirmation rules
+- Permission model and write safeguards
 - Human-readable vs storage path semantics
 - Common MCP error categories
 - One page per aggregated tool

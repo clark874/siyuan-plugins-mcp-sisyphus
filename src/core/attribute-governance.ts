@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { SiYuanClient } from '../api/client';
 import * as blockApi from '../api/block';
 import { resolveDocumentContextById } from '../tools/internal/context';
@@ -11,7 +12,7 @@ export function normalizeAnchorToken(value: string): string {
 }
 
 const ALLOWED_VERIFICATION_TRANSITIONS: Record<string, Set<string>> = {
-    '': new Set(['draft', 'source-checked']),
+    '': new Set(['draft', 'source-checked', 'execution-verified']),
     draft: new Set(['draft', 'source-checked', 'deprecated']),
     'source-checked': new Set(['source-checked', 'execution-verified', 'evidence-verified', 'deprecated']),
     'execution-verified': new Set(['execution-verified', 'deprecated']),
@@ -20,6 +21,42 @@ const ALLOWED_VERIFICATION_TRANSITIONS: Record<string, Set<string>> = {
 };
 
 export const MANAGED_DOCUMENT_KB_TYPES = new Set(['hub', 'project-hub', 'navigation', 'project-root']);
+
+export async function validateExecutionVerification(
+    client: SiYuanClient, permMgr: PermissionManager, attrs: Record<string, string>, verifiedContexts?: Set<string>,
+): Promise<void> {
+    const source = attrs['custom-source-path']?.trim();
+    const evidence = attrs['custom-verification-evidence']?.trim();
+    const project = attrs['custom-knowledge-project-id']?.trim();
+    const id = attrs['custom-verification-context']?.trim();
+    if (!source || (!path.isAbsolute(source) && !path.win32.isAbsolute(source)) || /[\u0000-\u001f]/u.test(source)
+        || !evidence || !project || !id || !/^\d{14}-[a-z0-9]{7}$/u.test(id)) {
+        throw new Error('一步执行核验需要绝对来源路径、非空核验依据、项目 ID 和已登记会话或事件块 ID（custom-verification-context）。');
+    }
+    const contextKey = JSON.stringify([project, id]);
+    if (verifiedContexts?.has(contextKey)) return;
+    const context = await resolveDocumentContextById(client, id);
+    if (!permMgr.canRead(context.notebook)) throw new Error('没有核验上下文的读取权限。');
+    const proof = await blockApi.getBlockAttrs(client, id);
+    const kind = proof['custom-provenance-kind'];
+    const registered = kind === 'session'
+        ? proof['custom-provenance-session-id'] && proof['custom-provenance-session-key']
+            && proof['custom-provenance-provider'] && proof['custom-provenance-first-seen-at']
+        : kind === 'event' && proof['custom-provenance-event-id'] && proof['custom-provenance-source-session']
+            && proof['custom-provenance-occurred-at'] && proof['custom-progress-workstream'];
+    if (!registered || proof['custom-provenance-schema'] !== '1' || proof['custom-provenance-project-id'] !== project) {
+        throw new Error('核验上下文须为同一项目已登记的溯源会话或事件。');
+    }
+    verifiedContexts?.add(contextKey);
+}
+
+export async function listManagedDocumentIssues(client: SiYuanClient, id: string, attrs: Record<string, string>): Promise<string[]> {
+    const issues: string[] = [];
+    if (!attrs.icon?.trim()) issues.push('missing_icon');
+    const children = await blockApi.getChildBlocks(client, id);
+    if (!children.some(block => ['h', 't', 'av'].includes(block.type))) issues.push('missing_index_anchor');
+    return issues;
+}
 
 export async function findReadableNameClaimCollisions(
     client: SiYuanClient,
@@ -79,10 +116,13 @@ export async function validateBlockAttributeMutation(
     const before = current['custom-verification-status'] || '';
     const after = next['custom-verification-status'];
     const managed = after === 'managed';
-    const directExecutionVerification = before === '' && after === 'execution-verified'
-        && Boolean(attrs['custom-source-path']?.trim() && attrs['custom-verification-evidence']?.trim());
+    if (touchesStatus && before === '' && after === 'execution-verified') {
+        await validateExecutionVerification(client, permMgr, attrs);
+    } else if (after === 'execution-verified' && Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-context')) {
+        await validateExecutionVerification(client, permMgr, next);
+    }
     if (touchesStatus && !(managed ? ['', 'source-checked', 'managed'].includes(before)
-        : directExecutionVerification || ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
+        : ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
         throw new Error(`非法知识验证状态迁移：${before || 'unset'} -> ${after || 'unset'}。`);
     }
     const touchesVerification = touchesStatus || Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-evidence');
@@ -94,6 +134,10 @@ export async function validateBlockAttributeMutation(
         }
         if (!MANAGED_DOCUMENT_KB_TYPES.has(next['custom-kb-type']) || (await resolveDocumentContextById(client, id)).documentId !== id) {
             throw new Error('managed 仅适用于文档根块，且 custom-kb-type 须为 hub、project-hub、project-root 或 navigation。');
+        }
+        if (touchesStatus && before !== 'managed') {
+            const issues = await listManagedDocumentIssues(client, id, next);
+            if (issues.length) throw new Error(`中枢／导航尚不符合 managed：${issues.join('、')}。请补图标或标题、表格、数据库索引锚点。`);
         }
         if (attrs['custom-verification-evidence']?.trim()) {
             throw new Error('managed 表示持续维护的中枢或入口，不能提交 custom-verification-evidence 作为核验声明。');

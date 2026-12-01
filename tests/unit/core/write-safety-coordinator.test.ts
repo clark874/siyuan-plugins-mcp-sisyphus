@@ -108,28 +108,55 @@ describe('严格安全写入协调器', () => {
         expect(execute).not.toHaveBeenCalled();
     });
 
-    it('删除后人类路径索引尚未追平时按原文档 ID 核对，且只执行一次', async () => {
+    it('预检后先回读恢复点再删除，按原文档 ID 核对，重放返回原恢复点', async () => {
         const id = '20260812000000-abcdefg';
+        const notebook = '20260812000000-noteb01';
+        const snapshotId = 'a'.repeat(40);
         let removed = false;
-        const read = vi.fn(async (endpoint: string) => {
-            if (endpoint === '/api/notebook/lsNotebooks') return { notebooks: [{ id: 'nb-1', name: '测试' }] };
+        let tag: string | undefined;
+        let verified = false;
+        const read = vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+            if (endpoint === '/api/notebook/lsNotebooks') return { notebooks: [{ id: notebook, name: '测试' }] };
             if (endpoint === '/api/filetree/getIDsByHPath') {
                 if (removed) throw Object.assign(new Error('索引尚未就绪'), { reason: 'indexUnavailable' });
                 return [id];
+            }
+            if (endpoint === '/api/filetree/getPathByID') return { notebook, path: `/${id}.sy` };
+            if (endpoint === '/api/filetree/getHPathByID') return '/待删除';
+            if (endpoint === '/api/repo/getRepoTagSnapshots') return { snapshots: tag ? [{ id: snapshotId, tag }] : [] };
+            if (endpoint === '/api/repo/getRepoSnapshots') {
+                if (!data?.includeFiles) return { snapshots: [] };
+                verified = true;
+                return { snapshots: [{ id: snapshotId, files: [{ id: 'file', path: `/${notebook}/${id}.sy` }] }] };
             }
             if (endpoint === '/api/block/checkBlockExist') return !removed;
             if (endpoint === '/api/block/getChildBlocks' || endpoint === '/api/query/sql') return [];
             return null;
         });
-        const client = { requestRead: read, readFile: vi.fn(async () => { throw new Error('HTTP error: 404'); }), writeFile: vi.fn() } as never;
+        const write = vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+            if (endpoint === '/api/repo/createSnapshot') return { id: snapshotId, created: true };
+            if (endpoint === '/api/repo/tagSnapshot') tag = String(data?.name);
+            return null;
+        });
+        const client = { requestRead: read, requestWrite: write, readFile: vi.fn(async () => { throw new Error('HTTP error: 404'); }), writeFile: vi.fn() } as never;
         const coordinator = new WriteSafetyCoordinator(client);
-        const execute = vi.fn(async () => { removed = true; return success({ success: true, id }); });
+        const execute = vi.fn(async () => {
+            expect(tag && verified).toBe(true);
+            removed = true;
+            return success({ success: true, id });
+        });
         const base = { client, permMgr: createMockPermissionManager(), category: 'fs' as const, action: 'rm', strictMode: true, execute };
         const args = { action: 'rm', path: '/测试/待删除' };
         const plan = parseResult(await coordinator.run({ ...base, args: { ...args, validateOnly: true } }));
-        const result = parseResult(await coordinator.run({ ...base, args: { ...args, requestId: plan.issuedRequestId, expectedStateHash: plan.stateHash } }));
+        expect(plan.autoCheckpointRequired).toBe(true);
+        expect(write).not.toHaveBeenCalled();
+        const submit = { ...base, args: { ...args, requestId: plan.issuedRequestId, expectedStateHash: plan.stateHash } };
+        const result = parseResult(await coordinator.run(submit));
 
-        expect(result.safety).toMatchObject({ transactionState: 'committed' });
+        const autoCheckpoint = { tag, snapshotId, documentIds: [id], scope: 'documents' };
+        expect(result.safety).toMatchObject({ transactionState: 'committed', autoCheckpoint });
+        expect(parseResult(await coordinator.run(submit))).toMatchObject({ replayed: true, writeExecuted: false, autoCheckpoint });
+        expect(write.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toHaveLength(1);
         expect(read).toHaveBeenCalledWith('/api/block/checkBlockExist', { id });
         expect(execute).toHaveBeenCalledTimes(1);
     });

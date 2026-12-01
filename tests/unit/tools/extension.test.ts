@@ -87,18 +87,20 @@ describe('extension tool', () => {
 
     it('builds one dynamic action branch and nests the downstream schema under arguments', () => {
         const config = buildDefaultToolConfig().extension;
-        const { runtime } = fakeRuntime();
+        config.includeNativeTools = true;
+        const tool = nativeTool();
+        const { runtime } = fakeRuntime([tool, pluginTool()]);
 
         const descriptor = listExtensionTools(config, runtime)[0];
         const schema = descriptor.inputSchema as any;
-        const branch = schema.oneOf.find((item: any) => item.properties?.action?.const === 'plugin__alpha__aggregate');
+        const branch = schema.oneOf.find((item: any) => item.properties?.action?.const === tool.name);
 
-        expect(schema.properties.action.enum).toContain('plugin__alpha__aggregate');
+        expect(schema.properties.action.enum).toContain(tool.name);
+        expect(schema.properties.action.enum).not.toContain('plugin__alpha__aggregate');
         expect(branch.required).toEqual(['action', 'arguments']);
         expect(branch.properties.arguments.properties.action).toEqual({ type: 'string' });
-        expect(branch.description).toContain('Explicit user confirmation');
-        expect(branch.readOnlyHint).toBe(false);
-        expect(branch.effectScope).toBe('local');
+        expect(branch.readOnlyHint).toBe(true);
+        expect(branch.effectScope).toBe(tool.effectScope);
     });
 
     it('rebases local downstream schema references after nesting under an action branch', () => {
@@ -181,7 +183,7 @@ describe('extension tool', () => {
             discoveredCount: 2,
             discoveredBySource: { plugin: 1, native: 1 },
             nativeToolsEnabled: false,
-            exposedCount: 1,
+            exposedCount: 0,
             detailsIncluded: false,
         }));
         expect(payload).not.toHaveProperty('tools');
@@ -235,7 +237,7 @@ describe('extension tool', () => {
         }));
     });
 
-    it('forwards nested arguments unchanged exactly once', async () => {
+    it('拒绝无法核实影响范围的第三方工具', async () => {
         const config = buildDefaultToolConfig().extension;
         const { runtime, callTool } = fakeRuntime();
         const downstreamArgs = { action: 'inner_action', value: 42 };
@@ -251,9 +253,9 @@ describe('extension tool', () => {
             runtime,
         );
 
-        expect(callTool).toHaveBeenCalledTimes(1);
-        expect(callTool).toHaveBeenCalledWith('plugin__alpha__aggregate', downstreamArgs);
-        expect(result.isError).not.toBe(true);
+        expect(callTool).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('extension_scope_unverified');
     });
 
     it('rejects cached native tools while disabled and forwards them after the switch is enabled', async () => {
@@ -417,7 +419,8 @@ describe('extension tool', () => {
 
     it('refreshes once when a requested action is not cached', async () => {
         const config = buildDefaultToolConfig().extension;
-        const tool = pluginTool();
+        config.includeNativeTools = true;
+        const tool = nativeTool();
         const callTool = vi.fn().mockResolvedValue({
             content: [{ type: 'text', text: 'ok' }],
         });
@@ -436,7 +439,7 @@ describe('extension tool', () => {
 
         await callExtensionTool(
             createMockClient(),
-            { action: tool.name, arguments: {} },
+            { action: tool.name, arguments: { action: 'semantic' } },
             config,
             createMockPermissionManager(),
             runtime,
@@ -449,8 +452,9 @@ describe('extension tool', () => {
 
     it('notifies after prepare discovers a changed action set without failing on notification errors', async () => {
         const config = buildDefaultToolConfig().extension;
+        config.includeNativeTools = true;
         const refresh = vi.fn().mockResolvedValue({
-            tools: [pluginTool()],
+            tools: [nativeTool()],
             connected: true,
             changed: true,
         });
@@ -458,7 +462,7 @@ describe('extension tool', () => {
         const runtime = {
             bridge: {
                 refresh,
-                getTools: () => [pluginTool()],
+                getTools: () => [nativeTool()],
                 getSnapshot: () => ({
                     tools: [],
                     connected: false,
@@ -534,7 +538,8 @@ describe('extension tool', () => {
 
     it('starts discovery in the background without delaying the outer tools/list', async () => {
         const config = buildDefaultToolConfig().extension;
-        const tools = [pluginTool()];
+        config.includeNativeTools = true;
+        const tools = [nativeTool()];
         let resolveRefresh!: (snapshot: any) => void;
         const refresh = vi.fn(() => new Promise((resolve) => {
             resolveRefresh = resolve;

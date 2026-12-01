@@ -1,6 +1,6 @@
 export const ATOM_WRITE_ATTRIBUTES = [
     'name', 'alias', 'memo',
-    'custom-atom-type', 'custom-verification-status', 'custom-verification-evidence',
+    'custom-atom-type', 'custom-verification-status', 'custom-verification-evidence', 'custom-verification-context',
     'custom-knowledge-project-id', 'custom-knowledge-workstream', 'custom-reuse-scope',
     'custom-source-manifest', 'custom-source-path', 'custom-source-url', 'custom-source-hash',
     'custom-source-revision', 'custom-source-range', 'custom-source-checked', 'custom-source-id',

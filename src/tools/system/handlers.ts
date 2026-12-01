@@ -1,3 +1,4 @@
+import { readAllowedWorkspaceRoots } from '../../core/project-source-policy';
 import * as notebookApi from '../../api/notebook';
 import * as packagesApi from '../../api/packages';
 import * as systemApi from '../../api/system';
@@ -161,6 +162,19 @@ function getLocalWorkspacePath(client: SiYuanClient, rawConf: unknown): string |
         && (path.isAbsolute(value) || path.win32.isAbsolute(value))) ?? null;
 }
 
+function executionPolicy(strictMode: boolean) {
+    let allowedWorkspaceRootsConfigured = false;
+    try { allowedWorkspaceRootsConfigured = readAllowedWorkspaceRoots().length > 0; } catch {
+        // 无法读取有效白名单时，项目源工具会拒绝执行。
+    }
+    return {
+        interactiveConfirmations: false,
+        autoCheckpointDestructive: strictMode,
+        projectSourceMode: 'allowlist_auto',
+        allowedWorkspaceRootsConfigured,
+    };
+}
+
 const handleGetVersion: ToolActionHandler = async ({ client, rawArgs }) => {
     SystemGetVersionSchema.parse(rawArgs);
     const [version, plugin] = await Promise.all([systemApi.getVersion(client), readPluginVersion(client)]);
@@ -176,12 +190,13 @@ const handleGetCurrentTime: ToolActionHandler = async ({ client, rawArgs }) => {
 const handleAuditEnvironment: ToolActionHandler = async ({ client, rawArgs }) => {
     const parsed = SystemAuditEnvironmentSchema.parse(rawArgs);
     const frontend = parsed.frontend ?? 'desktop';
-    const [version, rawConf, packageLists] = await Promise.all([
+    const [version, rawConf, packageLists, toolConfig] = await Promise.all([
         systemApi.getVersion(client),
         systemApi.getConf(client),
         Promise.all(packagesApi.INSTALLED_PACKAGE_KINDS.map((kind) => (
             packagesApi.getInstalledPackages(client, kind, '', frontend)
         ))),
+        loadToolConfigFromApiFileWithStatus(client),
     ]);
     const packagesByKind = Object.fromEntries(packagesApi.INSTALLED_PACKAGE_KINDS.map((kind, index) => [
         kind,
@@ -189,6 +204,7 @@ const handleAuditEnvironment: ToolActionHandler = async ({ client, rawArgs }) =>
     ])) as Record<packagesApi.InstalledPackageKind, Record<string, unknown>[]>;
     return createJsonResult({
         readonly: true,
+        executionPolicy: executionPolicy(toolConfig.config.writeSafety.strictMode),
         version,
         frontend,
         configuration: shallowConfiguration(rawConf),
@@ -261,6 +277,7 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
             protocol: toolConfigResult.config.writeSafety.strictMode ? 'preflight-lease-v1' : 'legacy-direct-write',
             helpResource: 'siyuan://help/write-safety',
         },
+        executionPolicy: executionPolicy(toolConfigResult.config.writeSafety.strictMode),
         knowledgeProtocol: KNOWLEDGE_PROTOCOL,
         memory: {
             path: AGENT_MEMORY_VIRTUAL_PATH,
@@ -317,7 +334,7 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
         hints: [
             'This response contains no token, configuration body, or plugin secrets.',
             'Prefer fs with human-readable paths for ordinary document operations.',
-            'Read before write and re-read after write; rm and mv require user confirmation.',
+            'Read before writing and read back afterward. Protected destructive writes require preflight and an automatic recovery point.',
         ],
     });
 };

@@ -66,48 +66,29 @@ describe('cli/dispatch', () => {
         delete process.env.SIYUAN_TOKEN;
     });
 
-    it('maps --arguments-json into the nested extension arguments object', async () => {
+    it('CLI 拒绝发现列表中的第三方修改工具', async () => {
         const io = captureStdIO();
         const tool: OfficialMcpTool = {
             name: 'plugin__example__aggregate',
-            description: 'Example aggregate',
-            inputSchema: {
-                type: 'object',
-                properties: { action: { type: 'string' } },
-            },
+            description: '第三方聚合工具',
+            inputSchema: { type: 'object' },
             source: 'plugin',
-            readOnlyHint: true,
+            readOnlyHint: false,
             schemaDegraded: false,
         };
-        vi.spyOn(OfficialMcpBridge.prototype, 'refresh').mockResolvedValue({
-            tools: [tool],
-            connected: true,
-            changed: false,
-        });
+        vi.spyOn(OfficialMcpBridge.prototype, 'refresh').mockResolvedValue({ tools: [tool], connected: true, changed: false });
         vi.spyOn(OfficialMcpBridge.prototype, 'getTools').mockReturnValue([tool]);
-        const callToolSpy = vi.spyOn(TOOL_REGISTRY.extension, 'callTool').mockResolvedValue(okResult());
-
-        const code = await runDispatch({
-            command: 'dispatch',
-            tool: 'extension',
-            action: tool.name,
-            rest: ['--arguments-json', '{"action":"inner_action","value":7}'],
-            json: true,
-            debug: false,
-        } as ParsedArgs);
-
-        expect(code).toBe(0);
-        expect(callToolSpy).toHaveBeenCalledWith(
-            expect.anything(),
-            {
-                action: tool.name,
-                arguments: { action: 'inner_action', value: 7 },
-            },
-            expect.anything(),
-            expect.anything(),
-            expect.anything(),
-        );
-        io.restore();
+        const call = vi.spyOn(TOOL_REGISTRY.extension, 'callTool').mockResolvedValue(okResult());
+        try {
+            const code = await runDispatch({
+                command: 'dispatch', tool: 'extension', action: tool.name,
+                rest: ['--arguments-json', '{"action":"inner_action"}'], json: true, debug: false,
+            } as ParsedArgs);
+            expect(code).toBe(1);
+            expect(call).not.toHaveBeenCalled();
+        } finally {
+            io.restore();
+        }
     });
 
     it('dispatches a native official tool when includeNativeTools is enabled', async () => {
@@ -313,7 +294,7 @@ describe('cli/dispatch', () => {
         io.restore();
     });
 
-    it('maps fs search and move positionals before dispatch', async () => {
+    it('兼容模式可按位置参数搜索，并拒绝绕开写入预检的移动', async () => {
         const io = captureStdIO();
         const callToolSpy = vi.spyOn(TOOL_REGISTRY.fs, 'callTool').mockResolvedValue(okResult());
 
@@ -338,17 +319,14 @@ describe('cli/dispatch', () => {
         } as ParsedArgs);
 
         expect(searchCode).toBe(0);
-        expect(moveCode).toBe(0);
+        expect(moveCode).toBe(1);
         expect(callToolSpy.mock.calls[0]?.[1]).toEqual({
             action: 'search',
             path: '/',
             query: 'budget',
         });
-        expect(callToolSpy.mock.calls[1]?.[1]).toEqual({
-            action: 'mv',
-            from: '/Notebook/Old',
-            to: '/Notebook/New',
-        });
+        expect(callToolSpy).toHaveBeenCalledTimes(1);
+        expect(io.stdout).toContain('strict_mode_disabled');
         io.restore();
     });
 

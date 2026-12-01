@@ -47,8 +47,8 @@ export const SEARCH_VARIANTS: ActionVariant<SearchAction>[] = [
     createZodActionVariant('find_replace', SearchFindReplaceSchema, 'Find and replace text in documents or blocks.'),
     createZodActionVariant('list_invalid_refs', SearchListInvalidRefsSchema, 'List invalid block references.'),
     createZodActionVariant('criteria_list', SearchCriteriaListSchema, 'List workspace saved-search criteria (name + opaque kernel condition object).'),
-    createZodActionVariant('criteria_save', SearchCriteriaSaveSchema, 'Save or overwrite a named search criterion. Requires user confirmation.'),
-    createZodActionVariant('criteria_remove', SearchCriteriaRemoveSchema, 'Remove a saved search criterion by name. Requires user confirmation.'),
+    createZodActionVariant('criteria_save', SearchCriteriaSaveSchema, 'Save or overwrite a named search criterion. Follow the strict write preflight.'),
+    createZodActionVariant('criteria_remove', SearchCriteriaRemoveSchema, 'Remove a saved search criterion by name. Follow the strict write preflight.'),
 ];
 
 const searchTool = defineTool<SearchAction>({

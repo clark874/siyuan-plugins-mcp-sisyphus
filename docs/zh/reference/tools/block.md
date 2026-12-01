@@ -9,7 +9,7 @@
 | 引用与属性 | `transfer_references`、`set_attrs`、`get_attrs` |
 | 元数据 | `info`、`breadcrumb`、`docs_info` |
 
-修改前读取目标，修改后重新回读。启用严格安全写入时，按动作 schema 使用 `validateOnly` 返回的请求编号或哈希凭据。`move` 需要明确确认。
+修改前读取目标，修改后重新回读。启用严格安全写入时，按动作 schema 使用 `validateOnly` 返回的请求编号或哈希凭据。`move` 执行前由服务端建立恢复点。
 
 块删除、折叠、最近更新流、字数辅助和日记快捷动作均不再暴露。
 

@@ -96,7 +96,7 @@ export function createUnresolvedBlockRefHint(): Record<string, unknown> {
     };
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
     return value
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -104,7 +104,7 @@ function escapeHtml(value: string): string {
         .replace(/"/g, '&quot;');
 }
 
-function decodeHtml(value: string): string {
+export function decodeHtml(value: string): string {
     return value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (raw, entity: string) => {
         const normalized = entity.toLowerCase();
         if (normalized === 'amp') return '&';

@@ -1,6 +1,5 @@
-import { acceptedContent, inputRequired, ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
+import { ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { getSupportedElicitationModes } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import { startHttpMcpServer, type TlsOptions } from './http-transport';
 import { buildServerInstructions } from './server-instructions';
@@ -9,9 +8,6 @@ import { normalizeActionAlias } from './action-aliases';
 import { SiYuanClient } from '../api/client';
 import {
     buildDefaultToolConfig,
-    getNativeExtensionActionPolicy,
-    isAllowlistedNativeExtensionRead,
-    isDangerousAction,
     loadToolConfigFromApiFileWithStatus,
     type ToolCategory,
     type ToolConfig,
@@ -41,8 +37,7 @@ import {
 } from './mcp-apps';
 import { listHelpResources, listHelpResourceTemplates, readHelpResource } from './resources';
 import { assertConfiguredToolArgumentFields, GENERIC_TOOL_OUTPUT_SCHEMA, listAllTools, listConfiguredToolsForCategory, prepareAllTools, resolveCategory, TOOL_REGISTRY } from './tool-registry';
-import { createErrorResult, createJsonResult } from '../tools/internal/shared';
-import { checkProjectSourceApproval, createDesktopProjectSourceApproval, isProjectSourceApprovalAction, type ProjectSourceApprovalQueue } from './project-source-approval';
+import { createErrorResult } from '../tools/internal/shared';
 import { runToolCall } from './tool-lifecycle';
 import { applyResponseBudget, readResponseBudget } from './response-budget';
 import { getMcpPrompt, getSepSkill, listMcpPrompts, listSepSkillResources, listSepSkills, readSepSkillResource } from './skills';
@@ -140,7 +135,6 @@ export interface CreateSiYuanServerOptions {
     officialMcpFetch?: typeof fetch;
     runtime?: SiYuanServerRuntime;
     transportMode?: 'http' | 'stdio';
-    projectSourceApproval?: ProjectSourceApprovalQueue;
 }
 
 export interface SiYuanServerRuntime {
@@ -335,8 +329,6 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
             ctx.mcpReq.envelope as { clientCapabilities?: Parameters<typeof supportsMcpApps>[0] } | undefined
         )?.clientCapabilities ?? server.getClientCapabilities();
         const appsEnabled = supportsMcpApps(clientCapabilities);
-        const supportsFormConfirmation = Boolean(ctx.mcpReq.envelope)
-            && getSupportedElicitationModes(clientCapabilities?.elicitation).supportsFormMode;
         const appToolNames = new Set([
             TIMELINE_APP_TOOL_NAME,
             TIMELINE_APP_ACTION_TOOL_NAME,
@@ -413,98 +405,10 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
                 })), GENERIC_TOOL_OUTPUT_SCHEMA);
             }
         }
-        const extensionTool = category === 'extension'
-            ? officialMcpBridge.getTools().find((tool) => tool.name === action)
-            : undefined;
-        const forwardedExtensionArgs = args?.arguments !== null
-            && typeof args?.arguments === 'object'
-            && !Array.isArray(args.arguments)
-            ? args.arguments as Record<string, unknown>
-            : {};
-        const extensionInvocationReadOnly = extensionTool?.source === 'native'
-            ? isAllowlistedNativeExtensionRead(action, forwardedExtensionArgs)
-                && (getNativeExtensionActionPolicy(action) !== null || extensionTool.readOnlyHint === true)
-            : extensionTool?.readOnlyHint === true;
-        const requiresConfirmation = actionEnabled && args?.validateOnly !== true && (
-            isDangerousAction(category as ToolCategory, action)
-            || (category === 'extension' && action !== 'list' && action !== 'help' && !extensionInvocationReadOnly)
-        );
-
         const policy = getActionSafetyPolicy(category, action, args ?? {});
         const transportMode = options.transportMode ?? parseTransportMode();
-        const projectSourceAction = isProjectSourceApprovalAction(category, action);
         const routeToRemoteCoordinator = policy.mode === 'mutation' && transportMode !== 'http'
-            && (config.writeSafety.strictMode || projectSourceAction);
-        const desktopConfirmation = requiresConfirmation && projectSourceAction && !routeToRemoteCoordinator
-            && (Boolean(options.projectSourceApproval) || !supportsFormConfirmation)
-            ? () => checkProjectSourceApproval(config.writeSafety.strictMode ? options.projectSourceApproval : undefined, action, args ?? {})
-            : undefined;
-
-        // 桌面项目源批准由可信父进程处理，独立网关才回退到客户端表单。
-        if (requiresConfirmation && ctx.mcpReq.envelope && (!projectSourceAction || !routeToRemoteCoordinator) && !desktopConfirmation) {
-            if (!supportsFormConfirmation) {
-                return server.projectCallToolResult(withStructuredContent({
-                    ...createJsonResult({
-                        success: false, writeAttempted: false, writeExecuted: false,
-                        error: { code: 'confirmation_unavailable', message: '当前客户端未声明表单确认能力，未执行此高风险操作。' },
-                    }), isError: true,
-                }), GENERIC_TOOL_OUTPUT_SCHEMA);
-            }
-            const confirmationKey = 'dangerous-action-confirmation';
-            const hasResponse = Object.prototype.hasOwnProperty.call(
-                ctx.mcpReq.inputResponses ?? {},
-                confirmationKey,
-            );
-            const confirmation = acceptedContent<{ confirm?: boolean }>(
-                ctx.mcpReq.inputResponses,
-                confirmationKey,
-            );
-
-            if (!hasResponse) {
-                const argumentPreview = JSON.stringify(args ?? {});
-                return inputRequired({
-                    inputRequests: {
-                        [confirmationKey]: inputRequired.elicit({
-                            message: [
-                                `Confirm high-risk SiYuan action ${name}(action="${action}").`,
-                                `Arguments: ${argumentPreview.length > 1800 ? `${argumentPreview.slice(0, 1800)}…` : argumentPreview}`,
-                                'The operation has not run yet.',
-                            ].join('\n'),
-                            requestedSchema: {
-                                type: 'object',
-                                properties: {
-                                    confirm: {
-                                        type: 'boolean',
-                                        title: 'Confirm execution',
-                                        description: 'Set true only after the user explicitly approves this exact action.',
-                                    },
-                                },
-                                required: ['confirm'],
-                                additionalProperties: false,
-                            },
-                        }),
-                    },
-                });
-            }
-
-            if (confirmation?.confirm !== true) {
-                const declined = {
-                    content: [{
-                        type: 'text' as const,
-                        text: JSON.stringify({
-                            success: false,
-                            cancelled: true,
-                            message: `High-risk action ${name}(action="${action}") was not executed because confirmation was declined or cancelled.`,
-                        }, null, 2),
-                    }],
-                    isError: true,
-                };
-                return server.projectCallToolResult(
-                    withStructuredContent(declined),
-                    GENERIC_TOOL_OUTPUT_SCHEMA,
-                );
-            }
-        }
+            && config.writeSafety.strictMode;
 
         const result = await runToolCall(
             {
@@ -533,7 +437,6 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
                     action,
                     args: args ?? {},
                     strictMode: config.writeSafety.strictMode,
-                    confirmBeforeWrite: desktopConfirmation,
                     execute: (safeArgs) => appActionConfig
                         ? module.callTool(client, safeArgs, appActionConfig, permMgr, officialMcpRuntime)
                         : module.callTool(client, safeArgs, config[category], permMgr, officialMcpRuntime),
@@ -545,16 +448,6 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
         // outputSchema, but projecting here keeps modern and legacy shapes in
         // sync when structured output is introduced later.
         const projectedResult = withStructuredContent(result);
-        if (category === 'system' && (action === 'bootstrap' && !args?.playbook || action === 'audit_environment') && !result.isError) {
-            const projectSourceConfirmation = {
-                clientForm: supportsFormConfirmation,
-                route: transportMode !== 'http' ? 'gateway'
-                    : options.projectSourceApproval ? (config.writeSafety.strictMode ? 'siyuan_desktop' : 'unavailable')
-                    : supportsFormConfirmation ? 'client_form' : 'unavailable',
-            };
-            projectedResult.structuredContent = { ...projectedResult.structuredContent as Record<string, unknown>, projectSourceConfirmation };
-            projectedResult.content = [{ type: 'text', text: JSON.stringify(projectedResult.structuredContent) }];
-        }
         if (validatesFields && args && projectedResult.structuredContent && typeof projectedResult.structuredContent === 'object') {
             // 回显收到的参数名。客户端可据此察觉发出前被剥离的字段，无需返回原值。
             const receivedParams = Object.keys(submittedArgs ?? {}).sort();
@@ -648,7 +541,6 @@ export async function startMcpServer() {
         }
 
         const runtime = await createSiYuanServerRuntime();
-        const projectSourceApproval = createDesktopProjectSourceApproval();
         try {
             await startHttpMcpServer({
                 host: process.env.SIYUAN_MCP_HOST ?? '127.0.0.1',
@@ -659,7 +551,7 @@ export async function startMcpServer() {
                     ?.split(',')
                     .map((value) => value.trim())
                     .filter(Boolean),
-                serverFactory: () => createSiYuanServer({ runtime, transportMode: 'http', projectSourceApproval }),
+                serverFactory: () => createSiYuanServer({ runtime, transportMode: 'http' }),
                 dispose: () => runtime.close(),
                 tls,
             });

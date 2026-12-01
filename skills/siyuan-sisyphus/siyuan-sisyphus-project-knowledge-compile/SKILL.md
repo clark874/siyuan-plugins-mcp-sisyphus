@@ -190,7 +190,7 @@ siyuan-sisyphus provenance list-atom-events --atom-id '<atom-id>' --limit '100' 
 
 ## 七、验收与幂等
 
-逐项回读原文副本、原子和关系块，分别报告全文保存、知识编译和项目接续的实际状态。新裁决已获批准时同步当前状态和资源入口，保留旧事件。强验证状态附可回读的 custom-verification-evidence；缺少依据时保留 draft 或 source-checked。并验证：
+逐项回读原文副本、原子和关系块，分别报告全文保存、知识编译和项目接续的实际状态。新裁决已获批准时同步当前状态和资源入口，保留旧事件。强验证状态附可回读的 custom-verification-evidence。新建原子如直接标 execution-verified，同次传绝对 custom-source-path、项目 ID 和同项目已登记会话或事件的块 ID（custom-verification-context）；缺少依据时保留 draft 或 source-checked。并验证：
 
 ```bash
 siyuan-sisyphus block get-kramdown --id '<relation-block-id>' --json

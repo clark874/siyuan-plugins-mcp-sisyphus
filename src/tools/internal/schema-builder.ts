@@ -43,9 +43,9 @@ function buildEssentialGuidance<Action extends string>(
     const guidance = options.guidance ?? [];
     notes.push(...guidance.slice(0, guidanceInlineLimit));
 
-    const confirmationActions = actionList.filter((action) => isDangerousAction(category, action));
-    if (confirmationActions.length > 0) {
-        notes.push(`Requires user confirmation before: ${confirmationActions.join(', ')}.`);
+    const highRiskActions = actionList.filter((action) => isDangerousAction(category, action));
+    if (highRiskActions.length > 0) {
+        notes.push(`High-risk actions subject to the applicable permission and safety policy: ${highRiskActions.join(', ')}.`);
     }
 
     // Action hints are no longer inlined — available via siyuan://help/action/{tool}/{action}
@@ -106,7 +106,6 @@ export function buildAggregatedTool<Action extends string>(
     if (enabledVariants.length === 0) return [];
 
     const fullDescription = buildTieredDescription(category, description, enabledActions, enabledVariants, options);
-    const confirmationActions = enabledActions.filter((action) => isDangerousAction(category, action));
 
     const mergedProperties = mergePropertySchemas(enabledVariants, options.propertyDescriptionOverrides);
     // `topic` is a help-only selector; merge it in without clobbering any action-specific property.
@@ -127,7 +126,7 @@ export function buildAggregatedTool<Action extends string>(
                 action: {
                     type: 'string',
                     enum: [...enabledActions, 'help'],
-                    description: `Action to perform. Supported values: ${enabledActions.join(', ')}. Use action="help" for the action index, or action="help" with topic="<actionName>" for per-action details.${confirmationActions.length > 0 ? ` User confirmation is required before calling: ${confirmationActions.join(', ')}.` : ''}`,
+                    description: `Action to perform. Supported values: ${enabledActions.join(', ')}. Use action="help" for the action index, or action="help" with topic="<actionName>" for per-action details.`,
                 },
                 ...mergedProperties,
             },

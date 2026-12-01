@@ -200,7 +200,7 @@ describe('cli/render', () => {
                     requiredFields: ['notebook', 'path', 'markdown'],
                     example: { action: 'create', notebook: 'nb', path: '/Inbox/Test', markdown: 'Hello' },
                     guidance: ['Parent paths must already exist. Use document(action="resolve", notebook="nb", hpath="/Inbox/Test", include=["ids"]) to resolve IDs.'],
-                    requiresConfirmation: false,
+                    highRisk: false,
                     fullDocResource: 'siyuan://help/action/document/create',
                 }),
             }],
@@ -255,7 +255,7 @@ describe('cli/render', () => {
                         },
                     ],
                     guidance: [],
-                    requiresConfirmation: false,
+                    highRisk: false,
                 }),
             }],
         };

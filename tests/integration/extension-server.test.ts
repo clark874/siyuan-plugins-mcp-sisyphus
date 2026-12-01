@@ -100,7 +100,7 @@ describe('extension server integration', () => {
         delete process.env.SIYUAN_TOKEN;
     });
 
-    it('exposes plugin tools by default while keeping native tools hidden', async () => {
+    it('桥接拒绝无法核实影响范围的第三方工具', async () => {
         process.env.SIYUAN_TOKEN = 'test-token';
         global.fetch = vi.fn(async (input, init) => {
             const url = String(input);
@@ -124,16 +124,10 @@ describe('extension server integration', () => {
         await client.connect(clientTransport);
 
         try {
-            let extension: Awaited<ReturnType<typeof client.listTools>>['tools'][number] | undefined;
-            await vi.waitFor(async () => {
-                const listed = await client.listTools();
-                extension = listed.tools.find((tool) => tool.name === 'extension');
-                expect((extension!.inputSchema.properties?.action as any).enum)
-                    .toContain('plugin__example__aggregate');
-            });
+            const { tools } = await client.listTools();
+            const extension = tools.find((tool) => tool.name === 'extension');
             expect(extension).toBeDefined();
-            expect((extension!.inputSchema.properties?.action as any).enum).toContain('plugin__example__aggregate');
-            expect((extension!.inputSchema.properties?.action as any).enum).not.toContain('document');
+            expect((extension!.inputSchema.properties?.action as any).enum).not.toContain('plugin__example__aggregate');
 
             const result = await client.callTool({
                 name: 'extension',
@@ -142,8 +136,9 @@ describe('extension server integration', () => {
                     arguments: { action: 'inner_action' },
                 },
             });
+            expect(result.isError).toBe(true);
             expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({
-                forwarded: { action: 'inner_action' },
+                error: { code: 'extension_scope_unverified' },
             });
         } finally {
             await client.close();

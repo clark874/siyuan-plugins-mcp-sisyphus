@@ -76,4 +76,4 @@ siyuan search lint --notebook '<笔记本 ID>' --updated-since '20261121120000' 
 
 ### 多文档巡检
 
-`search.lint(documentIds=[...])` 支持最多 20 篇可读文档，统一游标与结果上限覆盖这组文档。返回 `documentChecks` 核对文档图标和中枢／导航的 `managed` 状态。出现 `nextCursor` 时继续使用同一组文档 ID。
+`search.lint(documentIds=[...])` 支持最多 20 篇可读文档，统一游标与结果上限覆盖这组文档。返回 `documentChecks` 核对文档图标和中枢／导航的 `managed` 状态；`issues` 明示缺图标、缺索引锚点或尚未标记托管。出现 `nextCursor` 时继续使用同一组文档 ID。

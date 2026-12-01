@@ -212,7 +212,7 @@ export function buildHelpIndex<Action extends string>(
     for (const action of enabledActions) tierGroups[getActionTier(category, action)].push(action);
 
     const actionSummaries: Record<string, string> = {};
-    const actions: Record<string, { hint?: string; requiresConfirmation: boolean }> = {};
+    const actions: Record<string, { hint?: string; highRisk: boolean }> = {};
     const seen = new Set<string>();
     for (const variant of enabledVariants) {
         if (seen.has(variant.action)) continue;
@@ -222,11 +222,11 @@ export function buildHelpIndex<Action extends string>(
         actionSummaries[variant.action] = hint ?? (fields.length > 0 ? `requires: ${fields.join(', ')}` : 'no extra fields');
         actions[variant.action] = {
             ...(hint ? { hint } : {}),
-            requiresConfirmation: isDangerousAction(category, variant.action),
+            highRisk: isDangerousAction(category, variant.action),
         };
     }
 
-    const confirmationActions = enabledActions.filter((action) => isDangerousAction(category, action));
+    const highRiskActions = enabledActions.filter((action) => isDangerousAction(category, action));
     return {
         tool: category,
         commonActions: tierGroups.basic,
@@ -234,7 +234,7 @@ export function buildHelpIndex<Action extends string>(
         guidance: TOOL_GUIDANCE_BY_CATEGORY[category] ?? [],
         actions,
         actionSummaries,
-        ...(confirmationActions.length > 0 ? { requiresConfirmation: confirmationActions } : {}),
+        ...(highRiskActions.length > 0 ? { highRiskActions } : {}),
         detailsHint: `Call ${category}(action="help", topic="<actionName>") for required fields, shapes, and a minimal example.`,
         helpResources: [
             `siyuan://help/action/${category}/{action}`,
@@ -461,7 +461,7 @@ export function buildActionHelp<Action extends string>(
             ...safetyGuidance,
             ...followUpGuidance,
         ],
-        requiresConfirmation: isDangerousAction(category, action),
+        highRisk: isDangerousAction(category, action),
         fullDocResource: `siyuan://help/action/${category}/${action}`,
     };
 }

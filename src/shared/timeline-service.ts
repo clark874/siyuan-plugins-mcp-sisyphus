@@ -86,7 +86,7 @@ export interface TimelineComparisonResult {
     documentId: string;
     baselineDocumentFound: boolean;
     currentSnapshotId: null;
-    currentSource: 'live_document';
+    currentSource: 'live_document' | 'deleted_document';
     noChanges: boolean;
     stats: {
         addedLines: number;
@@ -430,6 +430,7 @@ async function compareTimelineNodeInternal(
         page?: number;
         pageSize?: number;
         includeUnchanged?: boolean;
+        deletedDocument?: boolean;
         canReadHistoricalNotebook?: (id: string) => boolean;
     },
 ): Promise<InternalTimelineComparison> {
@@ -437,14 +438,23 @@ async function compareTimelineNodeInternal(
     const oldFile = findTaggedDocumentFile(snapshot, options.documentId, options.canReadHistoricalNotebook);
     const oldFileId = getSnapshotFileId(oldFile);
     if (oldFile && !oldFileId) throw new Error('指定快照的文档文件缺少可读标识。');
+    if (options.deletedDocument && (!oldFileId || !options.canReadHistoricalNotebook || node.scope !== 'global')) {
+        throw new Error('未在该恢复点中找到有权读取的已删除文档。');
+    }
     const [historical, current] = await Promise.all([
         oldFileId ? repoApi.openRepoSnapshotFile(client, oldFileId) : Promise.resolve(undefined),
-        blockApi.getBlockDOM(client, options.documentId),
+        options.deletedDocument ? Promise.resolve({ dom: '' }) : blockApi.getBlockDOM(client, options.documentId),
     ]);
     if (typeof current?.dom !== 'string' || (oldFileId && typeof historical?.content !== 'string')) {
         throw new Error('无法读取完整的文档比较内容。');
     }
-    const allEntries = diffSnapshotBlocks(historical?.content ?? '', current.dom);
+    if (options.deletedDocument && await blockApi.checkBlockExist(client, options.documentId) !== false) {
+        throw new Error('文档在比较期间恢复，请重新发起比较以核对当前读取权限。');
+    }
+    const diff = diffSnapshotBlocks(historical?.content ?? '', current.dom);
+    const allEntries = options.deletedDocument ? diff.map(entry => ({
+        ...entry, canAcceptBlock: false, acceptReason: '当前文档已删除，不能逐块还原。',
+    })) : diff;
     const visibleEntries = options.includeUnchanged ? allEntries : allEntries.filter((entry) => entry.status !== 'unchanged');
     const page = paginate(visibleEntries, options.page ?? 1, options.pageSize ?? 20);
     const lineStats = getBlockDiffLineStats(allEntries);
@@ -454,7 +464,7 @@ async function compareTimelineNodeInternal(
         documentId: options.documentId,
         baselineDocumentFound: Boolean(oldFile),
         currentSnapshotId: null,
-        currentSource: 'live_document',
+        currentSource: options.deletedDocument ? 'deleted_document' : 'live_document',
         noChanges: changed.length === 0,
         stats: {
             addedLines: lineStats.added,
@@ -482,6 +492,7 @@ export async function compareTimelineNode(
         page?: number;
         pageSize?: number;
         includeUnchanged?: boolean;
+        deletedDocument?: boolean;
         canReadHistoricalNotebook?: (id: string) => boolean;
     },
 ): Promise<TimelineComparisonResult> {
