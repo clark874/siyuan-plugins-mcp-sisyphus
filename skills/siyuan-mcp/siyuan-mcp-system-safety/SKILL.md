@@ -22,7 +22,7 @@ Notebook permissions are `rwd`, `rw`, `r`, and `none`. Missing content can mean 
 
 ## 安全边界
 
-严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源必须在本机白名单内。只读审阅和排查按原授权范围执行。
+严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源须通过内置路径检查。只读审阅和排查按原授权范围执行。
 
 ```text
 system(action="audit_environment")

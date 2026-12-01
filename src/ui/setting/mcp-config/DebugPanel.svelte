@@ -1,6 +1,5 @@
 <script lang="ts">
     import SettingPanel from "../../shared/setting-panel.svelte";
-    import { getProjectSourcePolicyStorage, readAllowedWorkspaceRoots, saveAllowedWorkspaceRoots } from "../../../core/project-source-policy";
     import type { ToolConfig } from "../tool-config";
     import type { VersionControlSettings } from "../tool-config-storage";
 
@@ -12,31 +11,6 @@
     export let onChanged: (event: CustomEvent<ChangeEvent>) => void | Promise<void>;
 
     interface ChangeEvent { key: string; value: any; }
-
-    const rootPolicyStorage = getProjectSourcePolicyStorage();
-    let rootsText = "";
-    let rootsStatus = "";
-    let rootsError = false;
-    if (rootPolicyStorage) {
-        try {
-            rootsText = readAllowedWorkspaceRoots(rootPolicyStorage).join("\n");
-        } catch {
-            rootsStatus = "现有白名单无法读取，请重新填写并保存。";
-            rootsError = true;
-        }
-    }
-
-    function saveProjectRoots() {
-        try {
-            const roots = rootsText.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-            rootsText = saveAllowedWorkspaceRoots(roots, rootPolicyStorage).join("\n");
-            rootsStatus = "已保存，下次调用生效。";
-            rootsError = false;
-        } catch (error) {
-            rootsStatus = error instanceof Error ? error.message : "保存失败，请核对目录和本机权限。";
-            rootsError = true;
-        }
-    }
 
     function buildDebugItems(
         currentConfig: ToolConfig,
@@ -114,19 +88,6 @@
         <SettingPanel {group} settingItems={runtimeItems} display={true} on:changed={onChanged} />
     </section>
 
-    <form class="debug-section project-roots" on:submit|preventDefault={saveProjectRoots}>
-        <label for="sisyphus-project-roots">本机项目根目录白名单</label>
-        <p id="sisyphus-project-roots-help">每行填写一个已存在的绝对目录。已连接的代理可在这些目录下登记、扫描和解析项目源的绝对路径。已登记文件的正文读取沿用原有清单与权限。</p>
-        {#if rootPolicyStorage}
-            <textarea class="b3-text-field" id="sisyphus-project-roots" aria-describedby="sisyphus-project-roots-help" rows="4" bind:value={rootsText}></textarea>
-            <div class="project-roots__save">
-                <button class="b3-button b3-button--outline" type="submit">保存白名单</button>
-                <span class:error={rootsError} role="status">{rootsStatus}</span>
-            </div>
-        {:else}
-            <p>请在运行网关的本机思源桌面端设置。</p>
-        {/if}
-    </form>
 </div>
 
 <style>
@@ -136,18 +97,6 @@
         gap: var(--mcp-config-section-gap, 16px);
         max-width: var(--mcp-config-content-max-width, 920px);
     }
-
-    .project-roots {
-        border: 1px solid var(--b3-border-color);
-        border-radius: 8px;
-        padding: 14px;
-    }
-
-    .project-roots label { font-weight: 600; }
-    .project-roots p { margin: 0; color: var(--b3-theme-on-surface-light); }
-    .project-roots textarea { resize: vertical; }
-    .project-roots__save { display: flex; align-items: center; gap: 10px; }
-    .project-roots .error { color: var(--b3-theme-error); }
 
     .debug-section {
         display: flex;

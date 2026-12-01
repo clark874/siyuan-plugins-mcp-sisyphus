@@ -72,6 +72,10 @@ function loadTlsCredentials(tls: TlsOptions): { cert: Buffer; key: Buffer; ca?: 
 }
 
 export async function startHttpMcpServer(opts: HttpServerOptions): Promise<HttpMcpServerHandle> {
+    const host = opts.host === 'localhost' ? '127.0.0.1' : opts.host === '[::1]' ? '::1' : opts.host;
+    if (host !== '127.0.0.1' && host !== '::1') {
+        throw new Error('Sisyphus MCP HTTP 只允许监听本机回环地址。请使用 127.0.0.1、localhost 或 ::1。');
+    }
     const sessions = new Map<string, SessionEntry>();
     const mcpPath = opts.path ?? '/mcp';
     const sockets = new Set<Socket>();
@@ -83,9 +87,6 @@ export async function startHttpMcpServer(opts: HttpServerOptions): Promise<HttpM
         return createSiYuanServer();
     });
     const defaultOriginHostnames = ['localhost', '127.0.0.1', '[::1]'];
-    if (opts.host !== '0.0.0.0' && opts.host !== '::' && !defaultOriginHostnames.includes(opts.host)) {
-        defaultOriginHostnames.push(opts.host);
-    }
     const validateOrigin = originValidation(opts.allowedOriginHostnames ?? defaultOriginHostnames);
     const modernHandler = createMcpHandler(() => createServer(), {
         legacy: 'reject',
@@ -285,15 +286,12 @@ export async function startHttpMcpServer(opts: HttpServerOptions): Promise<HttpM
             reject(err);
         };
         httpServer.once('error', onError);
-        httpServer.listen(opts.port, opts.host, () => {
+        httpServer.listen(opts.port, host, () => {
             httpServer.removeListener('error', onError);
             const scheme = isTls ? 'https' : 'http';
             const tag = isTls ? '[MCP][HTTPS]' : '[MCP][HTTP]';
-            console.error(`${tag} listening on ${scheme}://${opts.host}:${opts.port}${mcpPath}`);
+            console.error(`${tag} listening on ${scheme}://${host === '::1' ? '[::1]' : host}:${opts.port}${mcpPath}`);
             console.error(`${tag} auth: ${opts.token ? 'Bearer token required' : 'DISABLED (open access)'}`);
-            if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && !opts.token) {
-                console.error(`${tag} WARNING: bound to non-loopback address without auth token. Set SIYUAN_MCP_TOKEN to secure.`);
-            }
             resolve();
         });
     });
@@ -335,7 +333,7 @@ export async function startHttpMcpServer(opts: HttpServerOptions): Promise<HttpM
     const port = typeof address === 'object' && address ? address.port : opts.port;
 
     return {
-        host: opts.host,
+        host,
         port,
         path: mcpPath,
         close: () => shutdown('handle.close()'),

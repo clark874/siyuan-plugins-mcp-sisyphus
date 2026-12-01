@@ -55,14 +55,16 @@ const handleResolveProjectSource: ToolActionHandler = async ({ client, permMgr, 
     const parsed = FileResolveProjectSourceSchema.parse(rawArgs);
     const { resolveProjectSource } = await import('../../core/project-sources');
     return createJsonResult(await resolveProjectSource(client, parsed, {
-        enforceWorkspacePolicy: true, authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'read'),
+        authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'read'),
     }));
 };
 
-const handleReadProjectSource: ToolActionHandler = async ({ client, rawArgs }) => {
+const handleReadProjectSource: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = FileReadProjectSourceSchema.parse(rawArgs);
     const { readProjectSource } = await import('../../core/project-sources');
-    return createJsonResult(await readProjectSource(client, parsed));
+    return createJsonResult(await readProjectSource(client, parsed, {
+        authorizeAnchors: requireProjectSourceAnchorAccess(client, permMgr, 'read'),
+    }));
 };
 
 const handleListProjectSources: ToolActionHandler = async ({ client, rawArgs }) => {

@@ -79,7 +79,7 @@ describe('project source registry', () => {
             projectId: 'envelope-project',
             workspaceRoot: root,
             sourceKind: 'directory',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         expect(registered).toMatchObject({ projectId: 'envelope-project', manifestStatus: 'available', manifest: { manifestHash: expect.stringMatching(/^sha256:v1:/) } });
         expect(JSON.parse(files.get(PROJECT_SOURCE_REGISTRY_PATH)!).projects).toHaveLength(1);
@@ -102,7 +102,7 @@ describe('project source registry', () => {
                 { relativePath: 'src/index.ts', role: 'source' },
                 { relativePath: 'data/input.csv', role: 'data' },
             ],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         expect(result).toMatchObject({
             projectId: 'demo-project',
@@ -128,11 +128,11 @@ describe('project source registry', () => {
         await registerProjectSource(client, {
             projectId: 'root-project', workspaceRoot: root, sourceKind: 'directory',
             hubBlockId: '20260903000000-root001',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
         await registerProjectSource(client, {
             projectId: 'nested-project', workspaceRoot: nested, sourceKind: 'directory',
             hubBlockId: '20260903000001-nest001',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         const exact = await identifyProjectSource(client, { cwd: root }, { hostId: 'host-test' });
         const longest = await identifyProjectSource(client, { cwd: nested }, { hostId: 'host-test' });
@@ -160,7 +160,7 @@ describe('project source registry', () => {
 
         await registerProjectSource(client, {
             projectId: 'nested-project-peer', workspaceRoot: nested, sourceKind: 'directory',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
         const ambiguous = await identifyProjectSource(client, { cwd: nested }, { hostId: 'host-test' });
         expect(ambiguous).toMatchObject({
             matched: false,
@@ -191,12 +191,12 @@ describe('project source registry', () => {
                 { relativePath: 'src/index.ts', role: 'source' },
                 { relativePath: 'data/input.csv', role: 'data' },
             ],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         const manifest = await scanProjectManifest(client, {
             projectId: 'demo-project',
             maxEntries: 100,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         expect(manifest.counts).toEqual({ a: 2, b: 1, c: 1 });
         expect(manifest.coreFiles).toEqual(expect.arrayContaining([
@@ -212,7 +212,7 @@ describe('project source registry', () => {
         const rescanned = await scanProjectManifest(client, {
             projectId: 'demo-project',
             maxEntries: 100,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
         expect(rescanned.manifestHash).toBe(manifest.manifestHash);
     });
 
@@ -226,11 +226,11 @@ describe('project source registry', () => {
             coverage: 'curated',
             includePaths: ['README.md'],
             coreFiles: [{ relativePath: 'README.md', role: 'source' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         const manifest = await scanProjectManifest(client, {
             projectId: 'curated-project',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         expect(manifest.counts).toEqual({ a: 1, b: 0, c: 0 });
         expect(manifest.coreFiles[0]).toMatchObject({ relativePath: 'README.md', role: 'source' });
@@ -244,12 +244,12 @@ describe('project source registry', () => {
             workspaceRoot: root,
             sourceKind: 'directory',
             coverage: 'complete',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         await expect(scanProjectManifest(client, {
             projectId: 'bounded-project',
             maxEntries: 2,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] })).rejects.toThrow(/maxEntries=2/);
+        }, { hostId: 'host-test' })).rejects.toThrow(/maxEntries=2/);
     });
 
     it('keeps A-tier metadata when the total hash-read budget is exhausted', async () => {
@@ -264,12 +264,12 @@ describe('project source registry', () => {
                 { relativePath: 'data/input.csv', role: 'data' },
                 { relativePath: 'src/index.ts', role: 'source' },
             ],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         const manifest = await scanProjectManifest(client, {
             projectId: 'hash-budget-project',
             maxTotalHashBytes: 20,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         expect(manifest.coreFiles).toEqual(expect.arrayContaining([
             expect.objectContaining({ relativePath: 'data/input.csv', hash: expect.stringMatching(/^sha256:/) }),
@@ -288,8 +288,8 @@ describe('project source registry', () => {
             sourceKind: 'directory',
             coverage: 'complete',
             coreFiles: [{ relativePath: 'src/index.ts', role: 'source' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'demo-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'demo-project' }, { hostId: 'host-test' });
 
         const resolved = await resolveProjectSource(client, {
             projectId: 'demo-project',
@@ -325,8 +325,8 @@ describe('project source registry', () => {
             sourceKind: 'directory',
             coverage: 'complete',
             coreFiles: [{ relativePath: 'src/index.ts', role: 'source' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'readable-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'readable-project' }, { hostId: 'host-test' });
 
         const result = await readProjectSource(client, {
             projectId: 'readable-project',
@@ -373,12 +373,12 @@ describe('project source registry', () => {
                 { relativePath: 'large.txt', role: 'data' },
                 { relativePath: '.env', role: 'config' },
             ],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
         await scanProjectManifest(client, {
             projectId: 'bounded-read-project',
             maxHashBytes: 2 * 1024 * 1024,
             maxTotalHashBytes: 4 * 1024 * 1024,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
         writeFileSync(path.join(root, 'after-scan.txt'), 'not listed');
 
         const binary = await readProjectSource(client, {
@@ -407,7 +407,7 @@ describe('project source registry', () => {
         const sensitive = await readProjectSource(client, {
             projectId: 'bounded-read-project', relativePath: '.env',
         }, { hostId: 'host-test' });
-        expect(sensitive).toMatchObject({ listed: true, readable: false, contentRead: false, reason: 'sensitive_path' });
+        expect(sensitive).toMatchObject({ listed: false, readable: false, contentRead: false, reason: 'sensitive_path' });
         expect(JSON.stringify(sensitive)).not.toContain('do-not-return-this-value');
 
         const unlisted = await readProjectSource(client, {
@@ -427,8 +427,8 @@ describe('project source registry', () => {
             sourceKind: 'directory',
             coverage: 'complete',
             coreFiles: [{ relativePath: 'src/config.json', role: 'config' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'redacted-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'redacted-project' }, { hostId: 'host-test' });
 
         const result = await readProjectSource(client, {
             projectId: 'redacted-project', relativePath: 'src/config.json',
@@ -449,13 +449,13 @@ describe('project source registry', () => {
             workspaceRoot: root,
             sourceKind: 'directory',
             coverage: 'complete',
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         await expect(resolveProjectSource(client, {
             projectId: 'demo-project',
             relativePath: 'outside-link',
         }, { hostId: 'host-test' })).rejects.toThrow(/outside|symlink|root/i);
-        await scanProjectManifest(client, { projectId: 'demo-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        await scanProjectManifest(client, { projectId: 'demo-project' }, { hostId: 'host-test' });
         await expect(readProjectSource(client, {
             projectId: 'demo-project',
             relativePath: 'outside-link',
@@ -482,8 +482,8 @@ describe('project source registry', () => {
             sourceKind: 'git',
             coverage: 'tracked',
             coreFiles: [{ relativePath: 'README.md', role: 'source' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' });
 
         writeFileSync(path.join(root, 'README.md'), '# two\n');
         execFileSync('git', ['-C', root, 'add', 'README.md']);
@@ -495,7 +495,7 @@ describe('project source registry', () => {
             sourceKind: 'git',
             coverage: 'tracked',
             scanImmediately: false,
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
 
         const [listed] = (await listProjectSources(client, {}, { hostId: 'host-test' })).data;
         expect(listed.binding.status).toBe('stale');
@@ -516,15 +516,15 @@ describe('project source registry', () => {
             reason: 'binding_not_available',
         });
         expect(read).not.toHaveProperty('content');
-        const updated = await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        const updated = await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' });
         execFileSync('git', ['-C', root, 'checkout', '-q', 'HEAD~1']);
-        await expect(scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] }))
+        await expect(scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' }))
             .rejects.toMatchObject({ detailCode: 'project_manifest_revision_not_forward' });
         expect((await readProjectSourceState(client, 'git-project', { hostId: 'host-test' })).record?.manifest?.revision)
             .toBe(updated.revision);
 
-        await registerProjectSource(client, { projectId: 'git-project', workspaceRoot: root, sourceKind: 'git' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        await registerProjectSource(client, { projectId: 'git-project', workspaceRoot: root, sourceKind: 'git' }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' });
         expect((await readProjectSourceState(client, 'git-project', { hostId: 'host-test' })).record?.bindings['host-test'])
             .not.toHaveProperty('registeredAgainstManifestHash');
     });
@@ -544,8 +544,8 @@ describe('project source registry', () => {
             sourceKind: 'git',
             coverage: 'tracked',
             coreFiles: [{ relativePath: 'README.md', role: 'source' }],
-        }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
-        await scanProjectManifest(client, { projectId: 'dirty-git-project' }, { hostId: 'host-test', allowedWorkspaceRoots: [realpathSync(root)] });
+        }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'dirty-git-project' }, { hostId: 'host-test' });
 
         const clean = await readProjectSource(client, {
             projectId: 'dirty-git-project', relativePath: 'README.md',

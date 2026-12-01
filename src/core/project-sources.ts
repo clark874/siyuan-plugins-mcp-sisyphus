@@ -1,6 +1,7 @@
 import childProcess from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import util from 'node:util';
 
@@ -15,7 +16,6 @@ import {
     PROJECT_SOURCE_STATUSES,
 } from './project-source-contract';
 import { resolveProjectSourceHostId } from './project-source-host';
-import { readAllowedWorkspaceRoots } from './project-source-policy';
 import { hashWriteState } from './write-safety-hash';
 
 export const PROJECT_SOURCE_REGISTRY_PATH = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/projectSourcesV1.json';
@@ -118,8 +118,7 @@ export interface ProjectSourceRuntimeOptions {
     hostId?: string;
 }
 
-interface ProjectSourcePolicyOptions extends ProjectSourceRuntimeOptions {
-    allowedWorkspaceRoots?: string[];
+interface ProjectSourceCommitOptions extends ProjectSourceRuntimeOptions {
     verifiedStateHash?: string;
     authorizeAnchors?: (ids: string[]) => Promise<void>;
 }
@@ -463,49 +462,79 @@ function validateCoverage(sourceKind: ProjectSourceKind, coverage: ProjectSource
     }
 }
 
-function getWorkspacePolicy(options: ProjectSourcePolicyOptions): string[] {
-    try {
-        return [...(options.allowedWorkspaceRoots ?? readAllowedWorkspaceRoots())].sort();
-    } catch {
-        throw projectSourceSemanticError('permission_denied', 'access_denied', '无法核对本机项目源白名单。请在安全设置修正目录。');
-    }
+const PROTECTED_PATH_SEGMENTS = new Set([
+    '.ssh', '.gnupg', '.aws', '.kube', '.config', '.azure', '.codex', '.claude', '.siyuan-sisyphus', 'keychains',
+]);
+
+function isProtectedSegment(segment: string): boolean {
+    const lower = segment.toLowerCase();
+    return PROTECTED_PATH_SEGMENTS.has(lower) || /^\.env(?:\.|$)/u.test(lower)
+        || /^(?:\.(?:npmrc|pypirc|netrc)|id_(?:rsa|dsa|ecdsa|ed25519))$/u.test(lower)
+        || /\.(?:pem|key|p12|pfx|keychain-db)$/u.test(lower);
 }
 
-async function getAllowedWorkspace(rootInput: string, policy: string[]) {
+function isSensitiveProjectPath(relativePath: string): boolean {
+    return relativePath.split('/').some(isProtectedSegment) || SENSITIVE_PROJECT_FILE.test(path.posix.basename(relativePath));
+}
+
+function isWithin(root: string, candidate: string): boolean {
+    const fold = (value: string) => process.platform === 'linux' ? value : value.toLowerCase();
+    const relative = path.relative(fold(root), fold(candidate));
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function workspaceDirectories(client: SiYuanClient): Promise<string[]> {
+    const configured = process.env.SIYUAN_MCP_WORKSPACE_DIR;
+    const workspaces = configured && path.isAbsolute(configured) ? [{ path: configured }]
+        : await client.requestRead?.<unknown>('/api/system/getWorkspaces', {}).catch(() => []);
+    if (!Array.isArray(workspaces)) return [];
+    const directories = workspaces.map(item => item?.path).filter(
+        (directory): directory is string => typeof directory === 'string' && path.isAbsolute(directory),
+    );
+    return Promise.all(directories.map(directory => fs.promises.realpath(directory).catch(() => path.resolve(directory))));
+}
+
+async function getProjectWorkspace(client: SiYuanClient, rootInput: string) {
     const deny = () => projectSourceSemanticError('permission_denied', 'access_denied',
-        '项目源超出本机允许的目录。请在安全设置核对工作区白名单。');
-    if (!policy.length || !path.isAbsolute(rootInput) || rootInput.split(/[\\/]/u).includes('..')) throw deny();
+        '请选择具体的本地项目目录。系统目录、主目录根、凭证路径和思源工作区数据受到保护。');
+    if (!path.isAbsolute(rootInput) || rootInput.startsWith('\\\\') || rootInput.split(/[\\/]/u).includes('..')) throw deny();
     const root = await fs.promises.realpath(rootInput).catch(() => { throw deny(); });
-    const authorized = await Promise.all(policy.map(async permitted => {
-        try {
-            const normalized = path.resolve(permitted);
-            if (await fs.promises.realpath(permitted) !== normalized) return false;
-            const relative = path.relative(normalized, root);
-            return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-        } catch { return false; }
-    }));
-    if (!authorized.includes(true)) throw deny();
+    const segments = root.split(/[\\/]/u).filter(Boolean);
+    const normalized = root.replace(/\\/gu, '/').toLowerCase();
+    const home = await fs.promises.realpath(os.homedir()).catch(() => os.homedir());
+    const topLevel = /^\/(?:system|library|etc|private\/etc|usr|bin|sbin|dev|proc|sys)(?:\/|$)/u;
+    const broadRoot = /^\/(?:applications|home|users|private|var|private\/var|tmp|private\/tmp|volumes(?:\/[^/]+)?|mnt)$/u;
+    if (root === path.parse(root).root || normalized === home.replace(/\\/gu, '/').toLowerCase()
+        || topLevel.test(normalized) || broadRoot.test(normalized)
+        || segments.some(isProtectedSegment) || rootInput.split(/[\\/]/u).some(isProtectedSegment)) throw deny();
+    if (process.platform === 'win32' && [process.env.SystemRoot, process.env.ProgramData].some(
+        directory => directory && path.isAbsolute(directory) && isWithin(path.resolve(directory), root),
+    )) throw deny();
+    for (const workspace of await workspaceDirectories(client)) {
+        const dataPath = path.join(workspace, 'data');
+        const data = await fs.promises.realpath(dataPath).catch(() => dataPath);
+        if (isWithin(root, dataPath) || isWithin(root, data) || isWithin(data, root)
+            || isWithin(path.join(workspace, 'conf'), root)) throw deny();
+    }
     const stat = await fs.promises.stat(root);
     if (!stat.isDirectory()) throw deny();
     return { root, device: stat.dev, inode: stat.ino };
 }
 
-async function checkWorkspaceAtCommit(root: string, original: Awaited<ReturnType<typeof getAllowedWorkspace>>, policy: string[], options: ProjectSourcePolicyOptions) {
-    const latestPolicy = getWorkspacePolicy(options);
-    const current = await getAllowedWorkspace(root, latestPolicy);
-    if (hashWriteState(latestPolicy) !== hashWriteState(policy) || hashWriteState(original) !== hashWriteState(current)) {
-        throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '项目目录或白名单在操作期间变化，未保存。');
+async function checkWorkspaceAtCommit(client: SiYuanClient, root: string, original: Awaited<ReturnType<typeof getProjectWorkspace>>) {
+    const current = await getProjectWorkspace(client, root);
+    if (hashWriteState(original) !== hashWriteState(current)) {
+        throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '项目目录在操作期间变化，未保存。');
     }
 }
 
 async function prepareProjectSourceRegistration(
     client: SiYuanClient,
     input: RegisterProjectSourceInput,
-    options: ProjectSourcePolicyOptions,
+    options: ProjectSourceCommitOptions,
 ) {
     const projectId = normalizeProjectId(input.projectId);
-    const policy = getWorkspacePolicy(options);
-    const workspace = await getAllowedWorkspace(input.workspaceRoot, policy);
+    const workspace = await getProjectWorkspace(client, input.workspaceRoot);
     const workspaceRoot = workspace.root;
 
     const registry = await readRegistry(client);
@@ -567,11 +596,11 @@ async function prepareProjectSourceRegistration(
     };
     await options.authorizeAnchors?.([...new Set([existing?.hubBlockId, existing?.manifestBlockId, record.hubBlockId, record.manifestBlockId]
         .filter((id): id is string => Boolean(id)))]);
-    const hash = hashWriteState({ existing, hostId, policy, workspace, checkout });
-    return { projectId, hostId, record, existing, workspace, checkout, policy, hash };
+    const hash = hashWriteState({ existing, hostId, workspace, checkout });
+    return { projectId, hostId, record, existing, workspace, checkout, hash };
 }
 
-export async function readProjectSourceRegisterState(client: SiYuanClient, input: RegisterProjectSourceInput, options: ProjectSourcePolicyOptions = {}) {
+export async function readProjectSourceRegisterState(client: SiYuanClient, input: RegisterProjectSourceInput, options: ProjectSourceCommitOptions = {}) {
     const { projectId, hostId, record, checkout, hash } = await prepareProjectSourceRegistration(client, input, options);
     if (input.scanImmediately !== false) getManifestScanBudget(input);
     return { hash, targetIds: [projectId], summary: {
@@ -593,8 +622,8 @@ async function saveProjectSourceRecord(client: SiYuanClient, record: ProjectSour
     await writeRegistry(client, latest);
 }
 
-export async function registerProjectSource(client: SiYuanClient, input: RegisterProjectSourceInput, options: ProjectSourcePolicyOptions = {}) {
-    const { projectId, hostId, record, existing, workspace, checkout, policy, hash } = await prepareProjectSourceRegistration(client, input, options);
+export async function registerProjectSource(client: SiYuanClient, input: RegisterProjectSourceInput, options: ProjectSourceCommitOptions = {}) {
+    const { projectId, hostId, record, existing, workspace, checkout, hash } = await prepareProjectSourceRegistration(client, input, options);
     if (options.verifiedStateHash && hash !== options.verifiedStateHash) {
         throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '登记凭据与当前项目、目录或工作树不符；未保存。');
     }
@@ -602,7 +631,7 @@ export async function registerProjectSource(client: SiYuanClient, input: Registe
         const { manifest } = await buildScannedManifest(record, workspace.root, checkout, input);
         applyScannedManifest(record, hostId, workspace.root, manifest);
     }
-    await checkWorkspaceAtCommit(input.workspaceRoot, workspace, policy, options);
+    await checkWorkspaceAtCommit(client, input.workspaceRoot, workspace);
     if (record.sourceKind === 'git' && await runGit(workspace.root, ['rev-parse', 'HEAD']) !== checkout.revision) {
         throw projectSourceSemanticError('state_changed', 'project_source_revision_changed_during_scan', '操作期间 Git HEAD 变化，未保存。');
     }
@@ -622,6 +651,7 @@ export async function registerProjectSource(client: SiYuanClient, input: Registe
 }
 
 function exclusionFor(relativePath: string, rules: ProjectExclusionRule[]): { reason: string } | undefined {
+    if (isSensitiveProjectPath(relativePath)) return { reason: 'sensitive_path' };
     const segments = relativePath.split('/');
     for (const segment of segments) {
         const reason = DEFAULT_EXCLUDED_SEGMENTS[segment];
@@ -698,9 +728,13 @@ async function collectFilesystemPaths(
     while (pending.length > 0) {
         const relativeParent = pending.shift()!;
         const absoluteParent = path.join(root, ...relativeParent.split('/').filter(Boolean));
+        const parentExclusion = relativeParent ? exclusionFor(relativeParent, exclusionRules) : undefined;
+        if (parentExclusion?.reason === 'sensitive_path') {
+            exclusions.push({ relativePath: relativeParent, reason: 'sensitive_path', kind: 'special' });
+            continue;
+        }
         const parentStat = await fs.promises.lstat(absoluteParent);
         if (relativeParent) {
-            const parentExclusion = exclusionFor(relativeParent, exclusionRules);
             if (parentExclusion) {
                 if (!seen.has(relativeParent)) {
                     seen.add(relativeParent);
@@ -791,7 +825,7 @@ function sourceFileType(relativePath: string): string {
     return extension ? extension.slice(1) : 'no_extension';
 }
 
-async function getScanBinding(record: ProjectSourceRecord, hostId: string, policy: string[]) {
+async function getScanBinding(client: SiYuanClient, record: ProjectSourceRecord, hostId: string) {
     const binding = record.bindings[hostId];
     if (!binding) {
         throw projectSourceSemanticError(
@@ -800,7 +834,7 @@ async function getScanBinding(record: ProjectSourceRecord, hostId: string, polic
             `当前宿主没有项目源绑定：${record.projectId}。请核对工作树后登记。`,
         );
     }
-    const workspace = await getAllowedWorkspace(binding.workspaceRoot, policy);
+    const workspace = await getProjectWorkspace(client, binding.workspaceRoot);
     const { root } = workspace;
     const checkout = await inspectCheckout(root, record.sourceKind);
     if (record.sourceKind === 'git' && record.repository && checkout.repository !== record.repository) {
@@ -822,20 +856,19 @@ async function getScanBinding(record: ProjectSourceRecord, hostId: string, polic
     return { workspace, checkout };
 }
 
-async function prepareManifestScan(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourcePolicyOptions) {
+async function prepareManifestScan(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourceCommitOptions) {
     const projectId = normalizeProjectId(input.projectId);
     const hostId = resolveProjectSourceHostId(options.hostId);
     const registry = await readRegistry(client);
     const record = registry.projects.find(item => item.projectId === projectId);
     if (!record) throw projectNotRegisteredError(projectId, registry);
-    const policy = getWorkspacePolicy(options);
-    const { workspace, checkout } = await getScanBinding(record, hostId, policy);
+    const { workspace, checkout } = await getScanBinding(client, record, hostId);
     await options.authorizeAnchors?.([record.hubBlockId, record.manifestBlockId].filter((id): id is string => Boolean(id)));
-    const hash = hashWriteState({ record, hostId, policy, workspace, checkout });
-    return { projectId, hostId, record, workspace, checkout, policy, hash };
+    const hash = hashWriteState({ record, hostId, workspace, checkout });
+    return { projectId, hostId, record, workspace, checkout, hash };
 }
 
-export async function readProjectManifestScanState(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourcePolicyOptions = {}) {
+export async function readProjectManifestScanState(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourceCommitOptions = {}) {
     getManifestScanBudget(input);
     const { projectId, hostId, record, checkout, hash } = await prepareManifestScan(client, input, options);
     return {
@@ -891,6 +924,10 @@ async function buildScannedManifest(
     for (const relativePathValue of candidatePaths) {
         const relativePath = normalizeProjectRelativePath(relativePathValue);
         const excluded = exclusionFor(relativePath, record.exclusions);
+        if (excluded?.reason === 'sensitive_path') {
+            exclusions.push({ relativePath, reason: 'sensitive_path', kind: 'special' });
+            continue;
+        }
         const absolutePath = path.join(root, ...relativePath.split('/'));
         ensureWithinRoot(root, absolutePath);
         let stat: fs.Stats;
@@ -1013,13 +1050,13 @@ function summarizeProjectSourceManifest(manifest: ProjectSourceManifest) {
     };
 }
 
-export async function scanProjectManifest(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourcePolicyOptions = {}) {
-    const { projectId, hostId, record, workspace, checkout, policy, hash } = await prepareManifestScan(client, input, options);
+export async function scanProjectManifest(client: SiYuanClient, input: ScanProjectManifestInput, options: ProjectSourceCommitOptions = {}) {
+    const { projectId, hostId, record, workspace, checkout, hash } = await prepareManifestScan(client, input, options);
     if (options.verifiedStateHash && hash !== options.verifiedStateHash) {
         throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '预检后项目源或 Git HEAD 已变化；未刷新清单，请重新预检。');
     }
     const { manifest, hashBytesRead, maxTotalHashBytes } = await buildScannedManifest(record, workspace.root, checkout, input);
-    await checkWorkspaceAtCommit(record.bindings[hostId].workspaceRoot, workspace, policy, options);
+    await checkWorkspaceAtCommit(client, record.bindings[hostId].workspaceRoot, workspace);
     if (record.sourceKind === 'git' && await runGit(workspace.root, ['rev-parse', 'HEAD']) !== checkout.revision) {
         throw projectSourceSemanticError('state_changed', 'project_source_revision_changed_during_scan', '扫描期间 Git HEAD 发生变化，未刷新清单，请重新预检。');
     }
@@ -1032,7 +1069,7 @@ export async function scanProjectManifest(client: SiYuanClient, input: ScanProje
 export async function resolveProjectSource(
     client: SiYuanClient,
     input: ResolveProjectSourceInput,
-    options: ProjectSourcePolicyOptions & { enforceWorkspacePolicy?: boolean } = {},
+    options: ProjectSourceCommitOptions = {},
 ) {
     const projectId = normalizeProjectId(input.projectId);
     const relativePath = normalizeProjectRelativePath(input.relativePath);
@@ -1049,12 +1086,17 @@ export async function resolveProjectSource(
         );
     }
     await options.authorizeAnchors?.([record.hubBlockId, record.manifestBlockId].filter((id): id is string => Boolean(id)));
-    const root = options.enforceWorkspacePolicy ? (await getAllowedWorkspace(binding.workspaceRoot, getWorkspacePolicy(options))).root
-        : await fs.promises.realpath(binding.workspaceRoot);
+    if (isSensitiveProjectPath(relativePath)) {
+        throw projectSourceSemanticError('permission_denied', 'access_denied', '无法解析受保护的凭证或配置路径。');
+    }
+    const { root } = await getProjectWorkspace(client, binding.workspaceRoot);
     const candidate = path.join(root, ...relativePath.split('/'));
     ensureWithinRoot(root, candidate);
     const nearestReal = await nearestExistingRealPath(candidate);
     ensureWithinRoot(root, nearestReal);
+    if (isSensitiveProjectPath(path.relative(root, nearestReal).split(path.sep).join('/'))) {
+        throw projectSourceSemanticError('permission_denied', 'access_denied', '无法解析受保护的凭证或配置路径。');
+    }
     let exists = false;
     let pathType: 'file' | 'directory' | 'symlink' | 'missing' = 'missing';
     try {
@@ -1187,10 +1229,11 @@ export async function readProjectSource(
             ...(entry.hashStatus ? { hashStatus: entry.hashStatus } : {}),
         } : {}),
     };
+    if (isSensitiveProjectPath(relativePath)) return { ...base, reason: 'sensitive_path' as const };
     if (!entry) return { ...base, reason: 'not_listed' as const };
     if (bindingState.status !== 'available') return { ...base, reason: 'binding_not_available' as const };
 
-    const root = await fs.promises.realpath(binding.workspaceRoot);
+    const { root } = await getProjectWorkspace(client, binding.workspaceRoot);
     const candidate = path.join(root, ...relativePath.split('/'));
     ensureWithinRoot(root, candidate);
     const nearestReal = await nearestExistingRealPath(candidate);
@@ -1212,6 +1255,7 @@ export async function readProjectSource(
     if (!stat.isFile()) return { ...base, reason: 'not_regular_file' as const };
     const realCandidate = await fs.promises.realpath(candidate);
     ensureWithinRoot(root, realCandidate);
+    if (realCandidate !== candidate) return { ...base, reason: 'symlink_not_readable' as const };
     const pathRevisionVerified = await verifyProjectPathRevision(
         record,
         root,

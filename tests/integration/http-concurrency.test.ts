@@ -1,6 +1,6 @@
 import { createServer } from 'node:net';
 import * as http from 'node:http';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,10 +8,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createSiYuanServer, createSiYuanServerRuntime } from '@/core/server';
-import { readAllowedWorkspaceRoots } from '@/core/project-source-policy';
 import { startHttpMcpServer, type HttpMcpServerHandle } from '@/core/http-transport';
-
-vi.mock('@/core/project-source-policy', () => ({ readAllowedWorkspaceRoots: vi.fn(() => []) }));
 
 vi.mock('node:http', async () => {
     const actual = await vi.importActual<typeof http>('node:http');
@@ -61,6 +58,7 @@ function parseToolResultText(result: Awaited<ReturnType<Client['callTool']>>): u
 describe('HTTP MCP concurrency', () => {
     let serverHandle: HttpMcpServerHandle | null = null;
     let storedFiles: Record<string, string>;
+    let workspaces: Array<{ path: string }>;
     let originalFetch: typeof global.fetch;
     const clients: Client[] = [];
     const transports: StreamableHTTPClientTransport[] = [];
@@ -68,6 +66,7 @@ describe('HTTP MCP concurrency', () => {
     beforeEach(() => {
         process.env.SIYUAN_TOKEN = 'test-token';
         originalFetch = global.fetch;
+        workspaces = [];
         storedFiles = {
             [PERMISSIONS_PATH]: '{}',
             [TOOL_CONFIG_PATH]: '',
@@ -90,6 +89,10 @@ describe('HTTP MCP concurrency', () => {
                 const file = formData.get('file');
                 storedFiles[filePath] = file instanceof File ? await file.text() : String(file ?? '');
                 return jsonResponse({ code: 0, msg: 'success', data: null });
+            }
+
+            if (urlStr.includes('/api/system/getWorkspaces')) {
+                return jsonResponse({ code: 0, msg: 'success', data: workspaces });
             }
 
             if (urlStr.includes('/api/system/version')) {
@@ -284,10 +287,20 @@ describe('HTTP MCP concurrency', () => {
         expect(vi.mocked(global.fetch).mock.calls.some(([url]) => String(url).includes('/api/sync/performSync'))).toBe(false);
     });
 
-    it('无表单客户端使用本机白名单和单次严格预检完成登记及首次扫描', async () => {
+    it('无目录配置时登记、首扫和重扫可用，拒绝访问内置保护路径', async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), 'sisyphus-project-policy-')));
-        writeFileSync(join(root, 'README.md'), '# 测试项目');
-        vi.mocked(readAllowedWorkspaceRoots).mockReturnValue([root]);
+        const projectRoot = join(root, 'project');
+        const workspace = join(root, 'workspace');
+        mkdirSync(projectRoot);
+        writeFileSync(join(projectRoot, 'README.md'), '# 测试项目');
+        mkdirSync(join(projectRoot, '.ssh'));
+        writeFileSync(join(projectRoot, '.ssh', 'fixture.toml'), 'fixture data');
+        writeFileSync(join(projectRoot, '.env'), 'FIXTURE=local');
+        writeFileSync(join(projectRoot, 'credentials.json'), '{}');
+        mkdirSync(join(workspace, 'data'), { recursive: true });
+        symlinkSync(join(workspace, 'data'), join(root, 'redirect'));
+        workspaces = [{ path: workspace }];
+        vi.stubEnv('SIYUAN_MCP_WORKSPACE_DIR', '');
         vi.stubEnv('SIYUAN_MCP_HOST_ID', 'host-policy-test');
         const runtime = await createSiYuanServerRuntime();
         try {
@@ -305,10 +318,10 @@ describe('HTTP MCP concurrency', () => {
             expect(startup.structuredContent).toMatchObject({
                 executionPolicy: {
                     interactiveConfirmations: false, autoCheckpointDestructive: true,
-                    projectSourceMode: 'allowlist_auto', allowedWorkspaceRootsConfigured: true,
+                    projectSourceMode: 'denylist_auto',
                 },
             });
-            expect(startup.structuredContent).not.toHaveProperty('projectSourceConfirmation');
+            expect(startup.structuredContent).not.toHaveProperty('executionPolicy.allowedWorkspaceRootsConfigured');
             expect(JSON.stringify(startup.structuredContent)).not.toContain(root);
 
             const projectId = 'workspace-policy-test';
@@ -316,10 +329,13 @@ describe('HTTP MCP concurrency', () => {
             const file = async (args: Record<string, unknown>) => (await client.callTool({ name: 'file', arguments: args }))
                 .structuredContent as Record<string, unknown>;
 
-            const register = { action: 'register_project_source', projectId, workspaceRoot: root, sourceKind: 'directory' };
-            expect(await file({ ...register, workspaceRoot: tmpdir(), validateOnly: true })).toMatchObject({
-                error: { code: 'permission_denied', detailCode: 'access_denied' }, writeAttempted: false,
-            });
+            const register = { action: 'register_project_source', projectId, workspaceRoot: projectRoot, sourceKind: 'directory',
+                coreFiles: [{ relativePath: 'credentials.json', role: 'config' }] };
+            for (const forbidden of [join(root, 'redirect'), join(projectRoot, '.ssh')]) {
+                expect(await file({ ...register, workspaceRoot: forbidden, validateOnly: true })).toMatchObject({
+                    error: { code: 'permission_denied', detailCode: 'access_denied' }, writeAttempted: false,
+                });
+            }
             const pre = await file({ ...register, validateOnly: true });
             expect(pre).toMatchObject({ issuedRequestId: expect.any(String), stateHash: expect.any(String), writeAttempted: false });
             expect(storedFiles[registryPath]).toBeUndefined();
@@ -328,18 +344,22 @@ describe('HTTP MCP concurrency', () => {
             expect(await file(request)).toMatchObject({
                 projectId, manifest: { manifestHash: expect.any(String) }, safety: { transactionState: 'committed' },
             });
-            expect(JSON.parse(storedFiles[registryPath]).projects[0].manifest).toBeDefined();
+            expect(JSON.parse(storedFiles[registryPath]).projects[0].manifest.entries.map(entry => entry.relativePath)).toEqual(['README.md']);
             expect(await file(request)).toMatchObject({ replayed: true });
+            const scan = { action: 'scan_project_manifest', projectId };
+            const scanPreflight = await file({ ...scan, validateOnly: true });
+            expect(await file({ ...scan, requestId: scanPreflight.issuedRequestId, expectedStateHash: scanPreflight.stateHash }))
+                .toMatchObject({ projectId, safety: { transactionState: 'committed' } });
         } finally {
             await runtime.close();
             vi.unstubAllEnvs();
-            vi.mocked(readAllowedWorkspaceRoots).mockReturnValue([]);
             rmSync(root, { recursive: true, force: true });
         }
     });
 
     it('rejects untrusted browser origins before MCP dispatch', async () => {
         const port = await getAvailablePort();
+        await expect(startHttpMcpServer({ host: '0.0.0.0', port })).rejects.toThrow('只允许监听本机回环地址');
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
             port,

@@ -71,7 +71,7 @@ async function loadWriteCoordinatorSettings(client: SiYuanClient): Promise<CliWr
         const host = configuredHost === '0.0.0.0' || configuredHost === '::' ? '127.0.0.1' : configuredHost;
         const protocol = raw.tlsEnabled === true ? 'https' : 'http';
         const token = raw.authEnabled === true && typeof raw.token === 'string' ? raw.token : undefined;
-        return { url: `${protocol}://${host}:${port}/mcp`, token };
+        return { url: `${protocol}://${host === '::1' ? '[::1]' : host}:${port}/mcp`, token };
     } catch {
         return undefined;
     }

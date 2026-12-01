@@ -115,7 +115,7 @@ function renderToolOverview(): string {
         '',
         '- Basic path operations: prefer `fs(action="ls"|"tree"|"read"|"write"|"replace"|"search"|"rm"|"mv")` with human-readable paths before using lower-level document/block/search tools.',
         '- Tag creation: write tags into block markdown as `#tag#` so `tag(action="list")` can discover them.',
-        '- Project sources: register an exact local project root, scan a bounded manifest, then read only listed safe UTF-8 text. The project root must be in the local allowlist.',
+        '- Project sources: register an exact local project root, scan a bounded manifest, then read only listed safe UTF-8 text. Built-in path restrictions protect system roots, credentials and SiYuan workspace data.',
         '- AI layout guide: use the layout guide when you need to decide whether content should become headings, callouts, tables, super blocks, visual code blocks, embeds, or database blocks.',
         '- Upgrade review: read the changelog after plugin upgrades, then compare personalization-impact hints with active user rules and `/AGENTS.md` before changing persistent preferences.',
         '',

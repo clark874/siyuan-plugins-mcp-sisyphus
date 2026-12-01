@@ -41,4 +41,4 @@ Strict preflight and an automatic recovery point protect these destructive or st
 - `search.find_replace`
 - `tag.remove`
 
-The `file` category only manages registered project-source text under the local allowlist. It does not upload, export, or delete SiYuan assets.
+The `file` category only manages registered project-source text with built-in exclusions for system roots, credentials and SiYuan workspace data. It does not upload, export, or delete SiYuan assets.

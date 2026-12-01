@@ -58,7 +58,7 @@ export function getMcpServerHelpText(): string {
         '  SIYUAN_TOKEN=...                      SiYuan API token',
         '',
         'HTTP MCP environment:',
-        '  SIYUAN_MCP_HOST=127.0.0.1             Bind host, default 127.0.0.1',
+        '  SIYUAN_MCP_HOST=127.0.0.1             Loopback bind host, default 127.0.0.1',
         '  SIYUAN_MCP_PORT=36806                 Bind port, default 36806',
         '  SIYUAN_MCP_PATH=/mcp                  HTTP MCP path, default /mcp',
         '  SIYUAN_MCP_TOKEN=...                  Bearer token for MCP HTTP clients',
@@ -125,7 +125,7 @@ async function loadRemoteWriteCoordinatorSettings(client: SiYuanClient): Promise
         const port = typeof raw.port === 'number' ? raw.port : 36806;
         const scheme = raw.tlsEnabled === true ? 'https' : 'http';
         const token = raw.authEnabled === true && typeof raw.token === 'string' ? raw.token : undefined;
-        return { url: `${scheme}://${host}:${port}/mcp`, token };
+        return { url: `${scheme}://${host === '::1' ? '[::1]' : host}:${port}/mcp`, token };
     } catch {
         return undefined;
     }

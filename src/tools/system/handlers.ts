@@ -1,4 +1,3 @@
-import { readAllowedWorkspaceRoots } from '../../core/project-source-policy';
 import * as notebookApi from '../../api/notebook';
 import * as packagesApi from '../../api/packages';
 import * as systemApi from '../../api/system';
@@ -163,15 +162,10 @@ function getLocalWorkspacePath(client: SiYuanClient, rawConf: unknown): string |
 }
 
 function executionPolicy(strictMode: boolean) {
-    let allowedWorkspaceRootsConfigured = false;
-    try { allowedWorkspaceRootsConfigured = readAllowedWorkspaceRoots().length > 0; } catch {
-        // 无法读取有效白名单时，项目源工具会拒绝执行。
-    }
     return {
         interactiveConfirmations: false,
         autoCheckpointDestructive: strictMode,
-        projectSourceMode: 'allowlist_auto',
-        allowedWorkspaceRootsConfigured,
+        projectSourceMode: 'denylist_auto',
     };
 }
 

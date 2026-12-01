@@ -1051,7 +1051,7 @@ Before writing cells, render the current view and map column names to column IDs
         displayName: 'SiYuan Project Source',
         shortDescription: '登记并受控读取项目源文本',
         defaultPrompt: '使用 $NAME 安全登记、扫描或读取思源项目源。',
-        body: `项目笔记需要引用工作目录中的真实文件时，先在插件的「安全与显示」设置本机项目根目录白名单。一次严格预检和提交即可登记稳定项目身份、绑定当前主机并生成首次清单。后续文件或修订变化时再刷新清单：
+        body: `项目笔记需要引用工作目录中的真实文件时，使用该项目的真实本机根目录。一次严格预检和提交即可登记稳定项目身份、绑定当前主机并生成首次清单。后续文件或修订变化时再刷新清单：
 
 {{call registerProject}}
 {{call scanProject}}
@@ -1061,7 +1061,7 @@ Before writing cells, render the current view and map column names to column IDs
 
 \`projectId\`、思源项目中枢块 ID 与清单块 ID 属于可移植身份；\`workspaceRoot\` 只属于当前主机绑定。不得把本机绝对路径写成跨主机的项目身份。A 层核心文件必须由用户或项目契约显式指定；B 层只记录普通文件元数据；C 层记录排除项。扫描不返回文件内容，也不把目录加入 Agent 工作区。
 
-\`register_project_source\` 与 \`scan_project_manifest\` 会更新插件私有登记表，必须提交严格预检凭据。白名单外的项目源直接拒绝。默认随登记生成首次清单，扫描受条目数、单文件和总哈希字节预算限制。\`read_project_source\` 是只读动作，只允许读取当前清单中已列出、绑定可用且未逃逸根目录的安全 UTF-8 文本；单文件上限 1 MiB，每次最多返回 20,000 字符，分页在脱敏后进行，响应分别报告 \`listed\`、\`readable\`、\`contentRead\` 与 \`revisionVerified\`。二进制、敏感、超限、未列入清单或绑定陈旧的文件不返回内容。\`resolve_project_source\` 受本机白名单与清单限制。只在客户端确需本机地址时解析，取正文时优先使用受控读取。不得把解析成功、清单收录或文件可读报告为内容已经核验。
+\`register_project_source\` 与 \`scan_project_manifest\` 会更新插件私有登记表，必须提交严格预检凭据。内置规则拒绝系统根目录、凭证目录及思源工作区，并在扫描时跳过常见敏感文件。默认随登记生成首次清单，扫描受条目数、单文件和总哈希字节预算限制。\`read_project_source\` 是只读动作，只允许读取当前清单中已列出、绑定可用且未逃逸根目录的安全 UTF-8 文本；单文件上限 1 MiB，每次最多返回 20,000 字符，分页在脱敏后进行，响应分别报告 \`listed\`、\`readable\`、\`contentRead\` 与 \`revisionVerified\`。二进制、敏感、超限、未列入清单或绑定陈旧的文件不返回内容。\`resolve_project_source\` 受内置路径规则与清单限制。只在客户端确需本机地址时解析，取正文时优先使用受控读取。不得把解析成功、清单收录或文件可读报告为内容已经核验。
 `,
         calls: {
             registerProject: call('file', 'register_project_source', {
@@ -1139,7 +1139,7 @@ Notebook permissions are \`rwd\`, \`rw\`, \`r\`, and \`none\`. Missing content c
 
 ## 安全边界
 
-严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源必须在本机白名单内。只读审阅和排查按原授权范围执行。
+严格写入先核对目标与笔记本权限，再预检和提交。受保护的破坏性写入由服务端在执行前创建恢复点。项目源须通过内置路径检查。只读审阅和排查按原授权范围执行。
 
 {{call audit}}
 If an action or field is rejected, inspect {{help * *}} instead of guessing. Search results can lag recent writes; direct ID/path reads do not depend on indexing.

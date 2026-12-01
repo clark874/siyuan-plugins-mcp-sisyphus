@@ -45,7 +45,7 @@ export const AV_GUIDANCE = [
 ];
 export const FILE_GUIDANCE = [
     'File actions are limited to registered text-only project sources.',
-    'Register the exact root under the local project allowlist and specify coreFiles. First registration scans by default.',
+    'Register the exact local project root and specify coreFiles. First registration scans by default. The server rejects broad system roots, credential paths and SiYuan workspace data.',
     'Binary, image, OCR, archive, template, asset, import, and export workflows are outside this MCP surface.',
 ];
 export const PROJECT_GUIDANCE = [
@@ -85,7 +85,7 @@ export const PROVENANCE_GUIDANCE = [
 ];
 
 export const FS_ACTION_HINTS: Partial<Record<FsAction, string>> = {
-    write_atoms: `一个原子对应一个正文段落。续接保留 batchId 和条目身份；全部提供不同的 itemKey 时可重排，全部省略时保留原清单及次序。默认全部通过后一次追加；bestEffort 跳过预检失败项，身份冲突时停止。预检返回 plannedIds、existingIds、failed 和 identityBasis。attrs 允许 ${ATOM_WRITE_ATTRIBUTES.join('、')}。写入 evidence-verified 时须提供 custom-knowledge-project-id、custom-verification-evidence 和条目的 artifactDigests，服务端独立核对已登记项目文本产物的 SHA-256。摘要证明当次核对的产物版本，主张仍须回读证据。`,
+    write_atoms: `一个原子对应一个正文段落。续接保留 batchId 和条目身份；全部提供不同的 itemKey 时可重排，全部省略时保留原清单及次序。默认全部通过后一次追加；bestEffort 跳过预检失败项，身份冲突时停止。预检返回 plannedIds、existingIds、failed 和 identityBasis。attrs 允许 ${ATOM_WRITE_ATTRIBUTES.join('、')}。新原子可同次提供 custom-source-path（绝对路径）、custom-verification-evidence、项目 ID 与 custom-verification-context（同项目已登记会话或事件块），直接写为 execution-verified。写入 evidence-verified 时须提供 custom-knowledge-project-id、custom-verification-evidence 和条目的 artifactDigests，服务端独立核对已登记项目文本产物的 SHA-256。摘要证明当次核对的产物版本，主张仍须回读证据。`,
     link_knowledge: `需要可写的既有目标文档与可读原子。单条提供 fromId、toId、kind 和 evidence；多条改用 links 数组，均通过预检后一次追加。每条说明关系方向与适用边界，提交后回读真实端点引用。允许组合：${formatKnowledgeRelationHelp()}。`,
     search: '别名 search_markdown。按路径搜索原始 Markdown，不触发导出；matchScope 默认 line，block 可在块内跨行，document 仅用于单文档。查思源全文索引用 search.fulltext，按自然问题探索用 search.knowledge。',
     read: 'Returns complete display-block windows with outline and continuation metadata.',
@@ -129,9 +129,9 @@ export const AV_ACTION_HINTS: Partial<Record<AvAction, string>> = {
     duplicate: 'Matches SiYuan copy-as-mirror behavior: call the kernel duplicate API, spin the AV block DOM, then commit an insert transaction. previousID overrides the insertion target; otherwise MCP uses blockID or the resolved owning database block.',
 };
 export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
-    register_project_source: '在本机白名单内登记真实根目录。默认随登记扫描首次清单，使用严格预检。',
+    register_project_source: '登记真实项目根目录，默认随登记扫描首次清单，使用严格预检。系统根、凭证路径和思源工作区数据会被拒绝。',
     scan_project_manifest: '预检回显宿主与当前 Git 修订；无法证实接续既有清单时停止，请核对工作树。',
-    resolve_project_source: '核对本机白名单、清单和笔记本权限后解析路径。优先受控读取正文。',
+    resolve_project_source: '核对内置路径限制、清单和笔记本权限后解析路径。优先受控读取正文。',
     read_project_source: 'Read bounded redacted UTF-8 text from a manifest-listed path.',
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };

@@ -159,7 +159,7 @@ async function defaultReadinessProbe(options: HttpServerLaunchOptions): Promise<
     const scheme = options.tlsCertFile && options.tlsKeyFile ? "https" : "http";
     const host = options.host === "0.0.0.0" || options.host === "::" ? "127.0.0.1" : options.host;
     const result = await probeMcpGateway({
-        url: `${scheme}://${host}:${options.port}/mcp`,
+        url: `${scheme}://${host === '::1' ? '[::1]' : host}:${options.port}/mcp`,
         token: options.token,
         timeoutMs: 3000,
     });
