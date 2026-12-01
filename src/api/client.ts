@@ -70,7 +70,13 @@ export class SiYuanClient {
         return headers;
     }
 
-    private async fetchWithTimeout(url: string, init: RequestInit, semantics: RequestSemantics, timeoutMs = this.timeout): Promise<Response> {
+    private async fetchWithTimeout<T>(
+        url: string,
+        init: RequestInit,
+        semantics: RequestSemantics,
+        consume: (response: Response) => T | Promise<T>,
+        timeoutMs = this.timeout,
+    ): Promise<T> {
         const DEFAULT_MAX_RETRIES = 3;
         const DEFAULT_RETRY_BASE_DELAY_MS = 300;
         let lastError: Error | null = null;
@@ -82,8 +88,6 @@ export class SiYuanClient {
 
             try {
                 const response = await fetch(url, { ...init, signal: controller.signal });
-                clearTimeout(timeoutId);
-
                 if (!response.ok) {
                     // Do not retry 4xx (except 429).
                     if (response.status >= 400 && response.status < 500 && response.status !== 429) {
@@ -92,15 +96,15 @@ export class SiYuanClient {
                             { retryable: false },
                         );
                     }
-                    // 5xx / 429 — drain body so the connection can be reused, then retry.
-                    await response.arrayBuffer().catch(() => {});
+                    // 连接不会复用，无需等待错误响应的正文。
+                    void response.body?.cancel().catch(() => undefined);
                     lastError = new Error(`HTTP error: ${response.status} ${response.statusText}`);
                     if (attempt < maxRetries) continue;
                     throw lastError;
                 }
-                return response;
+                // 普通请求的时限覆盖正文。流式读取另有停顿和字节上限。
+                return await consume(response);
             } catch (error) {
-                clearTimeout(timeoutId);
                 if (error && typeof error === 'object' && (error as { retryable?: unknown }).retryable === false) {
                     throw error;
                 }
@@ -111,6 +115,8 @@ export class SiYuanClient {
                     lastError = error instanceof Error ? error : new Error(String(error));
                 }
                 if (attempt >= maxRetries) throw lastError;
+            } finally {
+                clearTimeout(timeoutId);
             }
 
             // Exponential backoff: 0.3s, 0.6s, 0.9s (matches siyuan-agent-bridge).
@@ -121,17 +127,19 @@ export class SiYuanClient {
         throw lastError ?? new Error('Unknown fetch error');
     }
 
-    private async readRemoteFile(path: string): Promise<Response> {
+    private async readRemoteFile<T>(path: string, consume: (response: Response) => T | Promise<T>): Promise<T> {
         return this.fetchWithTimeout(`${this.baseUrl}/api/file/getFile`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...this.getAuthHeaders() },
             body: JSON.stringify({ path }),
-        }, 'read');
+        }, 'read', consume);
     }
 
     private async readEnvelope<T>(url: string, init: RequestInit, semantics: RequestSemantics, timeoutMs = this.timeout): Promise<SiYuanResponse<T>> {
-        const response = await this.fetchWithTimeout(url, init, semantics, timeoutMs);
-        const rawText = await response.text();
+        const { response, rawText } = await this.fetchWithTimeout(url, init, semantics, async (response) => ({
+            response,
+            rawText: await response.text(),
+        }), timeoutMs);
         if (rawText.trim() === '') {
             return { code: 0, msg: '', data: null as T };
         }
@@ -162,8 +170,7 @@ export class SiYuanClient {
     }
 
     async readFile(path: string): Promise<string> {
-        const response = await this.readRemoteFile(path);
-        return await response.text();
+        return this.readRemoteFile(path, (response) => response.text());
     }
 
     private async readResponseBytesLimited(response: Response, maxBytes: number): Promise<LimitedBinaryReadResult> {
@@ -232,7 +239,8 @@ export class SiYuanClient {
     }
 
     async readFileBinaryLimited(path: string, maxBytes: number): Promise<LimitedBinaryReadResult> {
-        return this.readResponseBytesLimited(await this.readRemoteFile(path), maxBytes);
+        const response = await this.readRemoteFile(path, (response) => response);
+        return this.readResponseBytesLimited(response, maxBytes);
     }
 
     async readFileTextLimited(path: string, maxBytes: number): Promise<LimitedTextReadResult> {
@@ -244,8 +252,7 @@ export class SiYuanClient {
     }
 
     async readFileBinary(path: string): Promise<Uint8Array> {
-        const response = await this.readRemoteFile(path);
-        return new Uint8Array(await response.arrayBuffer());
+        return this.readRemoteFile(path, async (response) => new Uint8Array(await response.arrayBuffer()));
     }
 
     async writeFile(path: string, content: string): Promise<void> {

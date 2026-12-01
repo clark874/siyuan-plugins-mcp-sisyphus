@@ -186,6 +186,21 @@ describe('SiYuanClient', () => {
             await expect(client.readFile('/data/missing.txt')).rejects.toThrow('HTTP error: 404');
         });
 
+        it('清单响应只返回头部后中断时，到期取消且不重发', async () => {
+            mockFetch.mockImplementation(async (_url: string, { signal }: RequestInit) => new Response(
+                new ReadableStream({
+                    start(controller) {
+                        controller.enqueue(new TextEncoder().encode('{"projects":'));
+                        signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+                    },
+                }),
+            ));
+            const timeoutClient = new SiYuanClient({ timeout: 10 });
+
+            await expect(timeoutClient.readFile('/data/projectSourcesV1.json')).rejects.toThrow('Request timeout after 10ms');
+            expect(mockFetch).toHaveBeenCalledTimes(1);
+        });
+
         it('should include authorization header when token is set', async () => {
             mockFetch.mockResolvedValue({
                 ok: true,

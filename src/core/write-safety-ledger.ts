@@ -204,7 +204,7 @@ export function safetyError(code: string, message: string): Error & { code: stri
 function assertFreshUuidV7(requestId: string): void {
     const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(requestId);
     if (!match) {
-        throw safetyError('invalid_request_id', 'requestId must be a UUIDv7 value.');
+        throw safetyError('invalid_request_id', 'requestId 须为完整 UUIDv7（8-4-4-4-12）。请重新预检，并原样回传 issuedRequestId，包括所有前导零。本次未执行写入。');
     }
     const timestamp = Number.parseInt(`${match[1]}${match[2]}`, 16);
     const age = Date.now() - timestamp;

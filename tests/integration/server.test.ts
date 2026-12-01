@@ -47,7 +47,7 @@ describe('MCP 服务集成', () => {
             return jsonResponse({ code: 0, msg: 'success', data: {} });
         });
 
-        const server = await createSiYuanServer();
+        const server = await createSiYuanServer({ transportMode: 'http' });
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
         await server.connect(serverTransport);
         client = new Client({ name: 'test-client', version: '1.0.0' });
@@ -109,6 +109,30 @@ describe('MCP 服务集成', () => {
         expect(rejected.structuredContent).toMatchObject({ error: { type: 'validation_error', fields: [
             { path: '', message: 'Unexpected field(s): undocumented.' },
         ] } });
+    });
+
+    it('完整传递带前导零的写入编号，拒绝截短值且提供恢复指引', async () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(0x01a22f2d0d71);
+        const args = { action: 'append', parentID: '20260821000000-parent1', dataType: 'markdown', data: '正文' };
+        try {
+            const preflight = await client.callTool({ name: 'block', arguments: { ...args, validateOnly: true } });
+            const id = (preflight.structuredContent as { issuedRequestId?: string })?.issuedRequestId;
+            expect(id).toMatch(/^01a22f2d-0d71-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            expect(preflight.content[0]).toMatchObject({ text: expect.stringContaining(JSON.stringify(id)) });
+
+            const missing = await client.callTool({ name: 'block', arguments: args });
+            const issued = (missing.structuredContent as { error?: { issuedRequestId?: string } })?.error?.issuedRequestId;
+            expect(issued).toMatch(/^01a22f2d-0d71-/);
+            expect(missing.content[0]).toMatchObject({ text: expect.stringContaining(JSON.stringify(issued)) });
+
+            const requestId = String(id).replace('-0d71-', '-d71-');
+            const rejected = await client.callTool({ name: 'block', arguments: { ...args, requestId } });
+            expect(rejected.structuredContent).toMatchObject({ writeExecuted: false, error: {
+                code: 'invalid_request_id', message: expect.stringContaining('原样回传 issuedRequestId'),
+            } });
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     it('协商 MCP Apps 后只提供时间线界面', async () => {
