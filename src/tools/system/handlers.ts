@@ -270,6 +270,9 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
             strictMode: toolConfigResult.config.writeSafety.strictMode,
             protocol: toolConfigResult.config.writeSafety.strictMode ? 'preflight-lease-v1' : 'legacy-direct-write',
             helpResource: 'siyuan://help/write-safety',
+            ...(toolConfigResult.config.writeSafety.strictMode && {
+                additiveWrites: { protocol: 'request-id-only', acceptsClientUuidV7: true, preflightRequired: false },
+            }),
         },
         executionPolicy: executionPolicy(toolConfigResult.config.writeSafety.strictMode),
         knowledgeProtocol: KNOWLEDGE_PROTOCOL,

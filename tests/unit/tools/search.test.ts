@@ -1242,12 +1242,13 @@ describe('search tool filtering', () => {
     });
 
     it('accepts sql/query aliases and reports truncation metadata', async () => {
-        const stmt = "SELECT b.id, b.root_id, b.name, a.value AS atom_type FROM blocks b JOIN attributes a ON a.block_id=b.id AND a.name='custom-atom-type' LIMIT 60";
+        const stmt = "SELECT b.id, b.root_id, b.name, b.content, a.value AS atom_type FROM blocks b JOIN attributes a ON a.block_id=b.id AND a.name='custom-atom-type' LIMIT 60";
         const rows = Array.from({ length: 60 }, (_, index) => ({
             id: `row-${index + 1}`,
             root_id: 'root',
             name: `名称 ${index + 1}`,
             atom_type: 'method',
+            content: '显式选择的正文',
         }));
         const client = createMockClient({
             requestReadEnvelope: async (endpoint: string, body: unknown) => {
@@ -1282,7 +1283,10 @@ describe('search tool filtering', () => {
         expect(parsed.hint).toContain('default limit of 64 rows');
         expect(parsed.resolvedArgs).toEqual({ stmt });
         expect(parsed).not.toHaveProperty('omittedColumns');
-        const slimmed = parseResult(slimToolResult(result, { category: 'search', action: 'query_sql' }));
+        const explicit = parseResult(slimToolResult(result, { category: 'search', action: 'query_sql', sql: stmt }));
+        expect(explicit.data[0]).toEqual(rows[0]);
+        expect(explicit).not.toHaveProperty('omittedColumns');
+        const slimmed = parseResult(slimToolResult(result, { category: 'search', action: 'query_sql', sql: 'SELECT b.* FROM blocks b' }));
         expect(slimmed).toMatchObject({
             omittedColumns: ['root_id', 'name', 'atom_type'],
             recommendedPlaybook: { id: 'kb-health-audit', uri: 'siyuan://playbooks/kb-health-audit' },

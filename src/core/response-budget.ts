@@ -32,6 +32,7 @@ function pickReceipt(value: unknown, includeMessage = false): Record<string, unk
     const object = asRecord(value) ?? {};
     return Object.fromEntries((includeMessage ? [...RECEIPT_FIELDS, 'message'] : RECEIPT_FIELDS)
         .filter((key) => typeof object[key] === 'boolean' || typeof object[key] === 'number'
+            || key === 'writeExecuted' && object[key] === null
             || typeof object[key] === 'string' && Buffer.byteLength(object[key] as string) <= (key === 'message' ? 320 : 160))
         .map((key) => [key, object[key]]));
 }

@@ -1,4 +1,4 @@
-import type { SiYuanClient } from '../../api/client';
+import { WriteOutcomeUnknownError, type SiYuanClient } from '../../api/client';
 import * as blocks from '../../api/block';
 import { findReadableNameClaimCollisions, normalizeAnchorToken, validateExecutionVerification } from '../../core/attribute-governance';
 import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
@@ -7,7 +7,7 @@ import { ATOM_WRITE_ATTRIBUTES, EVIDENCE_DIGESTS_ATTRIBUTE } from '../../core/kn
 import type { PermissionManager } from '../../core/permissions';
 import { normalizeProjectRelativePath, readProjectSource } from '../../core/project-sources';
 import { FsLinkKnowledgeSchema, FsWriteAtomsSchema } from '../../core/types';
-import { hashWriteState, writeHashDigest } from '../../core/write-safety-hash';
+import { VERIFIED_WRITE_STATE_HASH, hashWriteState, writeHashDigest } from '../../core/write-safety-hash';
 import { safetyError } from '../../core/write-safety-ledger';
 import { resolveDocumentContextById } from '../internal/context';
 import type { ToolActionHandler } from '../internal/define-tool';
@@ -356,31 +356,104 @@ export async function readKnowledgeFsWriteState(client: SiYuanClient, permMgr: P
     };
 }
 
+async function observeAtomWrite(client: SiYuanClient, plan: Awaited<ReturnType<typeof prepare>>, appendError?: WriteOutcomeUnknownError) {
+    const items = [...plan.reuse, ...plan.pending].sort((left, right) => left.index - right.index);
+    const ids = items.map(item => item.id);
+    const delays = [0, 100, 200, 400, 800];
+    let observed = new Map<string, string | undefined>();
+    let lastError: unknown = appendError;
+    for (const delay of delays) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+            const [children, attrs] = await Promise.all([
+                blocks.getChildBlocks(client, plan.scope.id), blocks.batchGetBlockAttrs(client, ids),
+            ]);
+            const paragraphs = new Map(children.filter(child => child.type === 'p').map(child => [child.id, child.markdown]));
+            observed = new Map(items.filter(item => paragraphs.has(item.id) && attrs?.[item.id]
+                && Object.entries(item.attrs).every(([key, value]) => attrs[item.id][key] === value))
+                .map(item => [item.id, paragraphs.get(item.id)]));
+            if (observed.size === ids.length) break;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+    const existingIds = ids.filter(id => observed.has(id));
+    const summary = { ...plan.summary, plannedIds: [], existingIds, ids: existingIds, ready: false };
+    if (observed.size !== ids.length) {
+        return { ...createJsonResult({
+            ...summary, success: false, unconfirmedIds: ids.filter(id => !observed.has(id)),
+            appendAcknowledged: !appendError,
+            writeExecuted: plan.pending.some(item => observed.has(item.id)) ? true : null,
+            error: {
+                type: 'outcome_unknown', message: '部分原子的落盘身份或属性尚未确认。请按原批次及稳定块 ID 核对，切勿换编号或批次盲目重发。',
+                ...(lastError instanceof Error && { cause: lastError.message }),
+            },
+        }), isError: true };
+    }
+
+    const bodyUnverifiedIds: string[] = [];
+    let normalizedByLute = false;
+    for (const item of items) {
+        const markdown = observed.get(item.id);
+        const saved = typeof markdown === 'string' ? normalizeBlockRefQuoteStyle(markdown.trim()) : '';
+        if (saved === item.markdown) continue;
+        // 正文核对与落盘确认分开。有稳定身份和属性的块不能回到待写列表。
+        if (saved && await sameMarkdown(client, saved, item.markdown).catch(() => false)) normalizedByLute = true;
+        else bodyUnverifiedIds.push(item.id);
+    }
+    const warnings = [
+        ...(normalizedByLute ? ['normalized_by_lute'] : []),
+        ...(bodyUnverifiedIds.length ? ['body_readback_unverified'] : []),
+        ...(appendError ? ['append_response_unconfirmed'] : []),
+    ];
+    return applyUiRefresh(client, createJsonResult({
+        ...summary, success: true, changed: true, partial: plan.failed.length > 0,
+        verification: bodyUnverifiedIds.length ? 'identity-and-attribute-readback' : 'body-and-attribute-readback',
+        ...(bodyUnverifiedIds.length && { bodyUnverifiedIds,
+            bodyReadbackHint: '这些块已落盘。请按块 ID 核对实际正文，切勿重复追加。',
+        }),
+        ...(warnings.length && { warnings }),
+    }), [{ type: 'reloadProtyle', id: plan.scope.id }]);
+}
+
 export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
     const plan = await prepare(client, permMgr, rawArgs);
+    const verifiedHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
+    if (verifiedHash !== undefined && verifiedHash !== hashWriteState(plan.summary)) {
+        throw safetyError('state_changed', '知识批次状态在追加前变化，未执行写入。请重新预检。');
+    }
     if (!plan.ready) {
         if (plan.failed.length) {
             return { ...createJsonResult({ ...plan.summary, success: false, ids: plan.summary.existingIds,
                 error: { type: 'invalid_arguments', message: '批次预检失败，未提交新记录。' } }), isError: true };
         }
-        return createJsonResult({ ...plan.summary, success: true, ids: plan.summary.existingIds, changed: false });
+        return createJsonResult({ ...plan.summary, success: true, ids: plan.summary.existingIds, changed: false,
+            verification: rawArgs.action === 'write_atoms' ? 'body-and-attribute-readback' : 'endpoint-backlink-readback',
+        });
     }
     // 整批正文和属性由内核同一次追加操作解析，避免先写孤立正文再逐条设置属性。
-    await blocks.appendBlock(client, 'markdown', plan.pending.map(encodeItem).join('\n\n'), plan.scope.id);
+    let appendError: WriteOutcomeUnknownError | undefined;
+    try {
+        await blocks.appendBlock(client, 'markdown', plan.pending.map(encodeItem).join('\n\n'), plan.scope.id);
+    } catch (error) {
+        if (!(error instanceof WriteOutcomeUnknownError)) throw error;
+        appendError = error;
+    }
+    if (rawArgs.action === 'write_atoms') return observeAtomWrite(client, plan, appendError);
+
     let observed = plan;
-    let lastError: unknown;
-    const isRelation = rawArgs.action === 'link_knowledge';
+    let lastError: unknown = appendError;
     // 关系索引可能晚于文档树落盘数秒，不能拿即时索引空表当作写入失败。
-    const delays = isRelation ? [0, 100, 200, 400, 800, 1600, 2500] : [0, 100, 200, 400, 800];
+    const delays = [0, 100, 200, 400, 800, 1600, 2500];
     for (const delay of delays) {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
         try {
             observed = await prepare(client, permMgr, rawArgs);
             if (!observed.pending.length && observed.reuse.length === plan.reuse.length + plan.pending.length
-                && (!isRelation || !observed.failed.length)) {
+                && !observed.failed.length) {
                 return applyUiRefresh(client, createJsonResult({ ...observed.summary, success: true, changed: true,
                     ids: observed.summary.existingIds, partial: observed.failed.length > 0,
-                    verification: isRelation ? 'endpoint-backlink-readback' : 'body-and-attribute-readback',
+                    verification: 'endpoint-backlink-readback',
                 }), [{ type: 'reloadProtyle', id: plan.scope.id }]);
             }
         } catch (error) {

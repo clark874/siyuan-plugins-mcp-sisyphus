@@ -215,4 +215,6 @@ siyuan-sisyphus timeline create-node --name '项目进度结构调整前-<date>'
 siyuan-sisyphus provenance list-project-sessions --project-id '<project-id>' --validate --limit '100' --json
 ```
 
+新建工作线时，用唯一的状态列表。准备本轮要更新的字段：当前阶段、当前进展（可用当前焦点）、最近完成（可用最近完成事项）、唯一下一步、阻塞、已否决方案、关键产物。需要展示事件链接时加一条「最近事件：无」。创建时省略 custom-progress-updated-at，让首个正式推进把事件事实时间写入状态。预检失败按 diagnostics 核对缺失或冲突的锚点与允许别名；若返回 currentHead，先核对该工作线最新可读事件，避免覆盖别的代理的更新。
+
 逐项验证：进度页唯一；状态块与事件属性完整；普通事件无重复 eventId；启动核验（按工作线的投影一致性、Tier A 哈希、增量新鲜度、降级）在异常场景下能给出正确警示；知识型更新只有一个 provenance/进度事件；事件引用真实会话和原子；原子反链能返回事件；两个 query_embed 能显示相应记录；新会话能仅凭进度页、事件和原子恢复当前阶段、下一步与阻塞。报告成功、冲突、降级和未写入项，不以“工具调用成功”代替回读证据。

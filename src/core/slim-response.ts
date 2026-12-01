@@ -1,3 +1,4 @@
+import { hasExplicitSqlProjection } from '@/tools/search/sql-builder';
 import type { ToolCategory } from './config';
 import type { ToolResult } from '@/tools/internal/shared';
 import { stringifyToolJson } from '@/tools/internal/json-serialization';
@@ -5,6 +6,7 @@ import { stringifyToolJson } from '@/tools/internal/json-serialization';
 interface SlimContext {
     category: ToolCategory;
     action: string;
+    sql?: string;
 }
 
 const SUCCESS_KEEP_KEYS = new Set([
@@ -274,6 +276,10 @@ export function slimToolResult(result: ToolResult, ctx: SlimContext): ToolResult
 
     if (ctx.category === 'search' && ctx.action === 'query_sql' && isRecord(parsed) && isRecord(slimmed)
         && Array.isArray(parsed.data) && Array.isArray(slimmed.data)) {
+        if (ctx.sql && hasExplicitSqlProjection(ctx.sql)) {
+            slimmed.data = parsed.data;
+            return createTextResult(result, slimmed);
+        }
         const rows = slimmed.data;
         const omittedColumns = [...new Set(parsed.data.flatMap((row, index) => {
             const returned = rows[index];

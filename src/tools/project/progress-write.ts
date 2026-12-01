@@ -14,7 +14,10 @@ import { ensurePermissionForDocumentId, escapeSqlString } from '../internal/cont
 type Advance = ReturnType<typeof ProjectAdvanceProjectionSchema.parse>;
 type Archive = ReturnType<typeof ProjectArchiveProgressSchema.parse>;
 type Child = Awaited<ReturnType<typeof blockApi.getChildBlocks>>[number] & { markdown?: string; content?: string };
-type AttributedEvent = { id: string; time: number; stableId: string; order: string };
+type AttributedEvent = {
+    id: string; time: number; stableId: string; order: string; workstream: string;
+    sourceSession?: { provider: string; sessionId: string };
+};
 
 const BLOCK_ID = /^\d{14}-[a-z0-9]{7}$/;
 const CURSOR_ATTR = 'custom-progress-last-event-id';
@@ -83,6 +86,16 @@ function fail(message: string, code = 'invalid_arguments'): never {
 
 function projectionDiagnostic(code: string, message: string, blockIds: string[]): never {
     throw Object.assign(new Error(message), { code: 'invalid_arguments', diagnostics: [{ code, blockIds }] });
+}
+
+function projectionHead(event: AttributedEvent) {
+    return { id: event.id, eventId: event.stableId || event.id, workstream: event.workstream,
+        occurredAt: new Date(event.time).toISOString(), ...(event.sourceSession && { sourceSession: event.sourceSession }) };
+}
+
+function projectionConflict(code: string, message: string, event: AttributedEvent, details = {}): never {
+    throw Object.assign(new Error(message), { code: 'state_changed',
+        diagnostics: [{ code, currentHead: projectionHead(event), ...details }] });
 }
 
 function projectionStream(attributes: Record<string, string>, projectId: string): string | undefined {
@@ -163,7 +176,13 @@ async function readProjectionEvents(client: SiYuanClient, permMgr: PermissionMan
             fail('事件项目或工作线已变化，请重新预检。', 'state_changed');
         }
         const time = eventTime(attrs['custom-progress-occurred-at'] || attrs['custom-provenance-occurred-at'] || row.created);
-        return { id: row.id, stableId: attrs['custom-progress-event-id'] || attrs['custom-provenance-event-id'] || '', time, order: row.created };
+        const provider = attrs['custom-provenance-source-provider'];
+        const sessionId = attrs['custom-provenance-source-session'];
+        // 只返回可读事件上登记的不透明会话标识，省略本机路径和外链。
+        const sourceSession = /^[a-z0-9-]{1,32}$/iu.test(provider || '') && /^[a-z0-9._@:-]{1,256}$/iu.test(sessionId || '')
+            ? { provider, sessionId } : undefined;
+        return { id: row.id, stableId: attrs['custom-progress-event-id'] || attrs['custom-provenance-event-id'] || '',
+            time, order: row.created, workstream: attrs['custom-progress-workstream'] || '', sourceSession };
     }).sort((a, b) => b.time - a.time || b.order.localeCompare(a.order) || b.id.localeCompare(a.id));
     if (events.some(candidate => !Number.isFinite(candidate.time))) fail('事件窗口包含不可核实时间。');
     return events;
@@ -174,7 +193,9 @@ function selectProjectionEvent(events: AttributedEvent[], input: Advance): Attri
     if (targets.length !== 1 || !BLOCK_ID.test(targets[0].id)) fail('在本项目的指定事件范围内找不到唯一且可读的已登记事件。');
     const event = targets[0];
     if (event.time !== Date.parse(input.occurredAt)) fail('事实时间与已登记事件不一致。');
-    if (events[0]?.id !== event.id) fail('只允许用指定事件范围的最新事件推进投影。', 'state_changed');
+    if (events[0].id !== event.id) {
+        projectionConflict('projection_event_outdated', '只允许用指定事件范围的最新事件推进投影。请核对当前事件头后重新预检。', events[0]);
+    }
     return event;
 }
 
@@ -229,37 +250,52 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
     ]);
     const event = selectProjectionEvent(sourceEvents, input);
     if (targetEvents[0] && projection.attributes[CURSOR_ATTR] !== targetEvents[0].id) {
-        fail('目标工作线还有未处理的本线事件。请先用本线最新事件推进本线，再引用其他工作线。', 'state_changed');
+        projectionConflict('projection_target_event_pending', '目标工作线还有未处理的本线事件。请先用本线最新事件推进本线，再引用其他工作线。', targetEvents[0]);
     }
     const priorEvent = (crossWorkstream ? targetEvents : sourceEvents)
         .find(candidate => candidate.id === projection.attributes[CURSOR_ATTR]);
     const priorTime = priorEvent?.time ?? eventTime(projection.attributes[UPDATED_ATTR] || '');
-    if (Number.isFinite(priorTime) && priorTime > event.time) fail('状态投影已指向更新的事实时间，不能回退。', 'state_changed');
+    if (Number.isFinite(priorTime) && priorTime > event.time) {
+        const initializationHint = !projection.attributes[CURSOR_ATTR]
+            ? '新建状态块时请省略 custom-progress-updated-at，由首次推进写入事件事实时间。' : '';
+        projectionConflict('projection_time_regression', `状态投影已指向更新的事实时间，不能回退。${initializationHint}`,
+            targetEvents[0] ?? event, { projectionUpdatedAt: new Date(priorTime).toISOString(),
+                ...(initializationHint && { initializationHint }) });
+    }
     const items = input.cursorOnly ? [] : await childBlocks(client, projection.id);
     const edits = new Map<string, { before: string; after: string; expected: string }>();
     const fields = ['phase', 'progress', 'recentDone', 'nextStep', 'blockers', 'rejected', 'artifacts', 'recentEvents'] as const;
     const anchors: Array<{ id: string; field: string | undefined; label: RegExpMatchArray }> = [];
+    const anchorIssues: Array<{ code: string; field: typeof fields[number]; label: string; aliases: readonly string[]; blockIds: string[] }> = [];
     for (const name of input.cursorOnly ? [] : fields) {
         const field = name === 'recentEvents' ? undefined : input[name];
         if (name !== 'recentEvents' && field === undefined) continue;
-        const matches = matchField(items, projectionLabels[name]);
+        const aliases = projectionLabels[name];
+        const matches = matchField(items, aliases);
         if (name === 'recentEvents' && matches.length === 0) continue;
         if (matches.length !== 1) {
-            const label = projectionLabels[name][0];
             const code = name === 'recentEvents'
                 ? 'projection_recent_events_duplicate'
                 : (matches.length ? 'projection_field_duplicate' : 'projection_field_missing');
-            projectionDiagnostic(code, matches.length
-                ? `状态列表有多个「${label}」项，请保留唯一锚点。`
-                : `已找到状态列表，但缺少「${label}：」列表项。请先补齐该锚点。`,
-            matches.length ? matches.map(item => item.id) : [projection.id]);
+            anchorIssues.push({ code, field: name, label: aliases[0], aliases,
+                blockIds: matches.length ? matches.map(item => item.id) : [projection.id] });
+            continue;
         }
         const item = matches[0];
         const children = await childBlocks(client, item.id);
         const first = children[0];
         const label = fieldLabel(first?.markdown);
-        if (!first || !sameType(first, 'p') || !label) fail(`「${projectionLabels[name][0]}」须使用带标签的首段。`);
+        if (!first || !sameType(first, 'p') || !label || !(aliases as readonly string[]).includes(label[2].trim())) {
+            anchorIssues.push({ code: 'projection_field_invalid_paragraph', field: name, label: aliases[0], aliases, blockIds: [item.id] });
+            continue;
+        }
         anchors.push({ id: first.id, field, label });
+    }
+    if (anchorIssues.length) {
+        const issues = anchorIssues.map(({ code, label }) => `「${label}」${code.endsWith('_missing') ? '缺失'
+            : code.endsWith('_duplicate') ? '重复' : '首段标签不匹配'}`);
+        throw Object.assign(new Error(`状态列表锚点需修正：${issues.join('、')}。请按 diagnostics 中的别名修正后重新预检。`),
+            { code: 'invalid_arguments', diagnostics: anchorIssues });
     }
     const doms = anchors.length ? await blockApi.getBlockDOMs(client, anchors.map(item => item.id)) : {};
     for (const { id, field, label } of anchors) {
@@ -301,7 +337,9 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
 }
 
 function projectionHash(input: Advance, plan: Awaited<ReturnType<typeof projectionPlan>>): string {
-    return hashWriteState({ projectId: input.projectId, pageId: plan.scope.pageId, hubId: plan.scope.hubId, projection: plan.projection, event: plan.event,
+    const { id, time, stableId, order } = plan.event;
+    return hashWriteState({ projectId: input.projectId, pageId: plan.scope.pageId, hubId: plan.scope.hubId, projection: plan.projection,
+        event: { id, time, stableId, order },
         sourceWorkstream: plan.sourceWorkstream, patch: plan.patch,
         children: [...plan.edits].map(([id, edit]) => [
             id,
@@ -318,7 +356,7 @@ export async function readProjectProjectionWriteState(client: SiYuanClient, perm
         hash: projectionHash(input, plan),
         targetIds: [plan.scope.pageId, plan.projection.id, plan.event.id, ...plan.edits.keys()],
         summary: { projectId: input.projectId, workstream: input.workstream, projectionId: plan.projection.id,
-            eventBlockId: plan.event.id, changedBlockIds: plan.changedIds,
+            eventBlockId: plan.event.id, currentHead: projectionHead(plan.event), changedBlockIds: plan.changedIds,
             cursorAction: plan.cursorAction, willAdvanceCursor: plan.cursorAction === 'advanced',
             recentEventDisplay: plan.recentEventDisplay,
             ...(plan.crossWorkstream && { sourceWorkstream: plan.sourceWorkstream }) },
@@ -327,7 +365,9 @@ export async function readProjectProjectionWriteState(client: SiYuanClient, perm
 
 export async function advanceProjectProjection(client: SiYuanClient, permMgr: PermissionManager, input: Advance, verifiedHash?: string) {
     const plan = await projectionPlan(client, permMgr, input);
-    if (verifiedHash && verifiedHash !== projectionHash(input, plan)) fail('投影在预检后变化，未执行写入。', 'state_changed');
+    if (verifiedHash && verifiedHash !== projectionHash(input, plan)) {
+        projectionConflict('projection_changed', '投影在预检后变化，未执行写入。请核对当前事件头后重新预检。', plan.event);
+    }
     const result = { pageId: plan.scope.pageId, projectionId: plan.projection.id, eventBlockId: plan.event.id, workstream: input.workstream,
         cursorAction: plan.cursorAction, recentEventDisplay: plan.recentEventDisplay,
         ...(plan.crossWorkstream && { sourceWorkstream: plan.sourceWorkstream }) };

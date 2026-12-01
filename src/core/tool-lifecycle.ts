@@ -39,7 +39,11 @@ function filterUiRefreshMetadata(result: ToolResult, includeUiRefreshMetadata: b
 /** 执行一次工具调用，并仅保留响应压缩与界面刷新元数据过滤。 */
 export async function runToolCall(ctx: ToolCallContext, handler: () => Promise<ToolResult>): Promise<ToolResult> {
     const result = await handler();
-    if (ctx.slimResponses) return slimToolResult(result, { category: ctx.category, action: ctx.action });
+    if (ctx.slimResponses) {
+        const sqlAlias = ctx.args?.sql;
+        const stmt = typeof sqlAlias === 'string' && sqlAlias.trim() ? sqlAlias : ctx.args?.stmt;
+        return slimToolResult(result, { category: ctx.category, action: ctx.action, sql: typeof stmt === 'string' ? stmt : undefined });
+    }
     if (ctx.slimResponses === undefined) return filterUiRefreshMetadata(result, ctx.includeUiRefreshMetadata);
     return result;
 }

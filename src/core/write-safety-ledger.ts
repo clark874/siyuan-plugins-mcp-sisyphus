@@ -204,7 +204,7 @@ export function safetyError(code: string, message: string): Error & { code: stri
 function assertFreshUuidV7(requestId: string): void {
     const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(requestId);
     if (!match) {
-        throw safetyError('invalid_request_id', 'requestId 须为完整 UUIDv7（8-4-4-4-12）。请重新预检，并原样回传 issuedRequestId，包括所有前导零。本次未执行写入。');
+        throw safetyError('invalid_request_id', 'requestId 须为完整 UUIDv7（8-4-4-4-12）。请使用标准 UUIDv7 生成器，或从预检原样回传 issuedRequestId，包括所有前导零。本次未执行写入。');
     }
     const timestamp = Number.parseInt(`${match[1]}${match[2]}`, 16);
     const age = Date.now() - timestamp;
@@ -215,7 +215,7 @@ function assertFreshUuidV7(requestId: string): void {
 
 /**
  * 由服务端签发严格写入使用的新鲜 UUIDv7。
- * 调用方只需回传该值，不应自行实现 UUIDv7 的时间戳和变体位布局。
+ * 宿主可使用标准 UUIDv7 生成器；没有对应能力时可回传本函数签发的编号。
  */
 export function createFreshUuidV7(now = Date.now()): string {
     const bytes = randomBytes(16);

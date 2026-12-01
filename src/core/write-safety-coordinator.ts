@@ -130,7 +130,9 @@ export class WriteSafetyCoordinator {
             if (!requestId) {
                 return writeSafetyFailure(
                     'precondition_required',
-                    'requestId is required for every strict write. Reuse the issuedRequestId below, or run validateOnly=true and reuse the issuedRequestId returned by that preflight.',
+                    policy.precondition === 'none'
+                        ? '此动作可直接提交客户端生成的新鲜 UUIDv7。请在首次调用前保存编号；若宿主无法生成，可用返回的 issuedRequestId 提交。'
+                        : '此动作需要 validateOnly=true 签发的预检凭据与 requestId，请先预检。',
                     { issuedRequestId: createFreshUuidV7() },
                 );
             }
@@ -221,6 +223,7 @@ export class WriteSafetyCoordinator {
                     expectedHash: expected,
                     currentHash: leaseStateHash,
                     revalidateRequired: true,
+                    ...(before.summary.currentHead ? { diagnostics: [{ code: 'projection_state_changed', currentHead: before.summary.currentHead }] } : {}),
                 });
             }
         } else if (validateOnly) {
@@ -269,7 +272,7 @@ export class WriteSafetyCoordinator {
                 requestIdRequired: true,
                 issuedRequestId: createFreshUuidV7(),
                 ...await diagnostics(),
-                nextStep: 'This additive action has no state precondition and issues no hash credential. Submit the exact mutation once with validateOnly omitted and the issuedRequestId returned here; do not add an expected hash field.',
+                nextStep: '追加类动作无哈希凭据，首次可直接提交自行生成并保存的新鲜 UUIDv7。已做本次预检可用 issuedRequestId 执行一次，无需填写 expectedHash。',
             });
         }
 
@@ -324,9 +327,10 @@ export class WriteSafetyCoordinator {
             }
         }
         const recovery = autoCheckpoint ? { autoCheckpoint } : {};
+        const isKnowledgeWrite = category === 'fs' && (action === 'write_atoms' || action === 'link_knowledge');
         const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress')
             || category === 'file' && (action === 'scan_project_manifest' || action === 'register_project_source')
-            || category === 'block' && (action === 'replace' || action === 'patch_table');
+            || category === 'block' && (action === 'replace' || action === 'patch_table') || isKnowledgeWrite;
         const safeArgs = stripSafetyFields(args);
         const executionArgs = verifiesExecutionPlan && before
             ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash,
@@ -373,13 +377,20 @@ export class WriteSafetyCoordinator {
                     ...recovery,
                 });
             }
-            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, new Error('handler returned an error after execution began'), recovery);
+            const observation = isKnowledgeWrite ? parseResultObject(result) : null;
+            const writeExecuted = observation?.writeExecuted === true ? true : null;
+            await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds,
+                new Error('handler returned an error after execution began'), recovery, observation ? {
+                    writeExecuted,
+                    ...Object.fromEntries(['ids', 'unconfirmedIds', 'bodyUnverifiedIds', 'appendAcknowledged']
+                        .filter(key => observation[key] !== undefined).map(key => [key, observation[key]])),
+                } : {});
             if (activeLease) this.preflightLeases.consume(activeLease);
             return addSafetyMetadata(result, {
                 requestId,
                 writeSafetyMode: 'strict',
                 writeAttempted: true,
-                writeExecuted: false,
+                writeExecuted,
                 replayed: false,
                 transactionState: 'unknown',
                 ...recovery,
@@ -389,6 +400,10 @@ export class WriteSafetyCoordinator {
 
         let after: StateProbe | undefined;
         const payload = parseResultObject(result);
+        const knowledgeReceipt = isKnowledgeWrite && payload?.success === true && Array.isArray(payload.ids)
+            && ['body-and-attribute-readback', 'identity-and-attribute-readback', 'endpoint-backlink-readback'].includes(String(payload.verification))
+            ? { ids: payload.ids, verification: payload.verification,
+                ...(Array.isArray(payload.bodyUnverifiedIds) && { bodyUnverifiedIds: payload.bodyUnverifiedIds }) } : undefined;
         const checksFsAddress = category === 'fs' && (action === 'rm' || action === 'mv') && payload?.virtual !== true;
         const documentRecoveryPoint = category === 'timeline' && action === 'create_node' && args.scope === 'document';
         const timelineReceipt = documentRecoveryPoint && payload ? {
@@ -401,6 +416,10 @@ export class WriteSafetyCoordinator {
             if (checksFsAddress) {
                 const target = (result as ToolResult & { [FS_MOVE_TARGET]?: FsMoveVerificationTarget })[FS_MOVE_TARGET];
                 after = await probeFsAddressAfterWrite(client, action, payload, target, before);
+            } else if (knowledgeReceipt) {
+                // 知识写入处理器已按稳定块身份回读，不能重新运行含全文等价检查的写前计划。
+                after = { hash: payload?.changed === false && before ? before.hash : hashWriteState(knowledgeReceipt),
+                    targetIds: [String(payload?.documentId ?? targetIds[0]), ...knowledgeReceipt.ids], summary: {} };
             } else if (timelineReceipt) {
                 // 处理器已按文档回读原生属性，避免整个仓库标签或全文二次扫描。
                 after = { hash: hashWriteState(timelineReceipt), targetIds, summary: {} };
@@ -451,6 +470,7 @@ export class WriteSafetyCoordinator {
             writeExecuted: true,
             replayed: false,
             transactionState: timelineReceipt?.partialFailure ? 'partial'
+                : knowledgeReceipt && payload?.partial === true ? 'partial'
                 : before && after.hash === before.hash ? 'no_change' : 'committed',
             previousHash: before?.hash,
             resultHash: after.hash,
@@ -467,15 +487,15 @@ export class WriteSafetyCoordinator {
                 state: 'committed',
                 result: category === 'document' && action === 'duplicate'
                     ? { ...safetyResult, copyId: after.targetIds.find(id => id !== args.id) }
-                    : { ...safetyResult, ...timelineReceipt },
+                    : { ...safetyResult, ...timelineReceipt, ...knowledgeReceipt },
             });
         } catch (error) {
             if (activeLease) this.preflightLeases.consume(activeLease);
-            return writeSafetyFailureAfterAttempt('outcome_unknown', 'The write was observed, but its idempotency record could not be committed. Do not retry automatically.', {
-                requestId,
-                resultHash: after.hash,
-                ...recovery,
-            });
+            const unsuccessfulLedgerCommit = writeSafetyFailureAfterAttempt('outcome_unknown',
+                '写入已回读，但幂等账本未能关账。请先核对原回执，勿重新提交。', { requestId, resultHash: after.hash, ...recovery });
+            if (!knowledgeReceipt) return unsuccessfulLedgerCommit;
+            return jsonResult({ ...parseResultObject(unsuccessfulLedgerCommit), ...knowledgeReceipt,
+                writeExecuted: payload?.changed === true, ledgerState: 'commit_unconfirmed' }, true);
         }
         if (activeLease) this.preflightLeases.consume(activeLease);
         return addSafetyMetadata(result, safetyResult);
@@ -489,6 +509,7 @@ export class WriteSafetyCoordinator {
         targetIds: string[],
         error: unknown,
         recovery: { autoCheckpoint?: AutoCheckpointReceipt },
+        observation: Record<string, unknown> = {},
     ): Promise<void> {
         try {
             await this.ledger.record({
@@ -501,6 +522,7 @@ export class WriteSafetyCoordinator {
                 result: {
                     error: error instanceof WriteOutcomeUnknownError ? error.code : 'outcome_unknown',
                     ...recovery,
+                    ...observation,
                 },
             });
         } catch {
@@ -1205,11 +1227,17 @@ function replayLedgerEntry(entry: WriteLedgerEntry): ToolResult {
             requestId: entry.requestId, revalidateRequired: true, ...recovery,
         });
     }
-    return writeSafetyFailure('outcome_unknown', `requestId ${entry.requestId} is in ${entry.state} state. 该编号已登记；先回读目标，确需补写时重新预检并使用新签发的 requestId，禁止盲目重试。`, {
+    const unknown = writeSafetyFailure('outcome_unknown', `requestId ${entry.requestId} is in ${entry.state} state. 该编号已登记；先回读目标，确需补写时重新预检并使用新签发的 requestId，禁止盲目重试。`, {
         requestId: entry.requestId,
         ledgerState: entry.state,
         ...recovery,
     });
+    const observation = entry.result;
+    return jsonResult({ ...parseResultObject(unknown), replayed: true,
+        ...(observation?.writeExecuted === true && { writeExecuted: true }),
+        ...Object.fromEntries(['ids', 'unconfirmedIds', 'bodyUnverifiedIds', 'appendAcknowledged']
+            .filter(key => observation?.[key] !== undefined).map(key => [key, observation![key]])),
+    }, true);
 }
 
 function addSafetyMetadata(result: ToolResult, safety: Record<string, unknown>): ToolResult {
@@ -1269,7 +1297,7 @@ function writeSafetyFailure(code: string, message: string, details: Record<strin
         success: false,
         writeSafetyMode: 'strict',
         writeAttempted: false,
-        writeExecuted: false,
+        writeExecuted: code === 'outcome_unknown' || code === 'readback_mismatch' ? null : false,
         transactionState: code === 'outcome_unknown' || code === 'readback_mismatch' ? 'unknown' : 'rejected',
         ...(autoCheckpoint ? { autoCheckpoint } : {}),
         error: { type: writeSafetyErrorType(code), code, message, ...errorDetails },
@@ -1286,7 +1314,7 @@ function writeSafetyFailureAfterAttempt(
         success: false,
         writeSafetyMode: 'strict',
         writeAttempted: true,
-        writeExecuted: false,
+        writeExecuted: null,
         transactionState: 'unknown',
         ...(autoCheckpoint ? { autoCheckpoint } : {}),
         error: { type: writeSafetyErrorType(code), code, message, hint: '此 requestId 已登记，不能用于修改后的请求。先回读目标确认实际结果；确需补写时重新预检，使用新签发的 requestId，禁止盲目重试。', ...errorDetails },

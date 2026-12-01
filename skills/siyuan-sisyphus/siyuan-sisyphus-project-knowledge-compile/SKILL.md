@@ -145,7 +145,7 @@ siyuan-sisyphus fs link-knowledge --path '/工作日志/<项目>/<知识文档>'
 siyuan-sisyphus timeline create-node --name '项目知识编译前恢复点-<date>' --scope 'document' --document-id '<document-id>' --json
 ```
 
-只做稳定块 ID 下的追加、插入、单块更新与属性设置；禁止整篇覆写含 name、alias、custom-*、引用、AV 或 query_embed 的文档。严格写入模式下，按实时 action schema 区分 guarded 与 request-id-only 协议；追加类写入只执行一次，失败后先按返回的稳定 ID 或正文标识查找孤儿块，不得盲目重试。
+只做稳定块 ID 下的追加、插入、单块更新与属性设置；禁止整篇覆写含 name、alias、custom-*、引用、AV 或 query_embed 的文档。严格写入模式下，按实时 action schema 区分 guarded 与 request-id-only 协议；追加类写入可在首次调用前生成并保留标准 UUIDv7，直接提交一次。宿主无生成能力时再预检领编号。结果未明先按稳定 ID 回读；原子回执的 bodyUnverifiedIds 为已落盘、待核正文的块，切勿重复追加。
 
 跨文档、编目与关系的写入，在同一批次账本的 pending.operations 先登记待核操作，避免文档先保存、目录或关系仍缺失时误关账。每项填写固定 key、kind 和 state=pending。document 另填 sourceKey 与完整思源文档路径 path，catalog 填 sourceKey，relation 填 fromId、toId 和 relationKind。检查回执及真实目标后，记录 targetId 与 state=verified。已提交的操作与目标保持不变。快照显示待核项的键和类别，按中枢账本定位并只补缺项。关账会重新核验已登记操作。
 

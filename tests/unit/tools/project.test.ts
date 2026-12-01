@@ -43,6 +43,7 @@ describe('project tool', () => {
             [state]: { ...projectAttr('project-state'), [version]: '0.23.1' },
             [event]: { ...projectAttr('event'), 'custom-progress-occurred-at': input.occurredAt },
         };
+        const eventRows = [{ id: event, box: 'nb', created: '20261201100000' }];
         let dom = '<div><div contenteditable="true">最近事件：无</div></div>';
         let stateType = 'l';
         const request = vi.fn(async (endpoint: string, body) => {
@@ -50,7 +51,7 @@ describe('project tool', () => {
                 const sql: string = body.stmt;
                 if (sql.includes("'project-progress-page'")) return [{ id: page }];
                 if (sql.includes("'project-profile'")) return [{ id: profile, root_id: page }];
-                if (sql.includes('b.created')) return [{ id: event, box: 'nb', created: '20261201100000' }];
+                if (sql.includes('b.created')) return eventRows;
                 const id = sql.includes(hub) ? hub : page;
                 return [{ id, root_id: id, box: 'nb', path: `/${id}.sy` }];
             }
@@ -71,6 +72,21 @@ describe('project tool', () => {
             readFile: async () => JSON.stringify({ schemaVersion: 1, projects: [{ projectId: input.projectId, hubBlockId: hub, bindings: {} }] }),
         });
         const permissions = createMockPermissionManager();
+        await expect(readProjectProjectionWriteState(client, permissions, { ...input, progress: '更新', recentDone: '已完成' }))
+            .rejects.toMatchObject({ code: 'invalid_arguments', diagnostics: [
+                { code: 'projection_field_missing', field: 'progress', label: '当前进展', aliases: expect.arrayContaining(['当前进度']), blockIds: [state] },
+                { code: 'projection_field_missing', field: 'recentDone', label: '最近完成', aliases: ['最近完成', '最近完成事项'], blockIds: [state] },
+            ] });
+        const latest = '20261201110000-event01';
+        attrs[latest] = { ...projectAttr('event'), 'custom-progress-event-id': 'latest', 'custom-progress-workstream': 'validation',
+            'custom-progress-occurred-at': '2026-12-01T11:00:00Z', 'custom-provenance-source-provider': 'codex',
+            'custom-provenance-source-session': 'session-latest' };
+        eventRows.push({ id: latest, box: 'nb', created: '20261201110000' });
+        await expect(readProjectProjectionWriteState(client, permissions, input)).rejects.toMatchObject({ code: 'state_changed', diagnostics: [{
+            code: 'projection_event_outdated', currentHead: { id: latest, eventId: 'latest', workstream: 'validation',
+                occurredAt: '2026-12-01T11:00:00.000Z', sourceSession: { provider: 'codex', sessionId: 'session-latest' } },
+        }] });
+        eventRows.pop();
         const preflight = await readProjectProjectionWriteState(client, permissions, input);
         expect(preflight.targetIds).not.toContain(profile);
         attrs[profile][version] = '0.23.2';

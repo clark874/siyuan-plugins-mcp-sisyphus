@@ -210,6 +210,26 @@ export function assertReadOnlySql(stmt: string): void {
     throw new Error(READ_ONLY_SQL_ERROR);
 }
 
+/** 自定义列名属于 SQL 的输出契约；通配投影继续使用精简响应。 */
+export function hasExplicitSqlProjection(stmt: string): boolean {
+    let depth = 0;
+    let outer = '';
+    const masked = maskSqlLiteralsAndComments(stmt).replace(/\[[^\]]*\]/gu, name => ' '.repeat(name.length));
+    for (const ch of masked) {
+        if (ch === '(') {
+            if (depth === 0) outer += '(';
+            depth++;
+        } else if (ch === ')') {
+            if (--depth === 0) outer += ')';
+        } else if (depth === 0) {
+            outer += ch;
+        }
+    }
+    const projections = [...outer.matchAll(/\bSELECT\s+([\s\S]*?)(?=\b(?:FROM|WHERE|UNION|INTERSECT|EXCEPT|GROUP|ORDER|LIMIT)\b|;|$)/giu)];
+    return projections.length > 0 && projections.every(([, projection]) =>
+        !/(?:^|,)\s*(?:(?:DISTINCT|ALL)\s+)?(?:[\w$]*\s*\.\s*)*\*\s*(?=,|$)/iu.test(projection));
+}
+
 async function getBlockLabel(client: SiYuanClient, id: string): Promise<string | undefined> {
     const rows = await searchApi.querySQL(
         client,

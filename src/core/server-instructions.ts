@@ -228,7 +228,7 @@ CORRECT: document(action=”rename”, notebook=”...”, path=”/202403181122
 
 ${dangerousActionsList}
 
-Resolve the precise target and operate within the user’s authorized scope. Follow the action-specific permissions and preflight contract. Protected destructive writes create an automatic recovery point in strict mode. Project-source access is limited to the locally configured root allowlist. Prefer controlled UTF-8 text reads over disclosing local paths.
+Resolve the precise target and operate within the user’s authorized scope. Follow the action-specific permissions and preflight contract. Protected destructive writes create an automatic recovery point in strict mode. Project-source access uses built-in local path restrictions. For request-id-only actions a client can generate and retain a fresh UUIDv7 before executing once, without a preflight. Prefer controlled UTF-8 text reads over disclosing local paths.
 
 ## Block insertion semantics
 

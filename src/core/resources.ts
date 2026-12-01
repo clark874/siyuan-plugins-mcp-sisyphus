@@ -240,9 +240,9 @@ function renderWriteSafety(): string {
         '',
         '## Request-id-only additive mutation',
         '',
-        'Actions whose schema has no expected-hash field, such as create or append actions, do not issue a lease. A capable client may execute once with its own fresh UUIDv7. Otherwise call `validateOnly=true`, then execute once with the returned `issuedRequestId`; this preflight issues no hash credential and is not a failure.',
+        'Actions whose schema has no expected-hash field, such as create or append actions, do not issue a lease. A capable client may generate and keep its own fresh UUIDv7 before the first call and execute in one call. Recent Node.js versions provide crypto.randomUUIDv7(); do not use randomUUID(), which generates v4. Otherwise call `validateOnly=true`, then execute once with the returned `issuedRequestId`; this preflight issues no hash credential and is not a failure.',
         '',
-        'For guarded mutations, preflight and execution business arguments must remain byte-for-byte equivalent. Do not automatically replay any failed mutation with a new request ID.',
+        'For guarded mutations, preflight and execution business arguments must remain byte-for-byte equivalent. For an unknown write outcome, writeExecuted=null means execution has not been established. Re-read the target before any retry. For atom batches use the original batchId, planned block IDs and return receipt; bodyUnverifiedIds identifies written blocks that require a content check.',
     ].join('\n');
 }
 

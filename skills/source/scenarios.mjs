@@ -482,7 +482,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target and 
 
 {{call snapshot}}
 
-只做稳定块 ID 下的追加、插入、单块更新与属性设置；禁止整篇覆写含 name、alias、custom-*、引用、AV 或 query_embed 的文档。严格写入模式下，按实时 action schema 区分 guarded 与 request-id-only 协议；追加类写入只执行一次，失败后先按返回的稳定 ID 或正文标识查找孤儿块，不得盲目重试。
+只做稳定块 ID 下的追加、插入、单块更新与属性设置；禁止整篇覆写含 name、alias、custom-*、引用、AV 或 query_embed 的文档。严格写入模式下，按实时 action schema 区分 guarded 与 request-id-only 协议；追加类写入可在首次调用前生成并保留标准 UUIDv7，直接提交一次。宿主无生成能力时再预检领编号。结果未明先按稳定 ID 回读；原子回执的 bodyUnverifiedIds 为已落盘、待核正文的块，切勿重复追加。
 
 跨文档、编目与关系的写入，在同一批次账本的 pending.operations 先登记待核操作，避免文档先保存、目录或关系仍缺失时误关账。每项填写固定 key、kind 和 state=pending。document 另填 sourceKey 与完整思源文档路径 path，catalog 填 sourceKey，relation 填 fromId、toId 和 relationKind。检查回执及真实目标后，记录 targetId 与 state=verified。已提交的操作与目标保持不变。快照显示待核项的键和类别，按中枢账本定位并只补缺项。关账会重新核验已登记操作。
 
@@ -725,6 +725,8 @@ Before rename, move, delete, or broad replacement, resolve the exact target and 
 \`启动\`、\`交接\`和\`收尾\`都必须实时读取会话列表。显式要求“验收”“复查”或“审计”时，在常规全景之外补充数据完整性诊断：
 
 {{call listSessions}}
+
+新建工作线时，用唯一的状态列表。准备本轮要更新的字段：当前阶段、当前进展（可用当前焦点）、最近完成（可用最近完成事项）、唯一下一步、阻塞、已否决方案、关键产物。需要展示事件链接时加一条「最近事件：无」。创建时省略 custom-progress-updated-at，让首个正式推进把事件事实时间写入状态。预检失败按 diagnostics 核对缺失或冲突的锚点与允许别名；若返回 currentHead，先核对该工作线最新可读事件，避免覆盖别的代理的更新。
 
 逐项验证：进度页唯一；状态块与事件属性完整；普通事件无重复 eventId；启动核验（按工作线的投影一致性、Tier A 哈希、增量新鲜度、降级）在异常场景下能给出正确警示；知识型更新只有一个 provenance/进度事件；事件引用真实会话和原子；原子反链能返回事件；两个 query_embed 能显示相应记录；新会话能仅凭进度页、事件和原子恢复当前阶段、下一步与阻塞。报告成功、冲突、降级和未写入项，不以“工具调用成功”代替回读证据。
 `,

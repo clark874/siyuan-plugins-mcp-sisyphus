@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { SiYuanClient } from '../../../src/api/client';
+import { WriteOutcomeUnknownError, type SiYuanClient } from '../../../src/api/client';
 import type { PermissionManager } from '../../../src/core/permissions';
+import { VERIFIED_WRITE_STATE_HASH } from '../../../src/core/write-safety-hash';
 import { handleKnowledgeFsWrite, readKnowledgeFsWriteState } from '../../../src/tools/fs/knowledge-write';
 
 const DOC = '20261121123000-aaac123';
@@ -87,8 +88,10 @@ describe('知识原子批量追加', () => {
             atoms: [{ ...atom('first'), itemKey: 'a' }, { ...atom('second'), itemKey: 'b' }] };
         const before = await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs);
         expect(before.summary.plannedIds).toHaveLength(2);
+        await expect(handleKnowledgeFsWrite({ ...env, rawArgs: { ...rawArgs, [VERIFIED_WRITE_STATE_HASH]: 'stale' } }))
+            .rejects.toMatchObject({ code: 'state_changed' });
         expect(env.write).not.toHaveBeenCalled();
-        const first = payload(await handleKnowledgeFsWrite({ ...env, rawArgs }));
+        const first = payload(await handleKnowledgeFsWrite({ ...env, rawArgs: { ...rawArgs, [VERIFIED_WRITE_STATE_HASH]: before.hash } }));
         expect(first.ids).toEqual(before.summary.plannedIds);
         expect(first.rolledBack).toBe(false);
         expect(env.write).toHaveBeenCalledTimes(1);
@@ -111,6 +114,25 @@ describe('知识原子批量追加', () => {
         });
         expect((await handleKnowledgeFsWrite({ ...env, rawArgs: mutated })).isError).toBe(true);
         expect(env.write).toHaveBeenCalledTimes(2);
+    });
+
+    it('追加回执丢失时按批次标记和属性确认落盘，未核实正文单独报告', async () => {
+        const env = fixture();
+        const write = env.write.getMockImplementation()!;
+        env.write.mockImplementationOnce(async (endpoint, args) => {
+            await write(endpoint, args);
+            const [first] = env.children.values();
+            first.markdown += '\u200b';
+            throw new WriteOutcomeUnknownError(APPEND, '连接中断');
+        });
+        const rawArgs = { action: 'write_atoms', path: PATH, batchId: '落盘', atoms: [atom('first'), atom('second')] };
+        const { summary } = await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs);
+        const result = payload(await handleKnowledgeFsWrite({ ...env, rawArgs }));
+        expect(result).toMatchObject({
+            success: true, changed: true, ready: false, plannedIds: [], failed: [], ids: summary.plannedIds,
+            verification: 'identity-and-attribute-readback', bodyUnverifiedIds: [summary.plannedIds[0]],
+        });
+        expect(env.write).toHaveBeenCalledTimes(1);
     });
 
     it('拒绝读取不可写目标的子块，atomic 遇到非段落不写入，bestEffort 明确报告跳过项', async () => {
