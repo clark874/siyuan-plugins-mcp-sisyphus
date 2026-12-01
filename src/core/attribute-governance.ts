@@ -1,5 +1,6 @@
 import type { SiYuanClient } from '../api/client';
 import * as blockApi from '../api/block';
+import { resolveDocumentContextById } from '../tools/internal/context';
 import type { PermissionManager } from './permissions';
 import { validateKnowledgeRelationMutation } from './knowledge-relations';
 import { EVIDENCE_DIGESTS_ATTRIBUTE } from './knowledge-write-contract';
@@ -17,6 +18,8 @@ const ALLOWED_VERIFICATION_TRANSITIONS: Record<string, Set<string>> = {
     'evidence-verified': new Set(['evidence-verified', 'deprecated']),
     deprecated: new Set(['deprecated']),
 };
+
+const MANAGED_DOCUMENT_KB_TYPES = new Set(['hub', 'project-hub', 'navigation', 'project-root']);
 
 export async function findReadableNameClaimCollisions(
     client: SiYuanClient,
@@ -72,22 +75,31 @@ export async function validateBlockAttributeMutation(
         }
     }
 
-    if (Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-status')) {
-        const before = current['custom-verification-status'] || '';
-        const after = attrs['custom-verification-status'];
-        if (!ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after)) {
-            throw new Error(`非法知识验证状态迁移：${before || 'unset'} -> ${after || 'unset'}。`);
+    const touchesStatus = Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-status');
+    const before = current['custom-verification-status'] || '';
+    const after = next['custom-verification-status'];
+    const managed = after === 'managed';
+    if (touchesStatus && !(managed ? before === '' || before === 'managed' : ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
+        throw new Error(`非法知识验证状态迁移：${before || 'unset'} -> ${after || 'unset'}。`);
+    }
+    const touchesVerification = touchesStatus || Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-evidence');
+    const touchesAtomMetadata = touchesVerification || Object.prototype.hasOwnProperty.call(attrs, 'custom-atom-type');
+    if (managed && (touchesAtomMetadata || Object.prototype.hasOwnProperty.call(attrs, 'custom-kb-type'))) {
+        const atomType = next['custom-atom-type'];
+        if (atomType && atomType !== 'summary') {
+            throw new Error('中枢状态 managed 只兼容 summary 分类；其他原子类型须使用合法的 custom-verification-status。');
+        }
+        if (!MANAGED_DOCUMENT_KB_TYPES.has(next['custom-kb-type']) || (await resolveDocumentContextById(client, id)).documentId !== id) {
+            throw new Error('managed 仅适用于文档根块，且 custom-kb-type 须为 hub、project-hub、project-root 或 navigation。');
+        }
+        if (attrs['custom-verification-evidence']?.trim()) {
+            throw new Error('managed 表示持续维护的中枢或入口，不能提交 custom-verification-evidence 作为核验声明。');
         }
     }
-    const touchesVerification = ['custom-verification-status', 'custom-verification-evidence']
-        .some((name) => Object.prototype.hasOwnProperty.call(attrs, name));
-    if (touchesVerification
-        && ['execution-verified', 'evidence-verified'].includes(next['custom-verification-status'])
-        && !next['custom-verification-evidence']?.trim()) {
+    if (touchesVerification && ['execution-verified', 'evidence-verified'].includes(after) && !next['custom-verification-evidence']?.trim()) {
         throw new Error('强验证状态必须具有非空 custom-verification-evidence；请先提供真实验证证据入口，不能清空现有证据。');
     }
-    const touchesAtomMetadata = touchesVerification || Object.prototype.hasOwnProperty.call(attrs, 'custom-atom-type');
-    if (touchesAtomMetadata && next['custom-atom-type'] && !ALLOWED_VERIFICATION_TRANSITIONS[next['custom-verification-status']]) {
+    if (!managed && touchesAtomMetadata && next['custom-atom-type'] && !ALLOWED_VERIFICATION_TRANSITIONS[after]) {
         throw new Error('设置 custom-atom-type 时，目标块必须同时具有合法的 custom-verification-status。');
     }
     if (attrs['custom-progress-kind'] === 'knowledge') {

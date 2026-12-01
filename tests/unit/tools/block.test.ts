@@ -81,11 +81,12 @@ describe('block tool', () => {
     it('enforces knowledge metadata transitions through set_attrs', async () => {
         let attrs: Record<string, string> = { 'custom-verification-status': 'source-checked' };
         let duplicateName = false;
+        let documentRoot = false;
         const client = createMockClient({
             request: vi.fn(async (endpoint: string, body?: Record<string, any>) => {
                 if (endpoint === '/api/query/sql') {
                     if (String(body?.stmt || '').includes("COALESCE(name, '')")) return duplicateName ? [{ id: 'other', box: 'nb-1', name: 'same-name' }] : [];
-                    return [{ id: 'block-1', root_id: 'doc-1', box: 'nb-1', path: '/doc-1.sy', hpath: '/Doc 1', content: 'Atom', type: 'p' }];
+                    return [{ id: 'block-1', root_id: documentRoot ? 'block-1' : 'doc-1', box: 'nb-1', path: '/doc-1.sy', hpath: '/Doc 1', content: 'Atom', type: documentRoot ? 'd' : 'p' }];
                 }
                 if (endpoint === '/api/attr/getBlockAttrs') return attrs;
                 if (endpoint === '/api/transactions') {
@@ -116,6 +117,22 @@ describe('block tool', () => {
         expect(historical.verification).toMatchObject({ status: 'verified' });
         expect(attrs['custom-verification-status']).toBe('execution-verified');
         expect(attrs).not.toHaveProperty('custom-verification-evidence');
+
+        const hubPatch = { 'custom-kb-type': 'project-hub', 'custom-verification-status': 'managed' };
+        const setHub = async () => parseResult(await callBlockTool(client, {
+            action: 'set_attrs', id: 'block-1', attrs: hubPatch,
+        }, buildDefaultToolConfig().block, permMgr as never));
+        attrs = {};
+        expect((await setHub()).error.message).toContain('文档根块');
+        expect(attrs).toEqual({});
+        documentRoot = true;
+        expect((await setHub()).verification).toMatchObject({ status: 'verified' });
+        expect(attrs).toMatchObject(hubPatch);
+        expect((await setHub()).success).toBe(true);
+        attrs = { 'custom-atom-type': 'evidence', 'custom-verification-status': 'evidence-verified' };
+        expect((await setHub()).error.message).toContain('evidence-verified -> managed');
+        expect(attrs['custom-verification-status']).toBe('evidence-verified');
+        documentRoot = false;
 
         attrs = { 'custom-atom-type': 'summary', 'custom-verification-status': 'managed' };
         const legacyHub = parseResult(await callBlockTool(client, {

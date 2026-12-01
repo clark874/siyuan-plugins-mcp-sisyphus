@@ -79,6 +79,16 @@ function fail(message: string, code = 'invalid_arguments'): never {
     throw Object.assign(new Error(message), { code });
 }
 
+function projectionDiagnostic(code: string, message: string, blockIds: string[]): never {
+    throw Object.assign(new Error(message), { code: 'invalid_arguments', diagnostics: [{ code, blockIds }] });
+}
+
+function projectionStream(attributes: Record<string, string>, projectId: string): string | undefined {
+    if (attributes['custom-progress-project-id'] !== projectId) return;
+    const role = attributes['custom-progress-role'];
+    return role === 'project-state' ? 'project' : role === 'workstream-state' ? attributes['custom-progress-workstream'] : undefined;
+}
+
 function quote(value: string): string {
     return `'${escapeSqlString(value)}'`;
 }
@@ -117,9 +127,7 @@ async function readProgressScope(client: SiYuanClient, permMgr: PermissionManage
     }
     const projections = lists.flatMap(list => {
         const attributes = attrs[list.id] || {};
-        if (attributes['custom-progress-project-id'] !== projectId) return [];
-        const role = attributes['custom-progress-role'];
-        const stream = role === 'project-state' ? 'project' : role === 'workstream-state' ? attributes['custom-progress-workstream'] : '';
+        const stream = projectionStream(attributes, projectId);
         return stream ? [{ id: list.id, stream, attributes }] : [];
     });
     const stageLedgerLists = lists.filter(({ id }) => attrs[id]?.['custom-progress-project-id'] === projectId
@@ -175,7 +183,22 @@ async function spinInline(client: SiYuanClient, dom: string, markdown: string): 
 async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, input: Advance) {
     const scope = await readProgressScope(client, permMgr, input.projectId);
     const selected = scope.projections.filter(item => item.stream === input.workstream);
-    if (selected.length !== 1) fail('同一工作线须有且只有一个带标记的状态列表。');
+    if (selected.length > 1) {
+        projectionDiagnostic('projection_state_duplicate', '发现多个匹配的状态列表，请先核对保留哪一个。', selected.map(item => item.id));
+    }
+    if (!selected.length) {
+        const otherBlocks = scope.children.filter(child => !sameType(child, 'l'));
+        const incompatible: string[] = [];
+        for (let start = 0; start < otherBlocks.length; start += 20) {
+            const ids = otherBlocks.slice(start, start + 20).map(child => child.id);
+            const attributes = await blockApi.batchGetBlockAttrs(client, ids);
+            incompatible.push(...ids.filter(id => projectionStream(attributes[id] || {}, input.projectId) === input.workstream));
+        }
+        if (incompatible.length) {
+            projectionDiagnostic('projection_state_not_list', '状态标记在段落、标题或其他非列表块上。请将进度字段整理为列表，并把状态标记放在列表块上。', incompatible);
+        }
+        projectionDiagnostic('projection_state_missing', '未找到本项目与指定作用域的状态列表。请检查进度页上的项目、工作线和状态角色标记。', [scope.pageId]);
+    }
     const projection = selected[0];
     const event = await readProjectionEvent(client, permMgr, input);
     const priorTime = eventTime(projection.attributes[UPDATED_ATTR] || '');
@@ -187,7 +210,16 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
         const field = name === 'recentEvents' ? undefined : input[name];
         if (name !== 'recentEvents' && field === undefined) continue;
         const matches = matchField(items, projectionLabels[name]);
-        if (matches.length !== 1) fail(`状态列表缺少唯一的「${projectionLabels[name][0]}」项。`);
+        if (matches.length !== 1) {
+            const label = projectionLabels[name][0];
+            const code = name === 'recentEvents'
+                ? (matches.length ? 'projection_recent_events_duplicate' : 'projection_recent_events_missing')
+                : (matches.length ? 'projection_field_duplicate' : 'projection_field_missing');
+            projectionDiagnostic(code, matches.length
+                ? `状态列表有多个「${label}」项，请保留唯一锚点。`
+                : `已找到状态列表，但缺少「${label}：」列表项。请先补齐该锚点。`,
+            matches.length ? matches.map(item => item.id) : [projection.id]);
+        }
         const item = matches[0];
         const children = await childBlocks(client, item.id);
         const first = children[0];
@@ -224,7 +256,12 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
 
 function projectionHash(input: Advance, plan: Awaited<ReturnType<typeof projectionPlan>>): string {
     return hashWriteState({ projectId: input.projectId, pageId: plan.scope.pageId, hubId: plan.scope.hubId, projection: plan.projection, event: plan.event,
-        children: [...plan.edits].map(([id, edit]) => [id, edit.before]) });
+        children: [...plan.edits].map(([id, edit]) => [
+            id,
+            // 内核渲染段落外层的属性次序不固定。保留属性值与全部正文，仅固定这些属性的顺序。
+            edit.before.replace(/^<div((?: [^\s=<>]+="[^"]*")*)>/u, (_tag, attributes: string) =>
+                `<div${(attributes.match(/ [^\s=<>]+="[^"]*"/gu) ?? []).sort().join('')}>`),
+        ]) });
 }
 
 export async function readProjectProjectionWriteState(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>) {
