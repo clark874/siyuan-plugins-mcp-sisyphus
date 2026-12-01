@@ -13,7 +13,7 @@ compatibility: "优先使用已连接的 SiYuan Sisyphus MCP；无 MCP 时按随
 已有明确任务入口时先核对实时权限。主会话派单附实际启动结果、项目 ID 及已读规程时，只有宿主明确继承同一有效 MCP 连接才复用已核实部分。其他情况先用精简启动。按需读取缺失或有变化的工作区入口、用户规则和《知识编译契约》：
 
 ```text
-system(action="bootstrap", brief=true)
+system(action="bootstrap", brief=true, task="milestone-compile")
 ```
 ```text
 fs(action="read", path="/AGENTS.md", blockStart=0, blockLimit=80, tokenBudget=3000)

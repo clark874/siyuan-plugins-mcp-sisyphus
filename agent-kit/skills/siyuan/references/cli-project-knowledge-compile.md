@@ -24,7 +24,7 @@ siyuan-sisyphus system bootstrap --json
 已有明确任务入口时先核对实时权限。主会话派单附实际启动结果、项目 ID 及已读规程时，只有宿主明确继承同一有效 MCP 连接才复用已核实部分。其他情况先用精简启动。按需读取缺失或有变化的工作区入口、用户规则和《知识编译契约》：
 
 ```bash
-siyuan-sisyphus system bootstrap --brief --json
+siyuan-sisyphus system bootstrap --brief --task 'milestone-compile' --json
 ```
 ```bash
 siyuan-sisyphus fs read --path '/AGENTS.md' --block-start '0' --block-limit '80' --token-budget '3000' --json

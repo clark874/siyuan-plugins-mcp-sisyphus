@@ -137,7 +137,7 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
     snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
-    advance_projection: '用已登记的最新事件推进指定投影，按严格预检提交。按需传 phase、blockers、rejected 和 versions，一次更新正文和已核实版本属性。workstream=project 使用全项目头部；工作线可用 sourceWorkstream 显式引用本项目另一线头部。',
+    advance_projection: '按严格预检推进权威状态块。旧段落仅推进游标时传 cursorOnly=true。versions 只写状态块。跨线引用用 sourceWorkstream，cursorAction=unchanged_cross_workstream 表示目标本线游标和时间保持原值。',
     archive_progress: '按月预检并归档明确日期且已满 30 天的条目；原块 ID、正文及热区引用保留。先核对预检的 movingBlockIds。',
 };
 export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
@@ -168,7 +168,7 @@ export const TAG_ACTION_HINTS: Partial<Record<TagAction, string>> = {
 };
 export const TIMELINE_ACTION_HINTS: Partial<Record<TimelineAction, string>> = {
     list_nodes: 'Use global scope without documentId or document/all scope with documentId.',
-    create_node: '创建命名快照节点。文档节点也使用全局仓库，请逐次创建；超时后先查 list_nodes，再决定是否补建。',
+    create_node: '创建命名恢复点。用 documentIds 为多篇文档共享一次底层快照。若回执部分完成，先按标签或快照 ID 核对结果，勿重建整批。',
     compare_node: '只读比较指定标签中的文档和当前正文。需要内核支持按快照 ID 读取文件清单，涉及历史笔记本时检查读取权限。',
     compare_recent: 'Reads the newest different native document-history checkpoint.',
 };

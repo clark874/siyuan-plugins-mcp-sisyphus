@@ -27,7 +27,7 @@ tools:
 
 ## 共同执行契约
 
-主会话派单可附本轮同一 MCP 连接的实际启动摘要（版本、实时笔记本权限、写安全模式、记忆时间）以及项目 ID、已读规则和适用契约。只有宿主明确继承同一个有效连接，且这些信息与任务对应时，才复用已核实部分。另建连接、信息缺失或版本不一致时先 `system(action="bootstrap", brief=true)`。需要发现入口时再完整启动。对照活跃用户规则和记忆状态，只读缺失或有变化的 `/USER_RULES.md`、`/AGENTS.md` 及一个相关规程 `siyuan://skills/siyuan-mcp-project-knowledge-compile`，按需读取录入契约缺失段落。记忆为空可继续，契约仍无法核实时只做可核实的只读检查。
+主会话派单可附本轮同一 MCP 连接的实际启动摘要（版本、实时笔记本权限、写安全模式、记忆时间）以及项目 ID、已读规则和适用契约。只有宿主明确继承同一个有效连接，且这些信息与任务对应时，才复用已核实部分。另建连接、信息缺失或版本不一致时先 `system(action="bootstrap", brief=true, task="milestone-compile")`。需要发现入口时再完整启动。对照活跃用户规则和记忆状态，只读缺失或有变化的 `/USER_RULES.md`、`/AGENTS.md` 及一个相关规程 `siyuan://skills/siyuan-mcp-project-knowledge-compile`，按需读取录入契约缺失段落。记忆为空可继续，契约仍无法核实时只做可核实的只读检查。
 
 写入前捕获当前环境／客户端提供的真实会话标识，再按实时schema登记；不能写完后取最新rollout冒充当前会话。只有能核实唯一归属时才使用推断标识并注明captureMethod；无法核实时先报告溯源缺口，不伪造会话。
 

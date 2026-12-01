@@ -211,7 +211,7 @@ const handleValidateSourceAudit: ToolActionHandler = async ({ rawArgs }) => {
 };
 
 const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
-    const { brief, playbook } = SystemBootstrapSchema.parse(rawArgs);
+    const { brief, playbook, task } = SystemBootstrapSchema.parse(rawArgs);
     if (playbook) return createJsonResult({
         playbook: workflowRecommendation(playbook),
         markdown: readWorkflowPlaybook(playbook),
@@ -274,6 +274,7 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
     if (brief) return createJsonResult({
         ...common,
         brief: true,
+        ...(task ? { task: workflowRecommendation(task), taskGuidance: readWorkflowPlaybook(task) } : {}),
         omitted: ['capabilities', 'literature', 'workflowRoutes', 'pathGuide', 'nextCalls', 'skills', 'hints'],
     });
 

@@ -1,9 +1,12 @@
+import { batchGetBlockAttrs } from '../../api/block';
+import { hashWriteState } from '../../core/write-safety-hash';
 import type { SiYuanClient } from '../../api/client';
 import { querySQLWithMeta } from '../../api/search';
-import { normalizeAnchorToken } from '../../core/attribute-governance';
+import { MANAGED_DOCUMENT_KB_TYPES, normalizeAnchorToken } from '../../core/attribute-governance';
 import type { PermissionManager } from '../../core/permissions';
 import type { SearchLintSchema } from '../../core/types';
 import { escapeSqlString, ensurePermissionForDocumentId, ensurePermissionForNotebook } from '../internal/context';
+import { createSemanticError } from '../internal/validation';
 import { createJsonResult } from '../internal/shared';
 
 type BlockRow = { id: string; updated: string; name: string; alias: string; type: string; atomType: string; content: string; chars: number; revision: string; sourceHash: string; markdown: string; markdownChars: number; lintExempt?: string };
@@ -62,11 +65,22 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         box = context.notebook;
         rootId = context.documentId;
     }
-    if (!box) throw new Error('请指定 notebook 或 documentId。');
-    const denied = await ensurePermissionForNotebook(permissions, box, 'read');
-    if (denied) return denied;
-    const scopeKind = rootId ? 'document' : 'notebook';
-    const scopeId = rootId ?? box;
+    const roots = args.documentIds ? [...new Set(args.documentIds)].sort() : [];
+    const rootList = roots.map(literal).join(',');
+    if (roots.length) {
+        await permissions.reload();
+        const result = await querySQLWithMeta(client, `SELECT id,box FROM blocks WHERE type='d' AND id IN (${rootList})`);
+        const readable = (result.rows as { id: string; box: string }[]).filter(row => permissions.canRead(row.box));
+        if (result.kernelTruncated || readable.length !== roots.length) {
+            throw createSemanticError('permission_denied', '有批量巡检文档不存在或不可读，未开始巡检。');
+        }
+    } else {
+        if (!box) throw new Error('请指定 notebook、documentId 或 documentIds。');
+        const denied = await ensurePermissionForNotebook(permissions, box, 'read');
+        if (denied) return denied;
+    }
+    const scopeKind = roots.length ? 'documents' : rootId ? 'document' : 'notebook';
+    const scopeId = roots.length ? hashWriteState(roots) : (rootId ?? box!);
     if (cursor && (cursor.scopeId !== scopeId || cursor.scopeKind !== scopeKind
         || cursor.afterUpdated > cursor.cutoffUpdated || cursor.replaySince > cursor.cutoffUpdated
         || cursor.updatedSince && cursor.updatedSince > cursor.afterUpdated)) {
@@ -81,7 +95,8 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
     const { cutoffUpdated, replaySince } = bounds;
     const updatedSince = cursor?.updatedSince ?? args.updatedSince;
     if (updatedSince && updatedSince > cutoffUpdated) throw new Error('巡检水位晚于当前内核时间，未推进水位。');
-    const scope = `b.box = ${literal(box)}${rootId ? ` AND b.root_id = ${literal(rootId)}` : ''}`;
+    const scope = roots.length ? `b.root_id IN (${rootList})`
+        : `b.box = ${literal(box!)}${rootId ? ` AND b.root_id = ${literal(rootId)}` : ''}`;
     const field = (id: string, name: string) => `(SELECT a.value FROM attributes a WHERE a.block_id = ${id} AND a.name = '${name}' LIMIT 1)`;
     const atomType = field('b.id', 'custom-atom-type');
     const basicFields = `b.id, b.updated, b.name, b.alias, b.type,
@@ -223,8 +238,18 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         scopeId, scopeKind, cutoffUpdated, replaySince, updatedSince,
         afterUpdated: last.updated, afterId: last.id, previousPagesComplete: completeThroughPage,
     } : undefined;
+    const documentAttrs = roots.length ? await batchGetBlockAttrs(client, roots) : undefined;
+    const documentChecks = documentAttrs ? roots.map(id => {
+        const attrs = documentAttrs[id];
+        const managedExpected = Boolean(attrs && MANAGED_DOCUMENT_KB_TYPES.has(attrs['custom-kb-type']));
+        return {
+            id, iconPresent: attrs ? Boolean(attrs.icon?.trim()) : null, managedExpected,
+            managed: attrs ? attrs['custom-verification-status'] === 'managed' : null,
+        };
+    }) : undefined;
     return createJsonResult({
-        scope: { notebook: box, ...(rootId ? { documentId: rootId } : {}) }, scannedBlocks: blocks.length,
+        scope: roots.length ? { documentIds: roots } : { notebook: box, ...(rootId ? { documentId: rootId } : {}) },
+        ...(documentChecks ? { documentChecks } : {}), scannedBlocks: blocks.length,
         scanMode: updatedSince ? 'incremental' : 'full', cutoffUpdated, ...(updatedSince ? { updatedSince } : {}),
         scanComplete, referenceScanComplete, comparisonComplete, truncated,
         totalFindings: active.length, findings: active.slice(0, maxFindings),

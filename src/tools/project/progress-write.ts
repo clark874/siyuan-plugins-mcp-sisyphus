@@ -110,7 +110,7 @@ function blockReference(id: string, text: string): string {
     return `<span data-type="block-ref" data-subtype="s" data-id="${id}">${html(text)}</span>`;
 }
 
-async function readProgressScope(client: SiYuanClient, permMgr: PermissionManager, projectId: string) {
+async function readProgressScope(client: SiYuanClient, permMgr: PermissionManager, projectId: string, includeParagraphs = false) {
     const state = await readProjectSourceState(client, projectId);
     const hubId = state.record?.hubBlockId;
     if (!hubId) fail('项目没有已登记的知识中枢。');
@@ -123,36 +123,19 @@ async function readProgressScope(client: SiYuanClient, permMgr: PermissionManage
     const children = await childBlocks(client, pageId);
     if (children.length > 500) fail('进度页直接子块过多，须先人工缩小范围。');
     const lists = children.filter(child => sameType(child, 'l'));
+    const candidates = includeParagraphs ? children.filter(child => sameType(child, 'l') || sameType(child, 'p')) : lists;
     const attrs: Record<string, Record<string, string>> = {};
-    for (let start = 0; start < lists.length; start += 20) {
-        Object.assign(attrs, await blockApi.batchGetBlockAttrs(client, lists.slice(start, start + 20).map(child => child.id)));
+    for (let start = 0; start < candidates.length; start += 20) {
+        Object.assign(attrs, await blockApi.batchGetBlockAttrs(client, candidates.slice(start, start + 20).map(child => child.id)));
     }
-    const projections = lists.flatMap(list => {
-        const attributes = attrs[list.id] || {};
+    const projections = candidates.flatMap(block => {
+        const attributes = attrs[block.id] || {};
         const stream = projectionStream(attributes, projectId);
-        return stream ? [{ id: list.id, stream, attributes }] : [];
+        return stream ? [{ id: block.id, stream, attributes }] : [];
     });
     const stageLedgerLists = lists.filter(({ id }) => attrs[id]?.['custom-progress-project-id'] === projectId
         && attrs[id]?.['custom-progress-role'] === 'stage-ledger');
     return { pageId, hubId, context, children, projections, stageLedgerLists };
-}
-
-async function readProjectVersionProfile(client: SiYuanClient, projectId: string, pageId: string, versionPatch: Record<string, string>) {
-    const rows = await querySQL(client, `SELECT b.id, b.root_id FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name='custom-progress-project-id' AND value=${quote(projectId)}) AND b.id IN (SELECT block_id FROM attributes WHERE name='custom-progress-role' AND value='project-profile') LIMIT 2`) as { id: string; root_id: string }[];
-    if (!rows.length) return;
-    if (rows.length !== 1) {
-        projectionDiagnostic('projection_profile_duplicate', '项目概览标记不唯一。请先核对进度页与其他概览块，再推进版本属性。', [pageId]);
-    }
-    const { id, root_id: rootId } = rows[0];
-    if (rootId !== pageId || id === pageId || !BLOCK_ID.test(id)) {
-        projectionDiagnostic('projection_profile_outside_progress_page', '项目概览不在已授权的进度页内。请核对概览标记后再推进版本属性。', [pageId]);
-    }
-    const [attrs, docInfo] = await Promise.all([blockApi.getBlockAttrs(client, id), blockApi.getDocInfo(client, id)]);
-    if ((docInfo.rootID || docInfo.id) !== pageId || attrs['custom-progress-project-id'] !== projectId
-        || attrs['custom-progress-role'] !== 'project-profile') {
-        fail('项目概览归属或角色已变化，请重新预检。', 'state_changed');
-    }
-    return { id, versions: Object.fromEntries(Object.keys(versionPatch).map(key => [key, attrs[key]])) };
 }
 
 function eventTime(value: string): number {
@@ -215,13 +198,13 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
     if (crossWorkstream && (sourceWorkstream === 'project' || input.workstream === 'project')) {
         fail('跨工作线仅适用于两条明确工作线。项目状态须使用全项目最新事件。');
     }
-    const scope = await readProgressScope(client, permMgr, input.projectId);
+    const scope = await readProgressScope(client, permMgr, input.projectId, true);
     const versionPatch = Object.fromEntries(Object.entries(input.versions ?? {})
         .filter((entry): entry is [string, string] => entry[1] !== undefined)
         .map(([kind, version]) => [`custom-progress-${kind}-version`, version.replace(/^v/u, '')]));
     const selected = scope.projections.filter(item => item.stream === input.workstream);
     if (selected.length > 1) {
-        projectionDiagnostic('projection_state_duplicate', '发现多个匹配的状态列表，请先核对保留哪一个。', selected.map(item => item.id));
+        projectionDiagnostic('projection_state_duplicate', '发现多个匹配的状态块，请先核对唯一权威状态块。', selected.map(item => item.id));
     }
     if (!selected.length) {
         const otherBlocks = scope.children.filter(child => !sameType(child, 'l'));
@@ -232,36 +215,39 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
             incompatible.push(...ids.filter(id => projectionStream(attributes[id] || {}, input.projectId) === input.workstream));
         }
         if (incompatible.length) {
-            projectionDiagnostic('projection_state_not_list', '状态标记在段落、标题或其他非列表块上。请将进度字段整理为列表，并把状态标记放在列表块上。', incompatible);
+            projectionDiagnostic('projection_state_not_list', '状态标记在段落、标题或其他非列表块上。只推进段落状态的游标时请传 cursorOnly=true；编辑字段时请将状态标记放在列表块上。', incompatible);
         }
         projectionDiagnostic('projection_state_missing', '未找到本项目与指定作用域的状态列表。请检查进度页上的项目、工作线和状态角色标记。', [scope.pageId]);
     }
     const projection = selected[0];
-    const [sourceEvents, targetEvents, profile] = await Promise.all([
+    if (!input.cursorOnly && !scope.children.some(child => child.id === projection.id && sameType(child, 'l'))) {
+        projectionDiagnostic('projection_state_not_list', '状态标记在段落、标题或其他非列表块上。只推进段落状态的游标时请传 cursorOnly=true；编辑字段时请使用列表块。', [projection.id]);
+    }
+    const [sourceEvents, targetEvents] = await Promise.all([
         readProjectionEvents(client, permMgr, input.projectId, sourceWorkstream),
         crossWorkstream ? readProjectionEvents(client, permMgr, input.projectId, input.workstream) : [],
-        input.workstream === 'project' && Object.keys(versionPatch).length
-            ? readProjectVersionProfile(client, input.projectId, scope.pageId, versionPatch)
-            : undefined,
     ]);
     const event = selectProjectionEvent(sourceEvents, input);
     if (targetEvents[0] && projection.attributes[CURSOR_ATTR] !== targetEvents[0].id) {
         fail('目标工作线还有未处理的本线事件。请先用本线最新事件推进本线，再引用其他工作线。', 'state_changed');
     }
-    const priorTime = eventTime(projection.attributes[UPDATED_ATTR] || '');
+    const priorEvent = (crossWorkstream ? targetEvents : sourceEvents)
+        .find(candidate => candidate.id === projection.attributes[CURSOR_ATTR]);
+    const priorTime = priorEvent?.time ?? eventTime(projection.attributes[UPDATED_ATTR] || '');
     if (Number.isFinite(priorTime) && priorTime > event.time) fail('状态投影已指向更新的事实时间，不能回退。', 'state_changed');
-    const items = await childBlocks(client, projection.id);
+    const items = input.cursorOnly ? [] : await childBlocks(client, projection.id);
     const edits = new Map<string, { before: string; after: string; expected: string }>();
     const fields = ['phase', 'progress', 'recentDone', 'nextStep', 'blockers', 'rejected', 'artifacts', 'recentEvents'] as const;
     const anchors: Array<{ id: string; field: string | undefined; label: RegExpMatchArray }> = [];
-    for (const name of fields) {
+    for (const name of input.cursorOnly ? [] : fields) {
         const field = name === 'recentEvents' ? undefined : input[name];
         if (name !== 'recentEvents' && field === undefined) continue;
         const matches = matchField(items, projectionLabels[name]);
+        if (name === 'recentEvents' && matches.length === 0) continue;
         if (matches.length !== 1) {
             const label = projectionLabels[name][0];
             const code = name === 'recentEvents'
-                ? (matches.length ? 'projection_recent_events_duplicate' : 'projection_recent_events_missing')
+                ? 'projection_recent_events_duplicate'
                 : (matches.length ? 'projection_field_duplicate' : 'projection_field_missing');
             projectionDiagnostic(code, matches.length
                 ? `状态列表有多个「${label}」项，请保留唯一锚点。`
@@ -275,7 +261,7 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
         if (!first || !sameType(first, 'p') || !label) fail(`「${projectionLabels[name][0]}」须使用带标签的首段。`);
         anchors.push({ id: first.id, field, label });
     }
-    const doms = await blockApi.getBlockDOMs(client, anchors.map(item => item.id));
+    const doms = anchors.length ? await blockApi.getBlockDOMs(client, anchors.map(item => item.id)) : {};
     for (const { id, field, label } of anchors) {
         const dom = doms[id];
         const oldBody = dom?.match(CONTENT_DOM)?.[2];
@@ -299,23 +285,24 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
         }
         edits.set(id, { before: dom, after: withBody(dom, expected), expected });
     }
+    const cursorAction = crossWorkstream ? 'unchanged_cross_workstream'
+        : projection.attributes[CURSOR_ATTR] === event.id ? 'unchanged_already_current' : 'advanced';
     const patch: Record<string, string> = {
-        [crossWorkstream ? CROSS_WORKSTREAM_EVENT_ATTR : CURSOR_ATTR]: event.id,
-        [UPDATED_ATTR]: new Date(event.time).toISOString(),
+        ...(crossWorkstream ? { [CROSS_WORKSTREAM_EVENT_ATTR]: event.id }
+            : { [CURSOR_ATTR]: event.id, [UPDATED_ATTR]: new Date(event.time).toISOString() }),
         ...versionPatch,
     };
     const changedIds = [...edits].filter(([, edit]) => edit.before !== edit.after).map(([id]) => id);
     const operations: TransactionOperation[] = changedIds.map(id => ({ action: 'update', id, data: edits.get(id)!.after }));
     if (Object.entries(patch).some(([key, value]) => projection.attributes[key] !== value)) operations.push({ action: 'setAttrs', id: projection.id, data: JSON.stringify(patch) });
-    if (profile && Object.entries(versionPatch).some(([key, value]) => profile.versions[key] !== value)) {
-        operations.push({ action: 'setAttrs', id: profile.id, data: JSON.stringify(versionPatch) });
-    }
-    return { scope, projection, event, patch, profile, versionPatch, edits, changedIds, operations, sourceWorkstream, crossWorkstream };
+    const recentEventDisplay = input.cursorOnly ? 'skipped_cursor_only'
+        : anchors.some(anchor => anchor.field === undefined) ? 'present' : 'absent';
+    return { scope, projection, event, patch, edits, changedIds, operations, sourceWorkstream, crossWorkstream, cursorAction, recentEventDisplay };
 }
 
 function projectionHash(input: Advance, plan: Awaited<ReturnType<typeof projectionPlan>>): string {
     return hashWriteState({ projectId: input.projectId, pageId: plan.scope.pageId, hubId: plan.scope.hubId, projection: plan.projection, event: plan.event,
-        sourceWorkstream: plan.sourceWorkstream, patch: plan.patch, profile: plan.profile,
+        sourceWorkstream: plan.sourceWorkstream, patch: plan.patch,
         children: [...plan.edits].map(([id, edit]) => [
             id,
             // 内核渲染段落外层的属性次序不固定。保留属性值与全部正文，仅固定这些属性的顺序。
@@ -329,11 +316,11 @@ export async function readProjectProjectionWriteState(client: SiYuanClient, perm
     const plan = await projectionPlan(client, permMgr, input);
     return {
         hash: projectionHash(input, plan),
-        targetIds: [plan.scope.pageId, plan.projection.id, plan.event.id, ...plan.edits.keys(), ...(plan.profile ? [plan.profile.id] : [])],
+        targetIds: [plan.scope.pageId, plan.projection.id, plan.event.id, ...plan.edits.keys()],
         summary: { projectId: input.projectId, workstream: input.workstream, projectionId: plan.projection.id,
             eventBlockId: plan.event.id, changedBlockIds: plan.changedIds,
-            willAdvanceCursor: !plan.crossWorkstream && plan.projection.attributes[CURSOR_ATTR] !== plan.event.id,
-            ...(plan.profile && { profileId: plan.profile.id }),
+            cursorAction: plan.cursorAction, willAdvanceCursor: plan.cursorAction === 'advanced',
+            recentEventDisplay: plan.recentEventDisplay,
             ...(plan.crossWorkstream && { sourceWorkstream: plan.sourceWorkstream }) },
     };
 }
@@ -342,21 +329,17 @@ export async function advanceProjectProjection(client: SiYuanClient, permMgr: Pe
     const plan = await projectionPlan(client, permMgr, input);
     if (verifiedHash && verifiedHash !== projectionHash(input, plan)) fail('投影在预检后变化，未执行写入。', 'state_changed');
     const result = { pageId: plan.scope.pageId, projectionId: plan.projection.id, eventBlockId: plan.event.id, workstream: input.workstream,
-        ...(plan.profile && { profileId: plan.profile.id }),
+        cursorAction: plan.cursorAction, recentEventDisplay: plan.recentEventDisplay,
         ...(plan.crossWorkstream && { sourceWorkstream: plan.sourceWorkstream }) };
     if (!plan.operations.length) return { ...result, status: 'unchanged', changed: false };
     await performTransactions(client, [{ doOperations: plan.operations, undoOperations: [] }]);
     await client.requestWrite('/api/sqlite/flushTransaction', {});
-    const profileId = plan.profile?.id;
-    const attributeIds = [plan.projection.id, ...(profileId ? [profileId] : [])];
-    const [attrsById, actual] = await Promise.all([
-        blockApi.batchGetBlockAttrs(client, attributeIds),
-        blockApi.getBlockDOMs(client, [...plan.edits.keys()]),
+    const [attrs, actual] = await Promise.all([
+        blockApi.getBlockAttrs(client, plan.projection.id),
+        plan.edits.size ? blockApi.getBlockDOMs(client, [...plan.edits.keys()]) : {},
     ]);
-    const attrs = attrsById[plan.projection.id] ?? {};
     if (Object.entries(plan.patch).some(([key, value]) => attrs[key] !== value)
-        || (plan.crossWorkstream && attrs[CURSOR_ATTR] !== plan.projection.attributes[CURSOR_ATTR])
-        || (profileId && Object.entries(plan.versionPatch).some(([key, value]) => attrsById[profileId]?.[key] !== value))
+        || (plan.crossWorkstream && [CURSOR_ATTR, UPDATED_ATTR].some(key => attrs[key] !== plan.projection.attributes[key]))
         || [...plan.edits].some(([id, edit]) => actual[id]?.match(CONTENT_DOM)?.[2] !== edit.expected)) {
         fail('状态投影事务已提交，正文、事件游标或版本属性回读不一致；请核对现行状态。', 'readback_mismatch');
     }

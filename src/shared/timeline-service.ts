@@ -41,13 +41,24 @@ export interface TimelineNodePage {
 }
 
 export interface TimelineNodeCreateResult {
-    node: TimelineNodeRecord;
+    node: TimelineNodeRecord | null;
     documentId?: string;
-    partialFailure?: {
-        stage: 'document_index';
-        message: string;
-        recoverableFromTag: true;
-    };
+    snapshotId?: string;
+    partialFailure?: TimelineNodeCreateFailure;
+}
+
+interface TimelineNodeCreateFailure {
+    documentId: string;
+    tag: string;
+    stage: 'tag' | 'document_index';
+    message: string;
+    recoverableFromTag: boolean;
+}
+
+export interface DocumentTimelineCreateResult {
+    snapshotId: string;
+    nodes: Array<{ documentId: string; node: TimelineNodeRecord }>;
+    partialFailure?: TimelineNodeCreateFailure[];
 }
 
 export interface TimelineComparisonChange {
@@ -220,18 +231,19 @@ export async function createTimelineNode(
 ): Promise<TimelineNodeCreateResult> {
     const name = options.name.trim();
     if (!name) throw new Error('Timeline node name must not be empty.');
-    let existingDocumentNodes: TimelineNodeRecord[] = [];
     if (options.scope === 'document') {
         if (!options.documentId) throw new Error('documentId is required for document scope.');
-        existingDocumentNodes = await readDocumentNodes(client, options.documentId);
+        const result = await createDocumentTimelineNodes(client, name, [options.documentId]);
+        const verified = result.nodes[0];
+        const failure = result.partialFailure?.[0];
+        return { node: verified?.node ?? null, documentId: options.documentId,
+            ...(failure ? { partialFailure: failure, snapshotId: result.snapshotId } : {}) };
     }
 
     const snapshot = await createAndLocateSnapshot(client, name);
     const tagged = await repoApi.getRepoTagSnapshots(client);
     const existingTags = (tagged.snapshots ?? []).map((item) => item.tag).filter((tag): tag is string => Boolean(tag));
-    const tag = options.scope === 'global'
-        ? createGlobalTimelineTagName(name, existingTags)
-        : createTimelineTagName(name, options.documentId!, existingTags);
+    const tag = createGlobalTimelineTagName(name, existingTags);
     try {
         await repoApi.tagSnapshot(client, snapshot.id, tag);
     } catch (error) {
@@ -245,22 +257,72 @@ export async function createTimelineNode(
         tag,
         scope: options.scope,
     };
-    if (options.scope === 'global') return { node };
+    return { node };
+}
 
-    try {
-        await writeDocumentNodes(client, options.documentId!, [...existingDocumentNodes, node]);
-        return { node, documentId: options.documentId };
-    } catch (error) {
-        return {
-            node,
-            documentId: options.documentId,
-            partialFailure: {
-                stage: 'document_index',
-                message: errorMessage(error),
-                recoverableFromTag: true,
-            },
-        };
+export async function createDocumentTimelineNodes(
+    client: SiYuanClient,
+    name: string,
+    documentIds: string[],
+): Promise<DocumentTimelineCreateResult> {
+    const readAttrs = () => client.requestRead<Record<string, Record<string, string>>>('/api/attr/batchGetBlockAttrs', { ids: documentIds }, { timeoutMs: 15_000 });
+    const [attrs, tagged] = await Promise.all([readAttrs(), repoApi.getRepoTagSnapshots(client)]);
+    for (const id of documentIds) {
+        if (!attrs?.[id]) throw new Error(`无法核对文档 ${id} 的时间线属性。`);
+        requireValidNodeIndex(attrs[id][TIMELINE_NODE_ATTR_KEY]);
     }
+    const existingTags = (tagged.snapshots ?? []).map(item => item.tag).filter((tag): tag is string => Boolean(tag));
+    const snapshot = await createAndLocateSnapshot(client, name);
+    const created = Date.now();
+    const candidates = documentIds.map(documentId => {
+        const tag = createTimelineTagName(name, documentId, existingTags);
+        const node: TimelineNodeRecord = { name, created, snapshotId: snapshot.id, tag, scope: 'document' };
+        return { documentId, node };
+    });
+    const tagFailures = new Map<string, string>();
+    for (const { documentId, node } of candidates) {
+        try {
+            await repoApi.tagSnapshot(client, snapshot.id, node.tag);
+        } catch (error) {
+            tagFailures.set(documentId, errorMessage(error));
+        }
+    }
+    if (tagFailures.size) {
+        // 标签响应若超时，先查实际状态，避免把已存在的标签当作失败。
+        const reread = await repoApi.getRepoTagSnapshots(client).catch(() => undefined);
+        const observed = new Set(reread?.snapshots.filter(item => item.id === snapshot.id).map(item => item.tag));
+        for (const { documentId, node } of candidates) {
+            if (observed.has(node.tag)) tagFailures.delete(documentId);
+        }
+    }
+    const nodes = candidates.filter(({ documentId }) => !tagFailures.has(documentId));
+    const partialFailure: TimelineNodeCreateFailure[] = candidates.flatMap(({ documentId, node }) => {
+        const message = tagFailures.get(documentId);
+        return message ? [{ documentId, tag: node.tag, stage: 'tag', message, recoverableFromTag: false }] : [];
+    });
+    if (nodes.length) {
+        let indexError = '文档时间线索引回读未发现本次节点。';
+        try {
+            const latestAttrs = await readAttrs();
+            const blockAttrs = nodes.map(({ documentId, node }) => {
+                if (!latestAttrs?.[documentId]) throw new Error(`无法核对文档 ${documentId} 的时间线属性。`);
+                const current = requireValidNodeIndex(latestAttrs[documentId][TIMELINE_NODE_ATTR_KEY]);
+                return { id: documentId, attrs: { [TIMELINE_NODE_ATTR_KEY]: serializeTimelineNodeRecords([...current, node]) } };
+            });
+            await client.requestWrite('/api/attr/batchSetBlockAttrs', { blockAttrs }, { timeoutMs: 15_000 });
+        } catch (error) {
+            indexError = errorMessage(error);
+        }
+        const attrs = await readAttrs().catch(error => { indexError = errorMessage(error); return undefined; });
+
+        for (const { documentId, node } of nodes) {
+            if (!parseTimelineNodeRecords(attrs?.[documentId]?.[TIMELINE_NODE_ATTR_KEY])
+                .some(item => item.tag === node.tag && item.snapshotId === snapshot.id && item.scope === 'document')) {
+                partialFailure.push({ documentId, tag: node.tag, stage: 'document_index', message: indexError, recoverableFromTag: true });
+            }
+        }
+    }
+    return { snapshotId: snapshot.id, nodes, ...(partialFailure.length ? { partialFailure } : {}) };
 }
 
 export async function deleteTimelineNode(

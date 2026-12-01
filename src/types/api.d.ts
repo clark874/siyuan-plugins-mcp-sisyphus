@@ -53,6 +53,7 @@ interface IResGetChildBlock {
     subtype?: BlockSubType;
     subType?: BlockSubType;
     content?: string;
+    markdown?: string;
 }
 
 interface IResGetTemplates {

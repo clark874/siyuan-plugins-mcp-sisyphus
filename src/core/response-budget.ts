@@ -21,7 +21,7 @@ const RECEIPT_FIELDS = [
     'valueHash', 'manifestHash', 'sourceHash', 'hashPrefixLength', 'leaseExpiresAt', 'previousHash', 'resultHash',
     'expectedField', 'ledgerState', 'revalidateRequired', 'type', 'code', 'detailCode',
     'action', 'success', 'validateOnly', 'writeSafetyMode', 'writeSafetyGuaranteed', 'writeAttempted', 'writeExecuted',
-    'replayed', 'id', 'blockId', 'documentId', 'projectId',
+    'replayed', 'id', 'blockId', 'targetId', 'documentId', 'projectId',
 ] as const;
 
 function asRecord(value: unknown) {

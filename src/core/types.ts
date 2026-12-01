@@ -185,6 +185,7 @@ export const ProjectAdvanceProjectionSchema = z.object({
     sourceWorkstream: ProjectWorkstreamSchema.optional().describe('明确引用本项目另一工作线的最新事件；仍只修改目标工作线，并保留其本线游标。项目状态仍须使用全项目头部。'),
     eventId: z.string().trim().min(1).max(128).describe('已登记事件的稳定业务标识或思源块 ID。'),
     occurredAt: z.string().datetime({ offset: true }).describe('与已登记事件一致的事实时间。'),
+    cursorOnly: z.boolean().optional().describe('仅更新状态块的事件游标，不改正文或版本；兼容旧段落式状态。'),
     phase: ProjectProjectionFieldSchema.optional().describe('更新当前阶段。'),
     progress: ProjectProjectionFieldSchema.optional().describe('更新当前进度；没有进度项时使用当前焦点项。'),
     recentDone: ProjectProjectionFieldSchema.optional().describe('更新最近完成项的首段；有日期的历史子项保留。'),
@@ -197,7 +198,14 @@ export const ProjectAdvanceProjectionSchema = z.object({
         published: ProjectProgressVersionSchema,
         installed: ProjectProgressVersionSchema,
         runtime: ProjectProgressVersionSchema,
-    }).strict().optional().describe('同一事务同步已核实的代码、发布、磁盘安装与运行版本属性，按维度传入；未指定的维度保留。'),
+    }).strict().optional().describe('仅更新状态块权威版本；按维度传入已核实的代码、发布、磁盘安装与运行版本。'),
+}).superRefine((value, ctx) => {
+    if (!value.cursorOnly) return;
+    for (const field of ['phase', 'progress', 'recentDone', 'nextStep', 'blockers', 'rejected', 'artifacts', 'versions'] as const) {
+        if (value[field] !== undefined) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: 'cursorOnly 不接受正文字段或版本声明。' });
+        }
+    }
 });
 
 export const ProjectArchiveProgressSchema = z.object({
@@ -1140,13 +1148,14 @@ export const SearchLintSchema = z.object({
     action: z.literal('lint'),
     notebook: z.string().regex(/^\d{14}-[a-z0-9]{7}$/u).optional().describe('审计一个可读笔记本。'),
     documentId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/u).optional().describe('审计一篇可读文档。'),
+    documentIds: z.array(z.string().regex(/^\d{14}-[a-z0-9]{7}$/u)).min(1).max(20).optional().describe('集中审计最多 20 篇可读文档。'),
     maxBlocks: z.number().int().min(1).max(2000).optional().describe('当前扫描块数上限，默认 500。'),
     maxFindings: z.number().int().min(1).max(300).optional().describe('返回问题数上限，默认 100。'),
     atomCharLimit: z.number().int().min(100).max(12000).optional().describe('超大原子字符阈值，默认 5000。'),
     updatedSince: LintUpdatedSchema.optional().describe('按思源内核本地时间增量巡检，包含此更新时间，格式 YYYYMMDDHHMMSS。'),
     cursor: z.object({
-        scopeId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/u),
-        scopeKind: z.enum(['notebook', 'document']),
+        scopeId: z.string().regex(/^(?:\d{14}-[a-z0-9]{7}|sha256:v1:[a-f0-9]{64})$/u),
+        scopeKind: z.enum(['notebook', 'document', 'documents']),
         cutoffUpdated: LintUpdatedSchema,
         replaySince: LintUpdatedSchema,
         updatedSince: LintUpdatedSchema.optional(),
@@ -1154,7 +1163,8 @@ export const SearchLintSchema = z.object({
         afterId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/u),
         previousPagesComplete: z.boolean(),
     }).strict().optional().describe('逐页原样传入上次的 nextCursor。'),
-}).refine(value => Boolean(value.notebook) !== Boolean(value.documentId), '请指定 notebook 或 documentId 中的一项。')
+}).refine(value => [value.notebook, value.documentId, value.documentIds].filter(Boolean).length === 1,
+    '请指定 notebook、documentId 或 documentIds 中的一项。')
     .refine(value => !value.updatedSince || !value.cursor, '续页由 cursor 携带原水位，请勿同时传 updatedSince。');
 
 const SearchMethodNameSchema = z.enum(["keyword", "query", "query_syntax", "sql", "regex"]);
@@ -1357,10 +1367,15 @@ export const TimelineCreateNodeSchema = z.object({
     action: z.literal("create_node"),
     name: z.string().trim().min(1).describe("Human-readable timeline node name"),
     scope: z.enum(["global", "document"]).describe("Create a workspace-global or document-scoped node"),
-    documentId: z.string().optional().describe("Required for document scope"),
+    documentId: z.string().trim().min(1).optional().describe("单篇文档的根块 ID，与 documentIds 二选一"),
+    documentIds: z.array(z.string().trim().min(1)).min(1).max(20).optional()
+        .describe("批量建立恢复点的文档根块 ID，共用一次仓库快照，最多 20 篇"),
 }).superRefine((value, ctx) => {
-    if (value.scope === "document" && !value.documentId) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["documentId"], message: "documentId is required for document scope." });
+    if (value.scope === "document" && Boolean(value.documentId) === Boolean(value.documentIds)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["documentId"], message: "文档范围必须且只能传 documentId 或 documentIds。" });
+    }
+    if (value.documentIds && (value.scope !== "document" || new Set(value.documentIds).size !== value.documentIds.length)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["documentIds"], message: "仅文档范围支持 documentIds，文档 ID 不可重复。" });
     }
 });
 
@@ -1410,7 +1425,11 @@ export const SystemBootstrapSchema = z.object({
     action: z.literal("bootstrap"),
     playbook: z.enum(PLAYBOOK_IDS).optional().describe("读取指定任务指南，适用于无法读取 MCP 资源的客户端"),
     brief: z.boolean().optional().describe('刷新实时权限和版本，返回可访问笔记本及写安全摘要，略过能力表和资源发现。'),
+    task: z.enum(PLAYBOOK_IDS).optional().describe('精简启动时只附指定任务的操作摘要。'),
 }).superRefine((value, ctx) => {
+    if (value.task && !value.brief) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['task'], message: '任务摘要需与 brief=true 一起使用。' });
+    }
     if (value.brief && value.playbook) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['brief'], message: '读取指定指南时请省略 brief。' });
     }

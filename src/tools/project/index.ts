@@ -136,26 +136,39 @@ function normalizedProjectVersion(value: unknown): string | undefined {
 async function readSourceFreshness(
     client: SiYuanClient,
     record: ProjectSourceRecord,
-    projections: Array<{ id: string; role?: string; attributes: Record<string, string> }>,
+    projections: Array<{ id: string; root_id?: string; role?: string; attributes: Record<string, string> }>,
+    progressPageId: string | undefined,
     diagnostics: SnapshotDiagnostic[],
     allowSourceProbe: boolean,
 ) {
-    const authoritative = projections.filter((item) => item.role === 'project-state' || item.role === 'project-profile');
-    const declared: Partial<Record<keyof typeof PROJECT_VERSION_FIELDS, { version: string; blockId: string }>> = {};
+    const stateRows = projections.filter(item => item.role === 'project-state');
+    const profileRows = projections.filter(item => item.role === 'project-profile' && item.root_id === progressPageId && item.id !== progressPageId);
+    const state = progressPageId !== undefined && stateRows.length === 1
+        && stateRows[0].root_id === progressPageId && stateRows[0].id !== progressPageId ? stateRows[0] : undefined;
+    const profile = progressPageId && profileRows.length === 1 ? profileRows[0] : undefined;
+    type VersionField = keyof typeof PROJECT_VERSION_FIELDS;
+    type VersionDeclaration = { version: string; blockId: string; source: 'project_state' | 'legacy_project_profile' };
+    const declared: Partial<Record<VersionField, VersionDeclaration>> = {};
+    const legacyVersionDeclarations: Partial<Record<VersionField, VersionDeclaration & { disposition: 'fallback' | 'superseded' }>> = {};
     for (const kind of Object.keys(PROJECT_VERSION_FIELDS) as Array<keyof typeof PROJECT_VERSION_FIELDS>) {
-        const values = authoritative.flatMap((item) => {
-            const version = normalizedProjectVersion(item.attributes[`custom-progress-${kind}-version`]);
-            return version ? [{ version, blockId: item.id }] : [];
-        });
-        if (new Set(values.map(({ version }) => version)).size > 1) {
-            diagnostics.push({ code: 'project_version_declarations_conflict', severity: 'warning', status: 'stale',
-                message: `项目状态与概况中的${PROJECT_VERSION_FIELDS[kind]}声明不一致，请核对两个投影。` });
-        } else if (values.length) declared[kind] = values[0];
+        const key = `custom-progress-${kind}-version`;
+        const currentVersion = normalizedProjectVersion(state?.attributes[key]);
+        if (currentVersion && state) {
+            declared[kind] = { version: currentVersion, blockId: state.id, source: 'project_state' };
+        }
+        const legacyVersion = normalizedProjectVersion(profile?.attributes[key]);
+        if (legacyVersion && profile && legacyVersion !== currentVersion && (state || stateRows.length === 0)) {
+            const entry = { version: legacyVersion, blockId: profile.id, source: 'legacy_project_profile' as const };
+            legacyVersionDeclarations[kind] = { ...entry, disposition: currentVersion ? 'superseded' : 'fallback' };
+            if (!currentVersion) declared[kind] = entry;
+        }
     }
+    const declarationReport = { declared, ...(state && { versionAuthorityBlockId: state.id }),
+        ...(Object.keys(legacyVersionDeclarations).length > 0 && { legacyVersionDeclarations }) };
 
     const relativePath = 'package.json';
     if (!allowSourceProbe || record.sourceKind !== 'git' || !record.manifest?.entries.some((entry) => entry.relativePath === relativePath)) {
-        return Object.keys(declared).length ? { declared } : undefined;
+        return Object.keys(declared).length ? declarationReport : undefined;
     }
     const source = await readProjectSource(client, { projectId: record.projectId, relativePath, limit: 20_000 })
         .catch(() => undefined);
@@ -183,7 +196,7 @@ async function readSourceFreshness(
         diagnostics.push({ code: 'project_checkout_version_mismatch', severity: 'warning', status: 'stale', blockId: declared.code.blockId,
             message: `项目声明的代码版本 ${declared.code.version} 与绑定工作树读取到的版本 ${version} 不同，请核对代码入口。` });
     }
-    return { declared, checkout };
+    return { ...declarationReport, checkout };
 }
 
 type SnapshotEvent = BlockRow & {
@@ -543,6 +556,7 @@ async function compactSnapshot(client: SiYuanClient, scope: {
     workstreamHeads: Map<string, SnapshotEvent>;
     diagnostics: SnapshotDiagnostic[];
     matchesWorkstream: (workstream?: string) => boolean;
+    sourceFreshness?: Awaited<ReturnType<typeof readSourceFreshness>>;
 }) {
     const { project, progressPageId, overview, latestEvent, chronologyComplete, matchesWorkstream } = scope;
     const preview = overview?.type === 'l' ? (await readWorkingProjection(client, overview.id)).fields : {};
@@ -561,6 +575,7 @@ async function compactSnapshot(client: SiYuanClient, scope: {
         current: overview ? { id: overview.id, lastEventId: lastEventId && lastEventId.length <= 128 ? lastEventId : null, fields } : null,
         projectHead: chronologyComplete && latestEvent ? head(latestEvent) : null, workstreamHeads,
         diagnostics, chronologyComplete, knowledgeProtocol: KNOWLEDGE_PROTOCOL,
+        ...(scope.sourceFreshness?.legacyVersionDeclarations && { legacyVersionDeclarations: scope.sourceFreshness.legacyVersionDeclarations }),
         omissions: {
             detail: '只检查投影、事件头和来源版本；完整资料、会话、关系和知识诊断用 summary 或 full。',
             workstreamHeads: 0, diagnostics: 0, clippedFields, projectNameClipped: project.name.length > 64,
@@ -608,7 +623,7 @@ async function buildSnapshot(
     const view = parsed.view ?? 'summary';
     const matchesWorkstream = (workstream?: string) => !parsed.workstreams || Boolean(workstream && parsed.workstreams.includes(workstream));
 
-    const projectionColumns = view === 'compact' ? 'b.id, b.box, b.type' : 'b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
+    const projectionColumns = view === 'compact' ? 'b.id, b.box, b.root_id, b.type' : 'b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
     const projectionRowsRaw = await searchApi.querySQL(client, `SELECT ${projectionColumns} FROM blocks b WHERE EXISTS (SELECT 1 FROM attributes p WHERE p.block_id=b.id AND p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND EXISTS (SELECT 1 FROM attributes r WHERE r.block_id=b.id AND r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) LIMIT 100`);
     // 先按属性取得候选标识，避免 OR 相关子查询按 created 索引逐块扫描真实文库。
     const eventColumns = view === 'compact' ? 'b.id, b.box, b.created' : 'b.id, b.box, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
@@ -672,7 +687,8 @@ async function buildSnapshot(
     if (chronologyComplete && latestEvent && projectState && projectState.attributes['custom-progress-last-event-id'] !== latestEvent.id) {
         diagnostics.push({ code: 'project_state_lagging', severity: 'warning', status: 'stale', blockId: projectState.id, message: '项目状态投影落后于事件流。' });
     }
-    const sourceFreshness = sourceProbe ? await readSourceFreshness(client, record, projections, diagnostics, sourceProbe.allowed) : undefined;
+    const sourceFreshness = sourceProbe ? await readSourceFreshness(client, record, projections,
+        progressPage.length === 1 ? progressPage[0].id : undefined, diagnostics, sourceProbe.allowed) : undefined;
     const workstreamHeads = new Map<string, SnapshotEvent>();
     for (const event of chronologicalEvents) {
         const workstream = event.attributes['custom-progress-workstream'];
@@ -696,7 +712,7 @@ async function buildSnapshot(
     if (view === 'compact') {
         return { compact: await compactSnapshot(client, {
             project, progressPageId: progressPage[0]?.id, overview, latestEvent,
-            chronologyComplete, workstreamHeads, diagnostics, matchesWorkstream,
+            chronologyComplete, workstreamHeads, diagnostics, matchesWorkstream, sourceFreshness,
         }) };
     }
 
@@ -935,7 +951,7 @@ async function buildSnapshot(
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
     createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态。compact 核对当前状态和事件头，working_set 供项目接续。'),
     createZodActionVariant('sync_mindmap', ProjectSyncMindmapSchema, '在既有项目进度页生成或增量同步原生思维导图；要求思源 3.8.6，人工修改冲突时停止。'),
-    createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件，一次写入指定状态字段、版本属性和事件引用。'),
+    createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件更新权威状态。cursorOnly=true 可只推进旧段落状态的事件游标。'),
     createZodActionVariant('archive_progress', ProjectArchiveProgressSchema, '将指定月份的已满 30 天的历史进展移入归档页，保留原块标识及热区引用。'),
 ];
 
@@ -953,7 +969,7 @@ const projectTool = defineTool<ProjectAction>({
         actionHints: {
             snapshot: '默认 summary；只核对状态、事件头和绑定时用 compact；接续时用 working_set，查完整材料时用 full。',
             sync_mindmap: '先严格预检；只有 allowStaleWorkstreams 点名的滞后工作线可以带标记同步，其他阻塞须处理。',
-            advance_projection: '先登记事件，再一次推进指定投影。用 sourceWorkstream 显式引用受核验的跨工作线事件，保留目标工作线自身游标。',
+            advance_projection: '先登记事件，再一次推进指定投影。状态块是版本和游标权威。sourceWorkstream 引用其他工作线时回显 cursorAction=unchanged_cross_workstream。',
             archive_progress: '按月份严格预检，归档有明确日期且已满 30 天的历史条目；归档页保留原块标识，热区保留索引。',
         },
     },
@@ -1013,6 +1029,7 @@ const projectTool = defineTool<ProjectAction>({
                     events: result.events.map(({ id, content, occurredAt, attributes }) => ({ id, occurredAt, workstream: attributes['custom-progress-workstream'] || null, eventText: clip(content, 300) })),
                     artifacts: result.artifacts, artifactIndexId: result.projections.artifactIndex?.id ?? null,
                     diagnostics: diagnostics.slice(0, 10), chronologyComplete: result.chronology.complete,
+                    ...(result.sourceFreshness?.legacyVersionDeclarations && { legacyVersionDeclarations: result.sourceFreshness.legacyVersionDeclarations }),
                     pagination: { events: result.pagination.events, workstreams: { total: result.projections.workstreams.length, returned: workstreams.length },
                         artifacts: { total: result.pagination.artifacts.total, returned: result.artifacts.length }, diagnostics: { total: diagnostics.length, returned: Math.min(10, diagnostics.length) } },
                     workstreamScope: result.workstreamScope, knowledgeProtocol: KNOWLEDGE_PROTOCOL, recommendedPlaybook,

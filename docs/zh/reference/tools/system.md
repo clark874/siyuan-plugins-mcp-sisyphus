@@ -20,3 +20,7 @@
 ## 响应字节预算
 
 聚合工具可传 `maxBytes`（2048 至 1048576），CLI 对应 `--max-bytes`。预算计算单份响应内容的 UTF-8 字节数。超额时用 `truncated` 和 `responseBudget` 标记，保留关键写入回执与凭据。读取时可缩小原查询的窗口。写入结果按回执核对，避免为取回省略正文而重发写入。
+
+### 按任务精简启动
+
+`system(action="bootstrap", brief=true, task="milestone-compile")` 返回实时权限、版本、写安全摘要及该任务的操作指引。主会话确认连接一致后可将交接传给子代理；需要详情时再读取对应指南。

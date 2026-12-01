@@ -20,11 +20,11 @@
 
 `sourceFreshness.declared` 分别记录项目状态或概况上的 `custom-progress-code-version`、`custom-progress-published-version`、`custom-progress-installed-version` 和 `custom-progress-runtime-version`。这些字段是项目声明。公开快照在文件工具和 `read_project_source` 均启用时，从已登记的 Git 清单读取根目录 `package.json`，将实读版本及提交核验结果放在 `sourceFreshness.checkout`。文件读取禁用时仍可读到项目声明。
 
-绑定版本与明确声明的代码版本不符时报告 `project_checkout_version_mismatch`。文件读到了版本，但提交或清单未通过核验时报告 `project_checkout_version_unverified`。同时检查状态与概况对同一版本字段的声明冲突。只有代码版本参与工作树比对，发布、磁盘安装、运行各有独立字段。历史正文中的版本叙述可供阅读，机器比较使用明确属性。
+绑定版本与明确声明的代码版本不符时报告 `project_checkout_version_mismatch`。文件读到了版本，但提交或清单未通过核验时报告 `project_checkout_version_unverified`。项目状态是唯一权威；同进度页唯一概览中的旧值作为历史证据或缺失字段回退，通过 `legacyVersionDeclarations` 列出。只有代码版本参与工作树比对，发布、磁盘安装、运行各有独立字段。历史正文中的版本叙述可供阅读，机器比较使用明确属性。
 
 ## 更新进度与归档
 
-事件登记后，用 `advance_projection` 提交项目 ID、确切工作线（`project` 代表项目状态）、事件 ID、事实时间和要修改的字段。按需传入 `phase`、`blockers`、`rejected`；用 `versions` 按维度传入核实过的 `code`、`published`、`installed` 或 `runtime`。正文、最近事件引用和已指定的版本属性在同一事务中更新。先严格预检，再原样传回请求 ID 和状态哈希。
+事件登记后，用 `advance_projection` 提交项目 ID、确切工作线（`project` 代表项目状态）、事件 ID、事实时间和要修改的字段。按需传入 `phase`、`blockers`、`rejected`；用 `versions` 按维度传入核实过的 `code`、`published`、`installed` 或 `runtime`。状态块保存权威版本和事件游标。常规更新可同步已有「最近事件」展示引用，概览中的旧版本只做可追溯回退，查看快照的 `legacyVersionDeclarations`。段落式旧状态用 `cursorOnly=true`，本次只推进事件游标和事实时间。跨线回执 `cursorAction=unchanged_cross_workstream` 表示引用外线事件并保留本线游标和事实时间。先严格预检，再原样传回请求 ID 和状态哈希。
 
 项目状态使用全项目最新事件，工作线默认使用本线最新事件。一个事实确实影响同项目另一条工作线时，明确传入 `sourceWorkstream` 指定事件来源。服务核对来源线头部，更新目标工作线正文并记录跨线引用，保留目标的本线游标和来源线投影。
 

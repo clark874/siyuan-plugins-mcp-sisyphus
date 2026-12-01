@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { TIMELINE_ACTIONS, buildDefaultToolConfig } from '@/core/config';
+import { WriteSafetyCoordinator } from '@/core/write-safety-coordinator';
 import { createTimelineNode } from '@/shared/timeline-service';
 import { callTimelineTool, listTimelineTools } from '@/tools/timeline';
 import { createMockClient } from '../../helpers/mock-client';
@@ -8,6 +9,7 @@ import { createMockPermissionManager } from '../../helpers/mock-permissions';
 import { parseResult } from '../../helpers/parse-result';
 
 const DOC_ID = '20260805200000-abcdefg';
+const OTHER_DOC_ID = '20260805200000-abcdefh';
 
 describe('timeline 工具', () => {
     it('只暴露列出、创建和比较动作', () => {
@@ -76,5 +78,64 @@ describe('timeline 工具', () => {
         }) });
         const result = await createTimelineNode(client, { name: 'release', scope: 'global' });
         expect(result.node).toMatchObject({ name: 'release', scope: 'global', snapshotId: 'current-1', tag: 'sisyphustimeline_global_release' });
+    });
+
+    it('批量共用一次快照，属性回执超时后核对落盘，重放返回原回执', async () => {
+        const ids = [DOC_ID, OTHER_DOC_ID];
+        const attrKey = 'custom-sisyphus-timeline';
+        const attrs: Record<string, Record<string, string>> = Object.fromEntries(ids.map(id => [id, {}]));
+        const snapshotId = 'a'.repeat(40);
+        const request = vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+            if (endpoint === '/api/query/sql') {
+                return ids.filter(id => String(data?.stmt).includes(id))
+                    .map(id => ({ id, root_id: id, box: 'nb-1', path: `/${id}.sy`, type: 'd' }));
+            }
+            if (endpoint === '/api/repo/getRepoTagSnapshots' || endpoint === '/api/repo/getRepoSnapshots') return { snapshots: [] };
+            if (endpoint === '/api/repo/createSnapshot') return { id: snapshotId, created: true };
+            if (endpoint === '/api/repo/tagSnapshot') return null;
+            if (endpoint === '/api/attr/batchGetBlockAttrs') return attrs;
+            if (endpoint === '/api/attr/batchSetBlockAttrs') {
+                for (const { id, attrs: nodeAttrs } of data!.blockAttrs as Array<{ id: string; attrs: Record<string, string> }>) {
+                    attrs[id] = nodeAttrs;
+                }
+                throw new Error('Request timeout');
+            }
+            throw new Error(`未预期的调用 ${endpoint}`);
+        });
+        const client = createMockClient({ request, readFile: vi.fn(async () => { throw new Error('HTTP error: 404 Not Found'); }) });
+        const permMgr = createMockPermissionManager();
+        const coordinator = new WriteSafetyCoordinator(client);
+        const execution = {
+            client, permMgr, category: 'timeline' as const, action: 'create_node', strictMode: true,
+            execute: (args: Record<string, unknown>) => callTimelineTool(client, args, buildDefaultToolConfig().timeline, permMgr),
+        };
+        const args = { action: 'create_node', scope: 'document', name: '批量恢复', documentIds: ids };
+        const preflight = parseResult(await coordinator.run({ ...execution, args: { ...args, validateOnly: true } }));
+        expect(preflight).toMatchObject({ writeExecuted: false, mutationProtocol: 'request-id-only' });
+        const submit = { ...execution, args: { ...args, requestId: preflight.issuedRequestId } };
+        const result = parseResult(await coordinator.run(submit));
+        expect(result).toMatchObject({ snapshotId, safety: { transactionState: 'committed' } });
+        expect(result.nodes).toHaveLength(2);
+        expect(JSON.parse(attrs[DOC_ID][attrKey])[0].snapshotId).toBe(snapshotId);
+        expect(JSON.parse(attrs[OTHER_DOC_ID][attrKey])[0].snapshotId).toBe(snapshotId);
+        expect(parseResult(await coordinator.run(submit))).toMatchObject({ replayed: true, nodes: result.nodes, writeExecuted: false });
+        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toHaveLength(1);
+        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/getRepoTagSnapshots')).toHaveLength(1);
+    });
+
+    it('任一批量目标不可写时拒绝预检，不签发编号和建立快照', async () => {
+        const client = createMockClient({ request: vi.fn(async (_endpoint: string, data?: Record<string, unknown>) => [
+            { id: DOC_ID, root_id: DOC_ID, box: 'ok', path: `/${DOC_ID}.sy`, type: 'd' },
+            { id: OTHER_DOC_ID, root_id: OTHER_DOC_ID, box: 'r', path: `/${OTHER_DOC_ID}.sy`, type: 'd' },
+        ].filter(item => String(data?.stmt).includes(item.id))) });
+        const permMgr = Object.assign(createMockPermissionManager({ canWrite: id => id === 'ok' }), { get: () => 'r' });
+        const execute = vi.fn();
+        const result = parseResult(await new WriteSafetyCoordinator(client).run({
+            client, permMgr, category: 'timeline', action: 'create_node', strictMode: true, execute,
+            args: { action: 'create_node', scope: 'document', documentIds: [DOC_ID, OTHER_DOC_ID], name: '批量恢复', validateOnly: true },
+        }));
+        expect(result).toMatchObject({ writeAttempted: false, error: { type: 'permission_denied' } });
+        expect(result).not.toHaveProperty('issuedRequestId');
+        expect(execute).not.toHaveBeenCalled();
     });
 });

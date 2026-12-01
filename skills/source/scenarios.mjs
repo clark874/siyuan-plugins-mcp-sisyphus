@@ -534,7 +534,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 最终报告必须列出范围总数、已完整读取数、原子数、项目内关系数、公共候选数、排除/冲突/失败、恢复点、回读、refs、反向链接、检索复测和未完成项。
 `,
         calls: {
-            bootstrap: call('system', 'bootstrap', { brief: true }),
+            bootstrap: call('system', 'bootstrap', { brief: true, task: 'milestone-compile' }),
             memory: call('fs', 'read', { path: '/AGENTS.md', blockStart: 0, blockLimit: 80, tokenBudget: 3000 }),
             rules: call('fs', 'read', { path: '/USER_RULES.md', blockStart: 0, blockLimit: 80, tokenBudget: 2000 }),
             contract: call('fs', 'read', { path: '/工作日志/00 导航与说明/知识编译契约', blockStart: 0, blockLimit: 100, tokenBudget: 8000 }),
@@ -709,7 +709,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target, sho
 {{call appendProgressEvent}}
 {{call setProgressEventAttrs}}
 
-只有当前增量事件晚于此前对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。用 \`project.advance_projection\` 一次更新正文、最近事件引用和已核实的版本属性；阶段、阻塞与否决分别传 \`phase\`、\`blockers\`、\`rejected\`。先严格预检，再原样使用签发的凭据执行。跨线事实使用 \`sourceWorkstream\` 指明来源线，保留目标的本线游标；项目状态使用全项目头部。执行后按受影响范围回读快照：
+只有当前增量事件晚于此前对应工作线头部且 \`chronology.complete=true\` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。用 \`project.advance_projection\` 更新权威状态块及其版本、游标与已有最近事件展示；段落式历史状态传 cursorOnly=true，只推进游标。阶段、阻塞与否决分别传 \`phase\`、\`blockers\`、\`rejected\`。先严格预检，再原样使用签发的凭据执行。跨线事实使用 \`sourceWorkstream\` 指明来源线，回执 cursorAction 说明是否推进本线游标；项目状态使用全项目头部。执行后按受影响范围回读快照：
 
 {{call advanceProjection}}
 {{call readProjection}}

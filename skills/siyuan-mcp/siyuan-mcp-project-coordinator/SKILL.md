@@ -171,7 +171,7 @@ block(action="insert", nextID="<recent-activity-heading-id>", dataType="markdown
 block(action="set_attrs", id="<progress-event-block-id>", attrs={"custom-progress-role":"event","custom-progress-schema":"1","custom-progress-project-id":"<project-id>","custom-progress-event-id":"<stable-event-id>","custom-progress-workstream":"<workstream>","custom-progress-kind":"handoff","custom-progress-occurred-at":"2026-09-03T00:00:00.000Z","custom-progress-provider":"<current-provider>","custom-progress-session-id":"<real-session-id>"})
 ```
 
-只有当前增量事件晚于此前对应工作线头部且 `chronology.complete=true` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。用 `project.advance_projection` 一次更新正文、最近事件引用和已核实的版本属性；阶段、阻塞与否决分别传 `phase`、`blockers`、`rejected`。先严格预检，再原样使用签发的凭据执行。跨线事实使用 `sourceWorkstream` 指明来源线，保留目标的本线游标；项目状态使用全项目头部。执行后按受影响范围回读快照：
+只有当前增量事件晚于此前对应工作线头部且 `chronology.complete=true` 时，才更新相关工作线状态并根据全部工作线状态重算项目状态。历史补录与未解决的历史冲突只保留事件及必要的阶段台账关系。用 `project.advance_projection` 更新权威状态块及其版本、游标与已有最近事件展示；段落式历史状态传 cursorOnly=true，只推进游标。阶段、阻塞与否决分别传 `phase`、`blockers`、`rejected`。先严格预检，再原样使用签发的凭据执行。跨线事实使用 `sourceWorkstream` 指明来源线，回执 cursorAction 说明是否推进本线游标；项目状态使用全项目头部。执行后按受影响范围回读快照：
 
 ```text
 project(action="advance_projection", projectId="<project-id>", workstream="<exact-workstream-or-project>", eventId="<stable-event-id>", occurredAt="<evidence-backed-event-time>", progress="<progress>", recentDone="<approved current completion>", nextStep="<single next action>", artifacts="<verified absolute paths or block references>")

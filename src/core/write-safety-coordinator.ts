@@ -28,7 +28,7 @@ import {
     USER_RULES_VIRTUAL_PATH,
     type ToolCategory,
 } from './config';
-import { hashWriteState, parseWriteHashCredential, VERIFIED_WRITE_STATE_HASH } from './write-safety-hash';
+import { hashWriteState, parseWriteHashCredential, VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from './write-safety-hash';
 import {
     WritePreflightLeasePool,
     type WritePreflightLease,
@@ -54,6 +54,7 @@ export interface WriteSafetyExecution {
     action: string;
     args: Record<string, unknown>;
     strictMode: boolean;
+    confirmBeforeWrite?: () => ToolResult | undefined;
     execute(args: Record<string, unknown>): Promise<ToolResult>;
 }
 
@@ -102,7 +103,11 @@ export class WriteSafetyCoordinator {
                     'Strict safe writes are disabled. The preflight did not execute the mutation.',
                 );
             }
-            return addSafetyMetadata(await withAutomationWriteGuard(execution.client, execution.permMgr, () => execution.execute(stripSafetyFields(execution.args))), {
+            const pendingApproval = execution.confirmBeforeWrite?.();
+            if (pendingApproval) return pendingApproval;
+            const execute = () => withAutomationWriteGuard(execution.client, execution.permMgr, () => execution.execute(stripSafetyFields(execution.args)));
+            const result = execution.category === 'timeline' ? await this.exclusive(execute) : await execute();
+            return addSafetyMetadata(result, {
                 writeSafetyMode: 'legacy',
                 writeSafetyGuaranteed: false,
             });
@@ -214,6 +219,19 @@ export class WriteSafetyCoordinator {
                 });
             }
         } else if (validateOnly) {
+            if (category === 'timeline' && action === 'create_node') {
+                const { prepareTimelineCreate } = await import('../tools/timeline');
+                let rejected: ToolResult | null;
+                try {
+                    ({ denied: rejected } = await prepareTimelineCreate({ client, permMgr, rawArgs: args }));
+                } catch (error) {
+                    rejected = createErrorResult(error, { tool: category, action, rawArgs: args });
+                }
+                if (rejected) return jsonResult({
+                    ...parseResultObject(rejected), action, success: false, validateOnly: true,
+                    writeSafetyMode: 'strict', writeAttempted: false, writeExecuted: false, transactionState: 'rejected',
+                }, true);
+            }
             if (category === 'block' && action === 'append') {
                 const { prepareBlockAppend } = await import('../tools/block/handlers');
                 let rejected: ToolResult | undefined;
@@ -250,6 +268,8 @@ export class WriteSafetyCoordinator {
             });
         }
 
+        const pendingApproval = execution.confirmBeforeWrite?.();
+        if (pendingApproval) return pendingApproval;
         const targetIds = before?.targetIds ?? collectTargetSelectors(args);
         const referenceDiagnostics = await diagnostics();
         try {
@@ -266,10 +286,12 @@ export class WriteSafetyCoordinator {
         }
 
         const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress')
-            || category === 'file' && action === 'scan_project_manifest';
+            || category === 'file' && action === 'scan_project_manifest'
+            || category === 'block' && action === 'replace';
         const safeArgs = stripSafetyFields(args);
         const executionArgs = verifiesExecutionPlan && before
-            ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash }
+            ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash,
+                ...(before.summary.replaceTargetId ? { [VERIFIED_BLOCK_REPLACE_TARGET]: before.summary.replaceTargetId } : {}) }
             : safeArgs;
         let result: ToolResult;
         try {
@@ -326,10 +348,20 @@ export class WriteSafetyCoordinator {
         let after: StateProbe | undefined;
         const payload = parseResultObject(result);
         const checksFsAddress = category === 'fs' && (action === 'rm' || action === 'mv') && payload?.virtual !== true;
+        const documentRecoveryPoint = category === 'timeline' && action === 'create_node' && args.scope === 'document';
+        const timelineReceipt = documentRecoveryPoint && payload ? {
+            ...(Array.isArray(payload.nodes) ? { nodes: payload.nodes, snapshotId: payload.snapshotId } : {
+                node: payload.node, documentId: payload.documentId, ...(payload.snapshotId ? { snapshotId: payload.snapshotId } : {}),
+            }),
+            ...(payload.partialFailure ? { partialFailure: payload.partialFailure } : {}),
+        } : undefined;
         try {
             if (checksFsAddress) {
                 const target = (result as ToolResult & { [FS_MOVE_TARGET]?: FsMoveVerificationTarget })[FS_MOVE_TARGET];
                 after = await probeFsAddressAfterWrite(client, action, payload, target, before);
+            } else if (timelineReceipt) {
+                // 处理器已按文档回读原生属性，避免整个仓库标签或全文二次扫描。
+                after = { hash: hashWriteState(timelineReceipt), targetIds, summary: {} };
             } else {
                 const postWriteArgs = derivePostWriteProbeArgs(category, action, args, result);
                 after = await probePostWriteState(client, permMgr, category, action, postWriteArgs, policy, before);
@@ -374,7 +406,8 @@ export class WriteSafetyCoordinator {
             writeAttempted: true,
             writeExecuted: true,
             replayed: false,
-            transactionState: before && after.hash === before.hash ? 'no_change' : 'committed',
+            transactionState: timelineReceipt?.partialFailure ? 'partial'
+                : before && after.hash === before.hash ? 'no_change' : 'committed',
             previousHash: before?.hash,
             resultHash: after.hash,
             ...referenceDiagnostics,
@@ -389,7 +422,7 @@ export class WriteSafetyCoordinator {
                 state: 'committed',
                 result: category === 'document' && action === 'duplicate'
                     ? { ...safetyResult, copyId: after.targetIds.find(id => id !== args.id) }
-                    : safetyResult,
+                    : { ...safetyResult, ...timelineReceipt },
             });
         } catch (error) {
             if (activeLease) this.preflightLeases.consume(activeLease);
@@ -456,6 +489,9 @@ function derivePostWriteProbeArgs(
             avID: payload.avID,
             ...(typeof payload.blockID === 'string' ? { blockID: payload.blockID } : {}),
         };
+    }
+    if (category === 'block' && action === 'replace' && typeof payload?.id === 'string') {
+        return { ...args, [VERIFIED_BLOCK_REPLACE_TARGET]: payload.targetId ?? payload.id };
     }
     return args;
 }
@@ -552,6 +588,8 @@ async function probeCurrentStateWithoutAutomation(
     policy: Extract<ActionSafetyPolicy, { mode: 'mutation' }>,
 ): Promise<StateProbe> {
     let targetIds = collectTargetSelectors(args);
+    let replaceTargetId: string | undefined;
+    let replacePreview: unknown;
     const state: Record<string, unknown> = {
         category,
         action,
@@ -593,6 +631,19 @@ async function probeCurrentStateWithoutAutomation(
     } else if (category === 'project' && action === 'archive_progress') {
         const { readProjectArchiveWriteState } = await import('../tools/project');
         return readProjectArchiveWriteState(client, permMgr, args);
+    } else if (category === 'block' && action === 'replace' && typeof args.id === 'string') {
+        replaceTargetId = (args as { [VERIFIED_BLOCK_REPLACE_TARGET]?: string })[VERIFIED_BLOCK_REPLACE_TARGET];
+        if (!replaceTargetId) {
+            if ((await ensurePermissionForDocumentId(client, permMgr, args.id, 'write')).denied) {
+                throw safetyError('permission_denied', '无权预检该块的改动。');
+            }
+            const { previewBlockReplace } = await import('../tools/block/handlers');
+            const preview = await previewBlockReplace(client, permMgr, args);
+            replaceTargetId = preview.targetId;
+            if (args.validateOnly === true) replacePreview = preview;
+        }
+        targetIds = [...new Set([...targetIds, replaceTargetId])];
+        await appendBlockRows(client, { ...args, ids: targetIds }, state);
     } else if (category === 'block' && action === 'set_attrs') {
         const items = Array.isArray(args.items)
             ? args.items.filter(isRecord).map((item) => ({
@@ -629,7 +680,7 @@ async function probeCurrentStateWithoutAutomation(
     }
 
     enforceNotebookPermission(permMgr, state, targetIds, isDangerousAction(category, action));
-    let preview: unknown;
+    let preview: unknown = replacePreview;
     if (args.validateOnly === true && category === 'fs' && typeof args.path === 'string') {
         const paths = state.fsPaths as Record<string, { rootID?: string; markdown?: string }> | undefined;
         const original = paths?.[args.path];
@@ -648,15 +699,14 @@ async function probeCurrentStateWithoutAutomation(
             preview = await previewFsReplace(client, permMgr, original.rootID, args.edit);
         }
     }
-    if (args.validateOnly === true && category === 'block' && action === 'replace' && typeof args.id === 'string') {
-        if ((await ensurePermissionForDocumentId(client, permMgr, args.id, 'write')).denied) throw safetyError('permission_denied', '无权预检该块的改动。');
-        const { previewBlockReplace } = await import('../tools/block/handlers');
-        preview = await previewBlockReplace(client, permMgr, args);
+    if (args.validateOnly === true && category === 'block' && action === 'update') {
+        const { checkBlockUpdatePreflight } = await import('../tools/block/handlers');
+        await checkBlockUpdatePreflight(client, permMgr, args);
     }
     return {
         hash: hashWriteState(state),
         targetIds,
-        summary: { targetCount: targetIds.length, ...(preview === undefined ? {} : { diffPreview: preview }) },
+        summary: { targetCount: targetIds.length, ...(replaceTargetId ? { replaceTargetId } : {}), ...(preview === undefined ? {} : { diffPreview: preview }) },
     };
 }
 
@@ -1055,7 +1105,7 @@ function collectTargetSelectors(args: Record<string, unknown>): string[] {
         }
     }
     for (const [key, value] of Object.entries(args)) {
-        if (!/(?:^id$|^ids$|ID$|IDs$|^projectId$|^notebook$|^path$|^from$|^to$|^oldPath$|^tag$|^label$|^oldLabel$)/.test(key)) continue;
+        if (!/(?:^id$|^ids$|ID$|IDs$|^documentIds?$|^projectId$|^notebook$|^path$|^from$|^to$|^oldPath$|^tag$|^label$|^oldLabel$)/.test(key)) continue;
         if (typeof value === 'string' && value.trim()) values.add(value.trim());
         if (Array.isArray(value)) {
             for (const item of value) if (typeof item === 'string' && item.trim()) values.add(item.trim());

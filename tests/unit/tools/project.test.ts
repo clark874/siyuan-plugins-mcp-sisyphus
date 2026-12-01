@@ -29,7 +29,7 @@ describe('project tool', () => {
         expect(listAllTools(buildDefaultToolConfig()).find((item) => item.name === 'project')?.annotations?.readOnlyHint).toBe(false);
     });
 
-    it('把项目状态和概览的版本同步绑定在同一预检和事务中', async () => {
+    it('只写权威状态的版本，并支持段落状态的无正文游标推进', async () => {
         const [page, profile, state, event, item, paragraph, hub] = ['page000', 'profile', 'state00', 'event00', 'item000', 'para000', 'hub0000']
             .map(suffix => `20261201100000-${suffix}`);
         const input = ProjectAdvanceProjectionSchema.parse({
@@ -44,6 +44,7 @@ describe('project tool', () => {
             [event]: { ...projectAttr('event'), 'custom-progress-occurred-at': input.occurredAt },
         };
         let dom = '<div><div contenteditable="true">最近事件：无</div></div>';
+        let stateType = 'l';
         const request = vi.fn(async (endpoint: string, body) => {
             if (endpoint.endsWith('/sql')) {
                 const sql: string = body.stmt;
@@ -56,7 +57,7 @@ describe('project tool', () => {
             if (endpoint.endsWith('/getDocInfo')) return { rootID: page };
             if (endpoint.endsWith('/getBlockAttrs')) return attrs[body.id];
             if (endpoint.endsWith('/batchGetBlockAttrs')) return Object.fromEntries(body.ids.map((id: string) => [id, attrs[id]]));
-            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: 'l' }]
+            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: stateType }]
                 : body.id === state ? [{ id: item, type: 'i', markdown: '- 最近事件：无' }]
                 : [{ id: paragraph, type: 'p', markdown: '最近事件：无' }];
             if (endpoint.endsWith('/getBlockDOMs')) return { [paragraph]: dom };
@@ -71,14 +72,25 @@ describe('project tool', () => {
         });
         const permissions = createMockPermissionManager();
         const preflight = await readProjectProjectionWriteState(client, permissions, input);
-        expect(preflight.targetIds).toContain(profile);
+        expect(preflight.targetIds).not.toContain(profile);
         attrs[profile][version] = '0.23.2';
+        attrs[state][version] = '0.23.3';
         await expect(advanceProjectProjection(client, permissions, input, preflight.hash)).rejects.toMatchObject({ code: 'state_changed' });
         expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/transactions')).toHaveLength(0);
         const current = await readProjectProjectionWriteState(client, permissions, input);
-        await expect(advanceProjectProjection(client, permissions, input, current.hash)).resolves.toMatchObject({ status: 'advanced', profileId: profile });
+        await expect(advanceProjectProjection(client, permissions, input, current.hash)).resolves.toMatchObject({ status: 'advanced', cursorAction: 'advanced' });
         expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/transactions')).toHaveLength(1);
-        expect([attrs[state][version], attrs[profile][version]]).toEqual(['0.24.1', '0.24.1']);
+        expect([attrs[state][version], attrs[profile][version]]).toEqual(['0.24.1', '0.23.2']);
+
+        stateType = 'p';
+        delete attrs[state]['custom-progress-last-event-id'];
+        const cursorOnly = ProjectAdvanceProjectionSchema.parse({ ...input, versions: undefined, cursorOnly: true });
+        expect(() => ProjectAdvanceProjectionSchema.parse({ ...input, cursorOnly: true })).toThrow();
+        const legacy = await readProjectProjectionWriteState(client, permissions, cursorOnly);
+        await expect(advanceProjectProjection(client, permissions, cursorOnly, legacy.hash)).resolves.toMatchObject({
+            cursorAction: 'advanced', recentEventDisplay: 'skipped_cursor_only', changedBlockIds: [],
+        });
+        expect(attrs[state]['custom-progress-last-event-id']).toBe(event);
     });
 
     it('按显式代码版本与登记工作树比较，区分发布、安装和运行声明', async () => {
@@ -102,11 +114,13 @@ describe('project tool', () => {
                     entries: [{ relativePath: 'package.json', tier: 'B', type: 'text', size: 20, modifiedAt: '2026-11-11T00:00:00Z', sourceRevision: revision }] },
                 updatedAt: '2026-11-11T00:00:00Z',
             }] };
-            const rows = ['hub', 'page', 'state'].map((id) => ({ id, box: 'nb', root_id: id === 'hub' ? 'hub' : 'page', path: `/${id}.sy`, type: 'd', content: id }));
+            const rows = ['hub', 'page', 'state', 'profile'].map((id) => ({ id, box: 'nb', root_id: id === 'hub' ? 'hub' : 'page', path: `/${id}.sy`, type: 'd', content: id }));
             const attrs: Record<string, Record<string, string>> = {
                 page: { 'custom-progress-role': 'project-progress-page' },
                 state: { 'custom-progress-role': 'project-state', 'custom-progress-code-version': 'v0.20.0',
                     'custom-progress-published-version': '0.19.0', 'custom-progress-installed-version': '0.19.1', 'custom-progress-runtime-version': '0.18.0' },
+                profile: { 'custom-progress-role': 'project-profile', 'custom-progress-code-version': 'v0.18.3',
+                    'custom-progress-runtime-version': '0.18.3' },
             };
             const config = buildDefaultToolConfig();
             const client = createMockClient({
@@ -128,12 +142,19 @@ describe('project tool', () => {
             expect(result.sourceFreshness).toMatchObject({
                 declared: { code: { version: '0.20.0' }, published: { version: '0.19.0' }, installed: { version: '0.19.1' }, runtime: { version: '0.18.0' } },
                 checkout: { version: '0.15.0', relativePath: 'package.json', revisionVerified: true },
+                versionAuthorityBlockId: 'state',
+                legacyVersionDeclarations: { code: { version: '0.18.3', blockId: 'profile', disposition: 'superseded' } },
             });
             expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch', blockId: 'state' }));
             expect(JSON.stringify(result)).not.toContain(root);
 
             attrs.state['custom-progress-code-version'] = '0.15.0';
             expect((await snapshot()).diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch' }));
+            delete attrs.state['custom-progress-runtime-version'];
+            expect((await snapshot()).sourceFreshness).toMatchObject({
+                declared: { runtime: { version: '0.18.3', source: 'legacy_project_profile' } },
+                legacyVersionDeclarations: { runtime: { disposition: 'fallback' } },
+            });
             fs.writeFileSync(packagePath, '{"version":"0.15.1"}');
             const dirty = await snapshot();
             expect(dirty.sourceFreshness.checkout).toMatchObject({ version: '0.15.1', revisionVerified: false });

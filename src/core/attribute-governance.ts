@@ -19,7 +19,7 @@ const ALLOWED_VERIFICATION_TRANSITIONS: Record<string, Set<string>> = {
     deprecated: new Set(['deprecated']),
 };
 
-const MANAGED_DOCUMENT_KB_TYPES = new Set(['hub', 'project-hub', 'navigation', 'project-root']);
+export const MANAGED_DOCUMENT_KB_TYPES = new Set(['hub', 'project-hub', 'navigation', 'project-root']);
 
 export async function findReadableNameClaimCollisions(
     client: SiYuanClient,
@@ -79,7 +79,10 @@ export async function validateBlockAttributeMutation(
     const before = current['custom-verification-status'] || '';
     const after = next['custom-verification-status'];
     const managed = after === 'managed';
-    if (touchesStatus && !(managed ? ['', 'source-checked', 'managed'].includes(before) : ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
+    const directExecutionVerification = before === '' && after === 'execution-verified'
+        && Boolean(attrs['custom-source-path']?.trim() && attrs['custom-verification-evidence']?.trim());
+    if (touchesStatus && !(managed ? ['', 'source-checked', 'managed'].includes(before)
+        : directExecutionVerification || ALLOWED_VERIFICATION_TRANSITIONS[before]?.has(after))) {
         throw new Error(`非法知识验证状态迁移：${before || 'unset'} -> ${after || 'unset'}。`);
     }
     const touchesVerification = touchesStatus || Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-evidence');

@@ -30,7 +30,7 @@ const HTTP_SETTINGS_API_PATH = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/
 
 export async function loadCliRuntimeState(
     cli: ParsedArgs,
-    options: { loadPermissions?: boolean } = {},
+    options: { loadPermissions?: boolean; requireWriteCoordinator?: boolean } = {},
 ): Promise<CliRuntimeState> {
     const fileConfig = loadFileConfig(cli.configPath);
     const resolved = resolveConfig(fileConfig, {
@@ -56,7 +56,7 @@ export async function loadCliRuntimeState(
         discoveryMode: 'blocking',
     };
 
-    const writeCoordinator = toolConfig.writeSafety.strictMode
+    const writeCoordinator = (toolConfig.writeSafety.strictMode || options.requireWriteCoordinator)
         ? await loadWriteCoordinatorSettings(client)
         : undefined;
     return { client, toolConfig, permMgr, officialMcpRuntime, writeCoordinator };

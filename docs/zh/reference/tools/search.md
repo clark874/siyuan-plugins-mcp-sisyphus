@@ -73,3 +73,7 @@ siyuan search lint --notebook '<笔记本 ID>' --updated-since '20261121120000' 
 ```
 
 报告的 `exemptions` 保留原问题、负责豁免的块 ID、原因及期限。重名、别名碰撞和重复内容涉及多块，需相关块分别声明豁免才会移出待处理列表。过期或格式错误会在 `exemptionDiagnostics` 中显示，对应问题继续报告。引用缺失或当前权限不可核对统一标记为 `missing_or_unreadable`。豁免只影响问题分类，无法补足引用扫描覆盖。
+
+### 多文档巡检
+
+`search.lint(documentIds=[...])` 支持最多 20 篇可读文档，统一游标与结果上限覆盖这组文档。返回 `documentChecks` 核对文档图标和中枢／导航的 `managed` 状态。出现 `nextCursor` 时继续使用同一组文档 ID。

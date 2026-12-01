@@ -1,10 +1,14 @@
 import { createServer } from 'node:net';
 import * as http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createSiYuanServer } from '@/core/server';
+import { createSiYuanServer, createSiYuanServerRuntime } from '@/core/server';
+import { ProjectSourceApprovalQueue, type ProjectSourceApprovalPrompt } from '@/core/project-source-approval';
 import { startHttpMcpServer, type HttpMcpServerHandle } from '@/core/http-transport';
 
 vi.mock('node:http', async () => {
@@ -276,6 +280,66 @@ describe('HTTP MCP concurrency', () => {
         expect(confirm).not.toHaveBeenCalled();
         expect(removedResult.isError).toBe(true);
         expect(vi.mocked(global.fetch).mock.calls.some(([url]) => String(url).includes('/api/sync/performSync'))).toBe(false);
+    });
+
+    it('无表单客户端须经桌面批准后，以原凭据登记并扫描', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'sisyphus-approval-'));
+        vi.stubEnv('SIYUAN_MCP_HOST_ID', 'host-approval-test');
+        const prompts: ProjectSourceApprovalPrompt[] = [];
+        const projectSourceApproval = new ProjectSourceApprovalQueue(prompt => prompts.push(prompt));
+        const runtime = await createSiYuanServerRuntime();
+        try {
+            serverHandle = await startHttpMcpServer({
+                host: '127.0.0.1', port: await getAvailablePort(), token: 'http-test-token',
+                serverFactory: () => createSiYuanServer({ runtime, transportMode: 'http', projectSourceApproval }),
+            });
+            const client = new Client({ name: 'no-form', version: '1' }, { versionNegotiation: { mode: 'auto' } });
+            const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${serverHandle.port}/mcp`),
+                { requestInit: { headers: { Authorization: 'Bearer http-test-token' } } });
+            clients.push(client);
+            transports.push(transport);
+            await client.connect(transport);
+            const startup = await client.callTool({ name: 'system', arguments: { action: 'bootstrap', brief: true } });
+            expect(startup.structuredContent).toMatchObject({ projectSourceConfirmation: { clientForm: false, route: 'siyuan_desktop' } });
+
+            const projectId = 'approval-test';
+            const registryPath = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/projectSourcesV1.json';
+            const file = async (args: Record<string, unknown>) => (await client.callTool({ name: 'file', arguments: args }))
+                .structuredContent as Record<string, unknown>;
+
+            const register = { action: 'register_project_source', projectId, workspaceRoot: root, sourceKind: 'directory' };
+            const pre = await file({ ...register, validateOnly: true });
+            const request = { ...register, requestId: pre.issuedRequestId, expectedStateHash: pre.stateHash };
+            expect(await file(request)).toMatchObject({
+                error: { code: 'project_source_approval_pending' }, writeAttempted: false,
+            });
+            expect(prompts).toHaveLength(1);
+            expect(JSON.parse(prompts[0].preview)).toEqual(request);
+            expect(storedFiles[registryPath]).toBeUndefined();
+            projectSourceApproval.decide(prompts[0].id, true);
+            expect(await file({ ...request, projectId: 'different-project' })).toMatchObject({
+                error: { code: 'preflight_lease_invalid' }, writeAttempted: false,
+            });
+            expect(prompts).toHaveLength(1);
+            expect(await file(request)).toMatchObject({ projectId, safety: { transactionState: 'committed' } });
+            expect(await file(request)).toMatchObject({ replayed: true });
+            expect(prompts).toHaveLength(1);
+
+            const scan = { action: 'scan_project_manifest', projectId };
+            const scanPre = await file({ ...scan, validateOnly: true });
+            const scanRequest = { ...scan, requestId: scanPre.issuedRequestId, expectedStateHash: scanPre.stateHash };
+            const before = storedFiles[registryPath];
+            expect(await file(scanRequest)).toMatchObject({ approval: { status: 'pending' }, writeExecuted: false });
+            expect(storedFiles[registryPath]).toBe(before);
+            expect(prompts).toHaveLength(2);
+            projectSourceApproval.decide(prompts[1].id, true);
+            expect(await file(scanRequest)).toMatchObject({ projectId, safety: { transactionState: 'committed' } });
+            expect(JSON.parse(storedFiles[registryPath]).projects[0].manifest).toBeDefined();
+        } finally {
+            await runtime.close();
+            vi.unstubAllEnvs();
+            rmSync(root, { recursive: true, force: true });
+        }
     });
 
     it('rejects untrusted browser origins before MCP dispatch', async () => {

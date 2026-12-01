@@ -200,16 +200,22 @@ describe('UI refresh integration', () => {
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
     });
 
-    it('keeps block update warning alongside ui refresh metadata', async () => {
+    it('单表格更新完成并刷新界面，无多行截断误报', async () => {
+        client.request = vi.fn(async (endpoint: string) => {
+            if (endpoint === '/api/query/sql') return [{ type: 't' }];
+            if (endpoint === '/api/lute/md2html') return { html: '<table><tr><td>值</td></tr></table>' };
+            return null;
+        });
         const result = await callBlockTool(client, {
             action: 'update',
             id: 'block-1',
             dataType: 'markdown',
-            data: 'line 1\nline 2',
+            data: '| 列 |\n| --- |\n| 值 |',
         }, blockConfig as never, permMgr);
 
         const parsed = parseResult(result);
-        expect(parsed.warning).toMatch(/single-block replacement/);
+        expect(parsed).toMatchObject({ success: true, blockType: 't' });
+        expect(parsed).not.toHaveProperty('warning');
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
     });
 

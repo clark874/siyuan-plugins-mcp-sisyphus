@@ -203,7 +203,25 @@ export default class SiyuanMCP extends Plugin {
         }
 
         try {
-            this.httpLauncher = new HttpServerLauncher(scriptPath);
+            this.httpLauncher = new HttpServerLauncher(scriptPath, {
+                confirmProjectSource: ({ action, preview, expiresAt }) => {
+                    if (Date.now() >= expiresAt) return Promise.resolve(false);
+                    const detail = document.createElement("pre");
+                    detail.style.whiteSpace = "pre-wrap";
+                    detail.style.overflowWrap = "anywhere";
+                    detail.style.maxHeight = "45vh";
+                    detail.style.overflow = "auto";
+                    detail.textContent = preview;
+                    const label = action === "register_project_source" ? "登记项目源" : "刷新项目源清单";
+                    const description = document.createElement("div");
+                    description.textContent = "请核对请求参数。批准仅用于本次请求，须在两分钟内按原参数续接。";
+                    const wrapper = document.createElement("div");
+                    wrapper.append(description, detail);
+                    return new Promise<boolean>(resolve => confirm(
+                        `确认${label}`, wrapper.innerHTML, () => resolve(true), () => resolve(false),
+                    ));
+                },
+            });
             appendHttpLifecycleLog(`[plugin] HTTP launcher initialized: ${scriptPath}`);
             if (this.httpSettings.enabled) {
                 try {

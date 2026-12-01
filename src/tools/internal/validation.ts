@@ -88,7 +88,7 @@ const SEMANTIC_ERROR_CODES: ReadonlySet<string> = new Set([
 ]);
 
 export function createSemanticError(
-    code: 'not_found' | 'ambiguous_path' | 'invalid_path' | 'invalid_arguments' | 'permission_denied',
+    code: 'not_found' | 'ambiguous_path' | 'invalid_path' | 'invalid_arguments' | 'permission_denied' | 'state_changed',
     message: string,
     detailCode?: string,
 ): Error & { code: string; detailCode?: string } {

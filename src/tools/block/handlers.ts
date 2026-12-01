@@ -25,6 +25,7 @@ import {
     BlockUpdateSchema,
 } from '../../core/types';
 import { isMissingBlockError } from '../internal/errorTranslation';
+import { createSemanticError } from '../internal/validation';
 import { createResultResolutionCache, ensurePermissionForDocumentId, resolveDocumentContextById, resolveResultItemContext } from '../internal/context';
 import type { ToolActionHandler } from '../internal/define-tool';
 import { filterItemsByPermission } from '../search';
@@ -33,6 +34,7 @@ import { applyUiRefresh } from '../internal/ui-refresh';
 import { createFootnoteReferenceHint, createSiyuanBlockLinkHint, createUnresolvedBlockRefHint, hasBlockRefIdFallbackAnchors, hasFootnoteReferences, hasSiyuanBlockLinks, normalizeDomInlineRefsAndTags, replaceEditTouchesIndexedInline, replaceSingleKramdownBlockContentInDom } from '../internal/kramdown-safe';
 import { normalizeMarkdownInputRefs, normalizeReplaceEditsRefs } from '../internal/markdown-input';
 import { summarizeMarkdownDiff } from '../../core/write-diagnostics';
+import { VERIFIED_BLOCK_REPLACE_TARGET } from '../../core/write-safety-hash';
 
 
 type RecentUpdatedDocumentSummary = {
@@ -59,7 +61,7 @@ async function getBlockType(client: SiYuanClient, id: string): Promise<string | 
     }
 
     try {
-        const rows = await client.request<unknown[]>('/api/query/sql', {
+        const rows = await client.requestRead<unknown[]>('/api/query/sql', {
             stmt: `SELECT type FROM blocks WHERE id = '${String(id).replace(/\0/g, '').replace(/'/g, "''")}' LIMIT 1`,
         });
         const first = Array.isArray(rows) ? rows[0] : undefined;
@@ -250,7 +252,7 @@ function createUpdateResult(
         }
     }
 
-    if (context.dataType === 'markdown' && /[\r\n]/.test(context.data)) {
+    if (context.dataType === 'markdown' && /[\r\n]/.test(context.data) && context.blockType !== 't' && context.blockType !== 'p') {
         payload.warning = 'block(update) is best for single-block replacement. Multi-line markdown may be truncated to the first line by SiYuan; use block(append), block(prepend), or block(insert) when you need multiple blocks or tables.';
     }
 
@@ -528,6 +530,31 @@ async function syncMindmapsForBlocks(client: SiYuanClient, permMgr: PermissionMa
     return syncEnabledProjectMindmaps(client, permMgr, projects);
 }
 
+async function checkUpdateMarkdown(client: SiYuanClient, blockType: string | undefined, dataType: string, markdown: string) {
+    if (dataType !== 'markdown' || !/[\r\n]/.test(markdown.trim())) return;
+    if (!blockType) throw createSemanticError('state_changed', '暂时无法核对目标块类型，未执行多行更新。');
+    if (blockType !== 'p' && blockType !== 't') return;
+    const { html } = await client.requestRead<{ html?: string }>('/api/lute/md2html', { markdown, mode: '' });
+    const single = blockType === 'p' ? /^<p(?:\s[^>]*)?>[\s\S]*?<\/p>$/u : /^<table(?:\s[^>]*)?>[\s\S]*?<\/table>$/u;
+    const closing = blockType === 'p' ? /<\/p>/giu : /<\/table>/giu;
+    if (typeof html !== 'string' || !single.test(html.trim()) || [...html.matchAll(closing)].length !== 1) {
+        throw createSemanticError('invalid_arguments',
+            '更新内容必须解析为一张表格或一个与目标同类型的段落。新增多个块请用 block.insert。',
+            'block_update_multiple_blocks');
+    }
+}
+
+export async function checkBlockUpdatePreflight(client: SiYuanClient, permissions: PermissionManager, args: Record<string, unknown>) {
+    const parsed = BlockUpdateSchema.parse(args);
+    for (const item of parsed.items ?? [{ id: parsed.id!, dataType: parsed.dataType!, data: parsed.data! }]) {
+        if (item.dataType !== 'markdown' || !/[\r\n]/.test(item.data.trim())) continue;
+        if ((await ensurePermissionForDocumentId(client, permissions, item.id, 'write')).denied) {
+            throw createSemanticError('permission_denied', '无权预检该块的更新。');
+        }
+        await checkUpdateMarkdown(client, await getBlockType(client, item.id), item.dataType, item.data);
+    }
+}
+
 const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = BlockUpdateSchema.parse(rawArgs);
     if (parsed.items) {
@@ -537,9 +564,9 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
         for (const block of items) {
             const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, block.id, 'write');
             if (denied) return denied;
-            if (await getBlockType(client, block.id) === 'av') {
-                databaseBlockIds.push(block.id);
-            }
+            const blockType = await getBlockType(client, block.id);
+            await checkUpdateMarkdown(client, blockType, block.dataType, block.data);
+            if (blockType === 'av') databaseBlockIds.push(block.id);
             reloadIds.add(context.documentId);
         }
         const { result, preservedAttributeCount } = await batchUpdateBlocksPreservingAttrs(client, items);
@@ -561,8 +588,9 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
     }
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.id!, 'write');
     if (denied) return denied;
-    const isDatabaseBlock = await getBlockType(client, parsed.id!) === 'av';
+    const blockType = await getBlockType(client, parsed.id!);
     const data = await normalizeWriteData(client, permMgr, parsed.dataType!, parsed.data!, 'block.update');
+    await checkUpdateMarkdown(client, blockType, parsed.dataType!, data);
     const { result, preservedAttributeCount } = await updateBlockPreservingAttrs(client, {
         id: parsed.id!,
         dataType: parsed.dataType!,
@@ -576,46 +604,75 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
         attributesPreserved: true,
         preservedAttributeCount,
         ...(mindmapSync.length ? { mindmapSync } : {}),
-        ...(isDatabaseBlock ? createDatabaseBlockHint('block.update') : {}),
+        ...(blockType ? { blockType } : {}),
+        ...(blockType === 'av' ? createDatabaseBlockHint('block.update') : {}),
     }), [{ type: 'reloadProtyle', id: context.documentId }]);
 };
 
-async function planBlockReplace(client: Parameters<BlockActionHandler>[0]['client'], permMgr: PermissionManager, parsed: ReturnType<typeof BlockReplaceSchema.parse>) {
-    const current = normalizeKramdownResult(await blockApi.getBlockKramdown(client, parsed.id));
-    const originalContent = typeof current.kramdown === 'string' ? current.kramdown : '';
-    const dom = await blockApi.getBlockDOM(client, parsed.id);
-    const originalDom = typeof dom.dom === 'string' ? dom.dom : '';
+async function findReplaceParagraph(client: SiYuanClient, parentId: string, original: string): Promise<string> {
+    const pending = [parentId];
+    const matches: string[] = [];
+    let count = 0;
+    while (pending.length && matches.length < 2) {
+        const children = await blockApi.getChildBlocks(client, pending.pop()!);
+        count += children.length;
+        if (count > 500) throw createSemanticError('invalid_arguments', '列表过长。请指定要改的段落 ID。');
+        for (const block of children) {
+            if (block.type === 'l' || block.type === 'i') pending.push(block.id);
+            if (block.type === 'p' && typeof block.markdown === 'string' && block.markdown.includes(original)) matches.push(block.id);
+        }
+    }
+    if (matches.length !== 1) throw createSemanticError('invalid_arguments', '列表中须有且只有一个段落匹配。请提供更精确的原文或段落 ID。', 'list_replace_target_ambiguous');
+    return matches[0];
+}
+
+async function planBlockReplace(client: SiYuanClient, permMgr: PermissionManager, parsed: ReturnType<typeof BlockReplaceSchema.parse>) {
     const edits = await normalizeReplaceEditsRefs(client, permMgr, Array.isArray(parsed.edit) ? parsed.edit : [parsed.edit], 'block.replace');
-    return { originalContent, edits, ...replaceSingleKramdownBlockContentInDom(originalContent, originalDom, edits, 'block.replace') };
+    const requestedDom = await blockApi.getBlockDOM(client, parsed.id);
+    const isList = /^\s*<[^>]+\sdata-type=["'](?:NodeList|NodeListItem)["']/u.test(requestedDom?.dom ?? '');
+    const targetId = isList ? await findReplaceParagraph(client, parsed.id, edits[0].old) : parsed.id;
+    if (targetId !== parsed.id && (await ensurePermissionForDocumentId(client, permMgr, targetId, 'write')).denied) {
+        throw createSemanticError('permission_denied', '无权编辑匹配的列表段落。');
+    }
+    const current = normalizeKramdownResult(await blockApi.getBlockKramdown(client, targetId));
+    const originalContent = typeof current.kramdown === 'string' ? current.kramdown : '';
+    const dom = isList ? await blockApi.getBlockDOM(client, targetId) : requestedDom;
+    const originalDom = typeof dom.dom === 'string' ? dom.dom : '';
+    return { targetId, originalContent, edits, ...replaceSingleKramdownBlockContentInDom(originalContent, originalDom, edits, 'block.replace') };
 }
 
 export async function previewBlockReplace(client: Parameters<BlockActionHandler>[0]['client'], permMgr: PermissionManager, args: Record<string, unknown>) {
-    const { originalContent, kramdown } = await planBlockReplace(client, permMgr, BlockReplaceSchema.parse(args));
-    return summarizeMarkdownDiff(originalContent, kramdown);
+    const { originalContent, kramdown, targetId } = await planBlockReplace(client, permMgr, BlockReplaceSchema.parse(args));
+    return { ...summarizeMarkdownDiff(originalContent, kramdown), targetId };
 }
 
 const handleReplace: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = BlockReplaceSchema.parse(rawArgs);
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.id, 'write');
     if (denied) return denied;
-    const { originalContent, edits, kramdown: nextContent, markdown: nextMarkdown, dom: nextDom, summary } = await planBlockReplace(client, permMgr, parsed);
+    const { targetId, originalContent, edits, kramdown: nextContent, markdown: nextMarkdown, dom: nextDom, summary } = await planBlockReplace(client, permMgr, parsed);
+    const expectedTarget = (rawArgs as { [VERIFIED_BLOCK_REPLACE_TARGET]?: string })[VERIFIED_BLOCK_REPLACE_TARGET];
+    if (expectedTarget && targetId !== expectedTarget) {
+        throw createSemanticError('state_changed', '列表段落定位与预检不一致，未执行替换。');
+    }
     const changed = nextContent !== originalContent;
 
     if (changed) {
         const shouldReparseIndexedInline = edits.some(replaceEditTouchesIndexedInline);
         await updateBlockPreservingAttrs(client, {
-            id: parsed.id,
+            id: targetId,
             dataType: shouldReparseIndexedInline ? 'markdown' : 'dom',
             data: shouldReparseIndexedInline ? nextMarkdown : nextDom,
         });
     }
 
-    const mindmapSync = changed ? await syncMindmapsForBlocks(client, permMgr, [parsed.id]) : [];
+    const mindmapSync = changed ? await syncMindmapsForBlocks(client, permMgr, [targetId]) : [];
     return applyUiRefresh(client, createJsonResult({
         success: true,
         ...(mindmapSync.length ? { mindmapSync } : {}),
         action: 'replace',
         id: parsed.id,
+        ...(targetId === parsed.id ? {} : { targetId }),
         changed,
         attributesPreserved: true,
         editsApplied: summary.length,

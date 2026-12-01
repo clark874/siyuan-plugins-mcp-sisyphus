@@ -14,8 +14,8 @@ const playbooks = {
         intent: '阶段定案、成果入库并更新进度',
         entry: 'project.snapshot',
         guide: [
-            '读 `project.snapshot` 对齐现行工作线；`search.check_anchor` 核对拟建原子。已授权写入时为受影响文档建立带名称的 `timeline.create_node`，留存 tag。',
-            '按严格预检续接 `fs.write_atoms`、`fs.link_knowledge`；核对引用索引。登记项目事件后用 `project.advance_projection` 更新投影，再回读状态。',
+            '读 `project.snapshot` 对齐现行工作线；`search.check_anchor` 核对拟建原子。已授权写入时用 `timeline.create_node(documentIds=[...])` 给受影响文档建同一批恢复点，留存回传的标签。',
+            '按严格预检续接 `fs.write_atoms`；同一承载文档的关系用 `fs.link_knowledge(links=[...])` 批量写入双端引用和属性。按回执核对引用索引。登记项目事件后用 `project.advance_projection` 更新投影，再回读状态。',
             '用 `timeline.compare_node` 按文档与 tag 核对变化，按需继续分页。避免手工拼接投影子块与父块哈希，或只重读整篇文档来判断改了哪里。',
         ],
     },
@@ -23,7 +23,7 @@ const playbooks = {
         intent: '检查知识库断链、重复或陈旧溯源',
         entry: 'search.lint',
         guide: [
-            '先用限定范围的 `search.lint` 查看规则命中；查断链时用 `search.list_invalid_refs`，按页核实相关来源。项目绑定或进度问题回读 `project.snapshot` 的 diagnostics。',
+            '先用 `search.lint(documentIds=[...])` 巡检本轮涉及的文档和图标状态；查断链时用 `search.list_invalid_refs`，按页核实相关来源。项目绑定或进度问题回读 `project.snapshot` 的 diagnostics。',
             '核对违规候选与合法例外，给出受影响块和可修复范围。仅执行已授权的修复，之后复查同一规则与块。',
             '避免为这些现成检查手写多表 SQL，也避免按告警数量直接批量修改。',
         ],

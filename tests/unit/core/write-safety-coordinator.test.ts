@@ -83,7 +83,7 @@ describe('严格安全写入协调器', () => {
         permMgr.get = vi.fn(() => 'rwd');
         permMgr.getAll = vi.fn(() => ({ 'nb-1': 'rwd' }));
         const coordinator = new WriteSafetyCoordinator(client);
-        const baseArgs = { action: 'update', id: '20260812000000-abcdefg' };
+        const baseArgs = { action: 'update', id: '20260812000000-abcdefg', dataType: 'markdown', data: '更新正文' };
         const preflight = parseResult(await coordinator.run({
             client, permMgr, category: 'block', action: 'update', args: { ...baseArgs, validateOnly: true }, strictMode: true, execute: vi.fn(),
         }));
