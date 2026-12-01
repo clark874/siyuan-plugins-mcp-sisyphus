@@ -129,7 +129,7 @@ export const AV_ACTION_HINTS: Partial<Record<AvAction, string>> = {
 };
 export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
     register_project_source: 'Register a portable project identity and the exact current-host root.',
-    scan_project_manifest: 'Refresh the bounded A/B/C manifest without returning source content.',
+    scan_project_manifest: '预检回显宿主与当前 Git 修订；无法证实接续既有清单时停止，请核对工作树。',
     resolve_project_source: 'Resolve one registered relative path and report status without reading.',
     read_project_source: 'Read bounded redacted UTF-8 text from a manifest-listed path.',
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',

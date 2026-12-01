@@ -481,19 +481,25 @@ const handlePrepend: BlockActionHandler = async ({ client, permMgr, rawArgs }) =
     }, data)), [{ type: 'reloadProtyle', id: context.documentId }]);
 };
 
-const handleAppend: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
+export async function prepareBlockAppend(client: SiYuanClient, permMgr: PermissionManager, rawArgs: Record<string, unknown>) {
     const parsed = BlockAppendSchema.parse(rawArgs);
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.parentID, 'write');
-    if (denied) return denied;
+    if (denied) return { parsed, context, rejected: denied };
     if (parsed.parentID !== context.documentId) {
         const current = await blockApi.getBlockDOM(client, parsed.parentID);
         if (/^\s*<[^>]+\sdata-type=["']NodeHeading["']/.test(current?.dom ?? '')) {
-            return { ...createJsonResult({ error: {
+            return { parsed, context, rejected: { ...createJsonResult({ error: {
                 type: 'validation_error', code: 'append_parent_is_heading', blockId: parsed.parentID,
                 message: '标题块没有子块。请用 block.insert 的 previousID 指定这个标题或该节最后一个块，以插入同级块。',
-            } }), isError: true };
+            } }), isError: true } };
         }
     }
+    return { parsed, context };
+}
+
+const handleAppend: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
+    const { parsed, context, rejected } = await prepareBlockAppend(client, permMgr, rawArgs);
+    if (rejected) return rejected;
     const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.append');
     const result = await blockApi.appendBlock(client, parsed.dataType, data, parsed.parentID);
     if (extractBatchInsertCreatedBlockIds(result).length === 0) {

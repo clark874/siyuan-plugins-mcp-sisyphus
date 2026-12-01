@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildDefaultToolConfig, MCP_TOOLS_CONFIG_API_PATH } from '@/core/config';
 import { listAllTools } from '@/core/tool-registry';
+import { ProjectAdvanceProjectionSchema } from '@/core/types';
 import { callProjectTool, listProjectTools } from '@/tools/project';
+import { advanceProjectProjection, readProjectProjectionWriteState } from '@/tools/project/progress-write';
 import { createMockClient } from '../../helpers/mock-client';
 import { createMockPermissionManager } from '../../helpers/mock-permissions';
 import { parseResult } from '../../helpers/parse-result';
@@ -25,6 +27,58 @@ describe('project tool', () => {
         expect(tool.inputSchema.properties.action).toBeDefined();
         expect(JSON.stringify(tool.inputSchema)).toContain('projectName');
         expect(listAllTools(buildDefaultToolConfig()).find((item) => item.name === 'project')?.annotations?.readOnlyHint).toBe(false);
+    });
+
+    it('把项目状态和概览的版本同步绑定在同一预检和事务中', async () => {
+        const [page, profile, state, event, item, paragraph, hub] = ['page000', 'profile', 'state00', 'event00', 'item000', 'para000', 'hub0000']
+            .map(suffix => `20261201100000-${suffix}`);
+        const input = ProjectAdvanceProjectionSchema.parse({
+            action: 'advance_projection', projectId: 'project-a', workstream: 'project', eventId: event,
+            occurredAt: '2026-12-01T10:00:00Z', versions: { code: 'v0.24.1' },
+        });
+        const projectAttr = (role: string) => ({ 'custom-progress-project-id': input.projectId, 'custom-progress-role': role });
+        const version = 'custom-progress-code-version';
+        const attrs: Record<string, Record<string, string>> = {
+            [profile]: { ...projectAttr('project-profile'), [version]: '0.23.0' },
+            [state]: { ...projectAttr('project-state'), [version]: '0.23.1' },
+            [event]: { ...projectAttr('event'), 'custom-progress-occurred-at': input.occurredAt },
+        };
+        let dom = '<div><div contenteditable="true">最近事件：无</div></div>';
+        const request = vi.fn(async (endpoint: string, body) => {
+            if (endpoint.endsWith('/sql')) {
+                const sql: string = body.stmt;
+                if (sql.includes("'project-progress-page'")) return [{ id: page }];
+                if (sql.includes("'project-profile'")) return [{ id: profile, root_id: page }];
+                if (sql.includes('b.created')) return [{ id: event, box: 'nb', created: '20261201100000' }];
+                const id = sql.includes(hub) ? hub : page;
+                return [{ id, root_id: id, box: 'nb', path: `/${id}.sy` }];
+            }
+            if (endpoint.endsWith('/getDocInfo')) return { rootID: page };
+            if (endpoint.endsWith('/getBlockAttrs')) return attrs[body.id];
+            if (endpoint.endsWith('/batchGetBlockAttrs')) return Object.fromEntries(body.ids.map((id: string) => [id, attrs[id]]));
+            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: 'l' }]
+                : body.id === state ? [{ id: item, type: 'i', markdown: '- 最近事件：无' }]
+                : [{ id: paragraph, type: 'p', markdown: '最近事件：无' }];
+            if (endpoint.endsWith('/getBlockDOMs')) return { [paragraph]: dom };
+            if (endpoint === '/api/transactions') for (const operation of body.transactions[0].doOperations) {
+                if (operation.action === 'setAttrs') Object.assign(attrs[operation.id], JSON.parse(operation.data));
+                if (operation.action === 'update') dom = operation.data;
+            }
+        });
+        const client = createMockClient({
+            request,
+            readFile: async () => JSON.stringify({ schemaVersion: 1, projects: [{ projectId: input.projectId, hubBlockId: hub, bindings: {} }] }),
+        });
+        const permissions = createMockPermissionManager();
+        const preflight = await readProjectProjectionWriteState(client, permissions, input);
+        expect(preflight.targetIds).toContain(profile);
+        attrs[profile][version] = '0.23.2';
+        await expect(advanceProjectProjection(client, permissions, input, preflight.hash)).rejects.toMatchObject({ code: 'state_changed' });
+        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/transactions')).toHaveLength(0);
+        const current = await readProjectProjectionWriteState(client, permissions, input);
+        await expect(advanceProjectProjection(client, permissions, input, current.hash)).resolves.toMatchObject({ status: 'advanced', profileId: profile });
+        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/transactions')).toHaveLength(1);
+        expect([attrs[state][version], attrs[profile][version]]).toEqual(['0.24.1', '0.24.1']);
     });
 
     it('按显式代码版本与登记工作树比较，区分发布、安装和运行声明', async () => {

@@ -16,18 +16,39 @@ function success(payload: Record<string, unknown>) {
 describe('严格安全写入协调器', () => {
     it('为仅需请求编号的新增动作签发编号且不执行', async () => {
         const execute = vi.fn();
-        const client = { readFile: vi.fn(async () => { throw new Error('HTTP error: 404 Not Found'); }), requestRead: vi.fn() } as never;
+        const parentID = '20260821000000-parent1';
+        const client = {
+            requestRead: vi.fn(async () => [{ id: parentID, root_id: parentID, box: 'nb-1', path: '/doc.sy', type: 'd' }]),
+        } as never;
         const result = parseResult(await new WriteSafetyCoordinator(client).run({
             client,
-            permMgr: createMockPermissionManager(),
+            permMgr: createMockPermissionManager({ canWrite: () => true }),
             category: 'block',
             action: 'append',
-            args: { action: 'append', parentID: '20260821000000-parent1', dataType: 'markdown', data: '新增正文', validateOnly: true },
+            args: { action: 'append', parentID, dataType: 'markdown', data: '新增正文', validateOnly: true },
             strictMode: true,
             execute,
         }));
         expect(result).toMatchObject({ validateOnly: true, writeExecuted: false, mutationProtocol: 'request-id-only' });
         expect(result.issuedRequestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('标题追加在严格预检阶段拒绝且不签发请求编号', async () => {
+        const parentID = '20260821000000-heading';
+        const execute = vi.fn();
+        const requestRead = vi.fn(async (endpoint: string) => endpoint === '/api/query/sql'
+            ? [{ id: parentID, root_id: 'doc-1', box: 'nb-1', path: '/doc-1.sy', type: 'h' }]
+            : { dom: '<div data-node-id="20260821000000-heading" data-type="NodeHeading">标题</div>' });
+        const client = { requestRead } as never;
+        const result = parseResult(await new WriteSafetyCoordinator(client).run({
+            client, permMgr: createMockPermissionManager({ canWrite: () => true }),
+            category: 'block', action: 'append', args: { action: 'append', parentID, dataType: 'markdown', data: '正文', validateOnly: true },
+            strictMode: true, execute,
+        }));
+        expect(result).toMatchObject({ validateOnly: true, writeAttempted: false, writeExecuted: false,
+            error: { code: 'append_parent_is_heading', blockId: parentID } });
+        expect(result.issuedRequestId).toBeUndefined();
         expect(execute).not.toHaveBeenCalled();
     });
 

@@ -9,7 +9,7 @@ import { getRepoTagSnapshots } from '../api/repo';
 import * as searchApi from '../api/search';
 import { validateBlockAttributeMutations } from './attribute-governance';
 import type { PermissionManager } from './permissions';
-import type { ToolResult } from '../tools/internal/shared';
+import { createErrorResult, type ToolResult } from '../tools/internal/shared';
 import { stringifyToolJson } from '../tools/internal/json-serialization';
 import {
     listDocumentBlocksInTreeOrder,
@@ -214,6 +214,19 @@ export class WriteSafetyCoordinator {
                 });
             }
         } else if (validateOnly) {
+            if (category === 'block' && action === 'append') {
+                const { prepareBlockAppend } = await import('../tools/block/handlers');
+                let rejected: ToolResult | undefined;
+                try {
+                    ({ rejected } = await prepareBlockAppend(client, permMgr, args));
+                } catch (error) {
+                    rejected = createErrorResult(error, { tool: category, action, rawArgs: args });
+                }
+                if (rejected) return jsonResult({
+                    ...parseResultObject(rejected), action, success: false, validateOnly: true,
+                    writeSafetyMode: 'strict', writeAttempted: false, writeExecuted: false, transactionState: 'rejected',
+                }, true);
+            }
             if (category === 'fs' && action === 'write') {
                 try {
                     await checkFsWritePreflight(client, permMgr, args);
@@ -252,7 +265,8 @@ export class WriteSafetyCoordinator {
             return fromSafetyError(error);
         }
 
-        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress');
+        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress')
+            || category === 'file' && action === 'scan_project_manifest';
         const safeArgs = stripSafetyFields(args);
         const executionArgs = verifiesExecutionPlan && before
             ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash }
@@ -564,6 +578,10 @@ async function probeCurrentStateWithoutAutomation(
         return readAvViewWriteState(client, permMgr, args);
     } else if (category === 'av' && typeof args.avID === 'string') {
         state.av = await client.requestRead('/api/av/getAttributeView', { id: args.avID });
+    } else if (category === 'file' && action === 'scan_project_manifest') {
+        const { FileScanProjectManifestSchema } = await import('./types');
+        const { readProjectManifestScanState } = await import('./project-sources');
+        return readProjectManifestScanState(client, FileScanProjectManifestSchema.parse(args));
     } else if (category === 'file') {
         await appendFileState(client, action, args, state);
     } else if (category === 'project' && action === 'sync_mindmap') {
@@ -753,7 +771,7 @@ async function appendFileState(
     args: Record<string, unknown>,
     state: Record<string, unknown>,
 ): Promise<void> {
-    if ((action === 'register_project_source' || action === 'scan_project_manifest') && typeof args.projectId === 'string') {
+    if (action === 'register_project_source' && typeof args.projectId === 'string') {
         const { readProjectSourceState } = await import('./project-sources');
         state.projectSource = await readProjectSourceState(client, args.projectId);
         return;
@@ -1185,6 +1203,7 @@ function fromSafetyError(error: unknown): ToolResult {
         ? String((error as { code: string }).code)
         : 'write_safety_failed';
     const details = isRecord(error) ? {
+        ...(typeof error.detailCode === 'string' ? { detailCode: error.detailCode } : {}),
         ...(Array.isArray(error.diagnostics) ? { diagnostics: error.diagnostics } : {}),
         ...(Array.isArray(error.blockingDiagnostics) ? { blockingDiagnostics: error.blockingDiagnostics } : {}),
     } : {};

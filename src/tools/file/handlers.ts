@@ -1,4 +1,5 @@
 import type { FileAction } from '../../core/config';
+import { VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
 import {
     FileIdentifyProjectSchema,
     FileListProjectSourcesSchema,
@@ -27,7 +28,8 @@ const handleIdentifyProject: ToolActionHandler = async ({ client, rawArgs }) => 
 const handleScanProjectManifest: ToolActionHandler = async ({ client, rawArgs }) => {
     const parsed = FileScanProjectManifestSchema.parse(rawArgs);
     const { scanProjectManifest } = await import('../../core/project-sources');
-    return createJsonResult(await scanProjectManifest(client, parsed));
+    const verifiedStateHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
+    return createJsonResult(await scanProjectManifest(client, parsed, { verifiedStateHash }));
 };
 
 const handleResolveProjectSource: ToolActionHandler = async ({ client, rawArgs }) => {

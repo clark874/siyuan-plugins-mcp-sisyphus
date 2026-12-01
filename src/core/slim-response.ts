@@ -137,6 +137,7 @@ function slimError(error: Record<string, unknown>): Record<string, unknown> {
         'suggestions',
         'hint',
         'issuedRequestId',
+        'detailCode',
         'blockId',
         'documentId',
         'notebook',

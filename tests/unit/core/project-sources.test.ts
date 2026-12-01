@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { resolveProjectSourceHostId } from '@/core/project-source-host';
 
 import {
     PROJECT_SOURCE_REGISTRY_PATH,
@@ -45,6 +46,23 @@ function createDirectoryProject() {
 }
 
 describe('project source registry', () => {
+    it('首次沿用已有编号，此后系统主机名变化不切换绑定', () => {
+        const home = mkdtempSync(path.join(os.tmpdir(), 'sisyphus-host-'));
+        vi.stubEnv('SIYUAN_MCP_HOST_ID', '');
+        const userHome = vi.spyOn(os, 'homedir').mockReturnValue(home);
+        const hostname = vi.spyOn(os, 'hostname').mockReturnValue('macbook.local');
+        try {
+            const stable = resolveProjectSourceHostId();
+            hostname.mockReturnValue('macbook-5.local');
+            expect(resolveProjectSourceHostId()).toBe(stable);
+            expect(readFileSync(path.join(home, '.siyuan-sisyphus', 'project-source-host-id'), 'utf8').trim()).toBe(stable);
+        } finally {
+            userHome.mockRestore();
+            hostname.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('initializes when SiYuan returns a missing-file JSON envelope', async () => {
         const root = createDirectoryProject();
         const files = new Map<string, string>();
@@ -497,6 +515,17 @@ describe('project source registry', () => {
             reason: 'binding_not_available',
         });
         expect(read).not.toHaveProperty('content');
+        const updated = await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' });
+        execFileSync('git', ['-C', root, 'checkout', '-q', 'HEAD~1']);
+        await expect(scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' }))
+            .rejects.toMatchObject({ detailCode: 'project_manifest_revision_not_forward' });
+        expect((await readProjectSourceState(client, 'git-project', { hostId: 'host-test' })).record?.manifest?.revision)
+            .toBe(updated.revision);
+
+        await registerProjectSource(client, { projectId: 'git-project', workspaceRoot: root, sourceKind: 'git' }, { hostId: 'host-test' });
+        await scanProjectManifest(client, { projectId: 'git-project' }, { hostId: 'host-test' });
+        expect((await readProjectSourceState(client, 'git-project', { hostId: 'host-test' })).record?.bindings['host-test'])
+            .not.toHaveProperty('registeredAgainstManifestHash');
     });
 
     it('does not report a dirty Git file as revision verified', async () => {

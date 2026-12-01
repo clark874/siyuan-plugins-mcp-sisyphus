@@ -1,7 +1,6 @@
 import childProcess from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import util from 'node:util';
 
@@ -15,6 +14,7 @@ import {
     PROJECT_SOURCE_ROLES,
     PROJECT_SOURCE_STATUSES,
 } from './project-source-contract';
+import { resolveProjectSourceHostId } from './project-source-host';
 import { hashWriteState } from './write-safety-hash';
 
 export const PROJECT_SOURCE_REGISTRY_PATH = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/projectSourcesV1.json';
@@ -80,6 +80,7 @@ export interface ProjectHostBinding {
     checkoutKind: 'git-clone' | 'git-worktree' | 'plain-directory';
     revision: string;
     verifiedAt: string;
+    registeredAgainstManifestHash?: string;
     access: ProjectSourceAccess;
     status: ProjectSourceStatus;
 }
@@ -204,7 +205,7 @@ function now(): string {
     return new Date().toISOString();
 }
 
-type ProjectSourceSemanticErrorCode = 'not_found' | 'invalid_path' | 'invalid_arguments';
+type ProjectSourceSemanticErrorCode = 'not_found' | 'invalid_path' | 'invalid_arguments' | 'state_changed';
 
 function projectSourceSemanticError(
     code: ProjectSourceSemanticErrorCode,
@@ -314,16 +315,6 @@ function optionalBlockId(value: string | undefined, field: string): string | und
         throw new Error(`${field} must be a stable SiYuan block ID.`);
     }
     return normalized;
-}
-
-function resolveHostId(options: ProjectSourceRuntimeOptions): string {
-    const explicit = options.hostId?.trim() || process.env.SIYUAN_MCP_HOST_ID?.trim();
-    if (explicit) {
-        if (!/^[a-z0-9][a-z0-9._:-]{2,127}$/i.test(explicit)) throw new Error('hostId has an invalid format.');
-        return explicit;
-    }
-    const fingerprint = [os.hostname(), os.platform(), os.arch(), os.homedir()].join('\n');
-    return `host-${crypto.createHash('sha256').update(fingerprint).digest('hex').slice(0, 24)}`;
 }
 
 function emptyRegistry(): ProjectSourceRegistry {
@@ -485,7 +476,7 @@ export async function registerProjectSource(
     const repository = checkout.repository
         ?? requestedRepository
         ?? (existing?.sourceKind === input.sourceKind ? existing.repository : undefined);
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const timestamp = now();
     const coreFiles = normalizeCoreFiles(input.coreFiles ?? existing?.coreFiles);
     const exclusions = normalizeExclusions(input.exclusions ?? existing?.exclusions);
@@ -510,6 +501,7 @@ export async function registerProjectSource(
         checkoutKind: checkout.checkoutKind,
         revision: checkout.revision,
         verifiedAt: timestamp,
+        ...(existing?.manifest && !portableChanged ? { registeredAgainstManifestHash: existing.manifest.manifestHash } : {}),
         access: input.access ?? existing?.bindings[hostId]?.access ?? 'read-only',
         status: 'available',
     };
@@ -687,13 +679,61 @@ function sourceFileType(relativePath: string): string {
     return extension ? extension.slice(1) : 'no_extension';
 }
 
+async function getScanBinding(record: ProjectSourceRecord, hostId: string) {
+    const binding = record.bindings[hostId];
+    if (!binding) {
+        throw projectSourceSemanticError(
+            'not_found',
+            'project_source_binding_missing',
+            `当前宿主没有项目源绑定：${record.projectId}。请核对工作树后登记。`,
+        );
+    }
+    const root = await fs.promises.realpath(binding.workspaceRoot);
+    const checkout = await inspectCheckout(root, record.sourceKind);
+    if (record.sourceKind === 'git' && record.repository && checkout.repository !== record.repository) {
+        throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '当前工作树的 Git 来源与登记不一致；未刷新清单。');
+    }
+    const manifest = record.manifest;
+    const confirmedRebind = manifest && binding.revision === checkout.revision
+        && binding.registeredAgainstManifestHash === manifest.manifestHash;
+    if (record.sourceKind === 'git' && manifest && manifest.revision !== checkout.revision && !confirmedRebind) {
+        try {
+            await runGit(root, ['merge-base', '--is-ancestor', manifest.revision, checkout.revision]);
+        } catch {
+            throw projectSourceSemanticError(
+                'state_changed', 'project_manifest_revision_not_forward',
+                `当前工作树 ${checkout.revision.slice(0, 12)} 无法证实接续清单 ${manifest.revision.slice(0, 12)}。请先核对工作树；如确需切换历史，明确重新登记后再扫描。`,
+            );
+        }
+    }
+    return { binding, root, checkout };
+}
+
+export async function readProjectManifestScanState(client: SiYuanClient, input: ScanProjectManifestInput) {
+    const projectId = normalizeProjectId(input.projectId);
+    const hostId = resolveProjectSourceHostId();
+    const registry = await readRegistry(client);
+    const record = registry.projects.find(item => item.projectId === projectId);
+    if (!record) throw projectNotRegisteredError(projectId, registry);
+    const { root, checkout } = await getScanBinding(record, hostId);
+    return {
+        hash: hashWriteState({ record, hostId, root, checkout }),
+        targetIds: [projectId],
+        summary: {
+            projectId, bindingHostId: hostId, sourceKind: record.sourceKind,
+            currentRevision: record.sourceKind === 'git' ? checkout.revision : null,
+            manifestRevision: record.manifest?.revision ?? null,
+        },
+    };
+}
+
 export async function scanProjectManifest(
     client: SiYuanClient,
     input: ScanProjectManifestInput,
-    options: ProjectSourceRuntimeOptions = {},
+    options: ProjectSourceRuntimeOptions & { verifiedStateHash?: string } = {},
 ) {
     const projectId = normalizeProjectId(input.projectId);
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const maxEntries = input.maxEntries ?? DEFAULT_MAX_ENTRIES;
     const maxHashBytes = input.maxHashBytes ?? DEFAULT_MAX_HASH_BYTES;
     const maxTotalHashBytes = input.maxTotalHashBytes ?? DEFAULT_MAX_TOTAL_HASH_BYTES;
@@ -709,17 +749,10 @@ export async function scanProjectManifest(
     const registry = await readRegistry(client);
     const record = registry.projects.find((item) => item.projectId === projectId);
     if (!record) throw projectNotRegisteredError(projectId, registry);
-    const binding = record.bindings[hostId];
-    if (!binding) {
-        throw projectSourceSemanticError(
-            'not_found',
-            'project_source_binding_missing',
-            `Project source has no binding for the current host: ${projectId}`,
-        );
+    const { binding, root, checkout } = await getScanBinding(record, hostId);
+    if (options.verifiedStateHash && hashWriteState({ record, hostId, root, checkout }) !== options.verifiedStateHash) {
+        throw projectSourceSemanticError('state_changed', 'project_source_checkout_changed', '预检后项目源或 Git HEAD 已变化；未刷新清单，请重新预检。');
     }
-    const root = await fs.promises.realpath(binding.workspaceRoot);
-    ensureWithinRoot(root, root);
-    const checkout = await inspectCheckout(root, record.sourceKind);
     const collected = record.coverage === 'tracked'
         ? { paths: await collectTrackedPaths(root), exclusions: [] as ProjectManifestExclusion[] }
         : await collectFilesystemPaths(root, record.coverage === 'complete' ? [] : record.includePaths, record.exclusions, maxEntries);
@@ -835,17 +868,27 @@ export async function scanProjectManifest(
         ...stableManifestCore,
         manifestHash: hashWriteState(stableManifestCore),
     };
+    if (record.sourceKind === 'git' && await runGit(root, ['rev-parse', 'HEAD']) !== checkout.revision) {
+        throw projectSourceSemanticError('state_changed', 'project_source_revision_changed_during_scan', '扫描期间 Git HEAD 发生变化，未刷新清单，请重新预检。');
+    }
+    const latestRegistry = await readRegistry(client);
+    const latestIndex = latestRegistry.projects.findIndex(item => item.projectId === projectId);
+    if (latestIndex < 0 || hashWriteState(latestRegistry.projects[latestIndex]) !== hashWriteState(record)) {
+        throw projectSourceSemanticError('state_changed', 'project_manifest_registration_changed', '扫描期间登记或清单发生变化，未刷新清单，请重新预检。');
+    }
     record.revision = revision;
     record.manifest = manifest;
     record.updatedAt = now();
+    const { registeredAgainstManifestHash: _usedPermission, ...retainedBinding } = binding;
     record.bindings[hostId] = {
-        ...binding,
+        ...retainedBinding,
         workspaceRoot: root,
         revision,
         verifiedAt: now(),
         status: 'available',
     };
-    await writeRegistry(client, registry);
+    latestRegistry.projects[latestIndex] = record;
+    await writeRegistry(client, latestRegistry);
     return {
         projectId,
         coverage: manifest.coverage,
@@ -869,7 +912,7 @@ export async function resolveProjectSource(
 ) {
     const projectId = normalizeProjectId(input.projectId);
     const relativePath = normalizeProjectRelativePath(input.relativePath);
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const registry = await readRegistry(client);
     const record = registry.projects.find((item) => item.projectId === projectId);
     if (!record) throw projectNotRegisteredError(projectId, registry);
@@ -975,7 +1018,7 @@ export async function readProjectSource(
     const projectId = normalizeProjectId(input.projectId);
     const relativePath = normalizeProjectRelativePath(input.relativePath);
     const { offset, limit } = validReadWindow(input);
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const registry = await readRegistry(client);
     const record = registry.projects.find((item) => item.projectId === projectId);
     if (!record) throw projectNotRegisteredError(projectId, registry);
@@ -1154,7 +1197,7 @@ export async function listProjectSources(
     input: ListProjectSourcesInput,
     options: ProjectSourceRuntimeOptions = {},
 ) {
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const page = input.page ?? 1;
     const pageSize = input.pageSize ?? 20;
     if (!Number.isSafeInteger(page) || page < 1) throw new Error('page must be a positive integer.');
@@ -1279,7 +1322,7 @@ export async function matchProjectSourceByCwd(
         };
     }
 
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const registry = await readRegistry(client);
     const matches: Array<{
         record: ProjectSourceRecord;
@@ -1376,7 +1419,7 @@ export async function readProjectSourceState(
     options: ProjectSourceRuntimeOptions = {},
 ) {
     const projectId = normalizeProjectId(projectIdValue);
-    const hostId = resolveHostId(options);
+    const hostId = resolveProjectSourceHostId(options.hostId);
     const registry = await readRegistry(client);
     const record = registry.projects.find((item) => item.projectId === projectId);
     const binding = record?.bindings[hostId];

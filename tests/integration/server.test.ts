@@ -126,7 +126,7 @@ describe('MCP 服务集成', () => {
 
     it('完整传递带前导零的写入编号，拒绝截短值且提供恢复指引', async () => {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(0x01a22f2d0d71);
-        const args = { action: 'append', parentID: '20260821000000-parent1', dataType: 'markdown', data: '正文' };
+        const args = { action: 'prepend', parentID: '20260821000000-parent1', dataType: 'markdown', data: '正文' };
         try {
             const preflight = await client.callTool({ name: 'block', arguments: { ...args, validateOnly: true } });
             const id = (preflight.structuredContent as { issuedRequestId?: string })?.issuedRequestId;
