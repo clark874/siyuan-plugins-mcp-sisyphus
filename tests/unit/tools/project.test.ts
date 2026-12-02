@@ -30,7 +30,7 @@ describe('project tool', () => {
     });
 
     it('只写权威状态的版本，并支持段落状态的无正文游标推进', async () => {
-        const [page, profile, state, event, item, paragraph, hub] = ['page000', 'profile', 'state00', 'event00', 'item000', 'para000', 'hub0000']
+        const [page, profile, state, event, item, paragraph, hub, coordination] = ['page000', 'profile', 'state00', 'event00', 'item000', 'para000', 'hub0000', 'coord00']
             .map(suffix => `20261201100000-${suffix}`);
         const input = ProjectAdvanceProjectionSchema.parse({
             action: 'advance_projection', projectId: 'project-a', workstream: 'project', eventId: event,
@@ -41,6 +41,7 @@ describe('project tool', () => {
         const attrs: Record<string, Record<string, string>> = {
             [profile]: { ...projectAttr('project-profile'), [version]: '0.23.0' },
             [state]: { ...projectAttr('project-state'), [version]: '0.23.1' },
+            [coordination]: { ...projectAttr('workstream-state'), 'custom-progress-workstream': 'coordination' },
             [event]: { ...projectAttr('event'), 'custom-progress-occurred-at': input.occurredAt },
         };
         const eventRows = [{ id: event, box: 'nb', created: '20261201100000' }];
@@ -51,14 +52,17 @@ describe('project tool', () => {
                 const sql: string = body.stmt;
                 if (sql.includes("'project-progress-page'")) return [{ id: page }];
                 if (sql.includes("'project-profile'")) return [{ id: profile, root_id: page }];
-                if (sql.includes('b.created')) return eventRows;
+                if (sql.includes('b.created')) {
+                    const stream = sql.match(/name='custom-progress-workstream' AND value='([^']+)'/)?.[1];
+                    return stream ? eventRows.filter(row => attrs[row.id]?.['custom-progress-workstream'] === stream) : eventRows;
+                }
                 const id = sql.includes(hub) ? hub : page;
                 return [{ id, root_id: id, box: 'nb', path: `/${id}.sy` }];
             }
             if (endpoint.endsWith('/getDocInfo')) return { rootID: page };
             if (endpoint.endsWith('/getBlockAttrs')) return attrs[body.id];
             if (endpoint.endsWith('/batchGetBlockAttrs')) return Object.fromEntries(body.ids.map((id: string) => [id, attrs[id]]));
-            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: stateType }]
+            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: stateType }, { id: coordination, type: 'l' }]
                 : body.id === state ? [{ id: item, type: 'i', markdown: '- 最近事件：无' }]
                 : [{ id: paragraph, type: 'p', markdown: '最近事件：无' }];
             if (endpoint.endsWith('/getBlockDOMs')) return { [paragraph]: dom };
@@ -85,6 +89,12 @@ describe('project tool', () => {
         await expect(readProjectProjectionWriteState(client, permissions, input)).rejects.toMatchObject({ code: 'state_changed', diagnostics: [{
             code: 'projection_event_outdated', currentHead: { id: latest, eventId: 'latest', workstream: 'validation',
                 occurredAt: '2026-12-01T11:00:00.000Z', sourceSession: { provider: 'codex', sessionId: 'session-latest' } },
+        }] });
+        await expect(readProjectProjectionWriteState(client, permissions, {
+            ...input, workstream: 'validation', eventId: latest, occurredAt: '2026-12-01T11:00:00Z',
+        })).rejects.toMatchObject({ code: 'invalid_arguments', diagnostics: [{
+            code: 'projection_state_missing', requestedWorkstream: 'validation', blockIds: [page],
+            availableWorkstreams: ['coordination', 'project'], currentHead: { id: latest, workstream: 'validation' },
         }] });
         eventRows.pop();
         const preflight = await readProjectProjectionWriteState(client, permissions, input);
@@ -164,8 +174,16 @@ describe('project tool', () => {
             expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch', blockId: 'state' }));
             expect(JSON.stringify(result)).not.toContain(root);
 
+            attrs.state['custom-progress-code-version'] = '0.14.10';
+            const lagged = await snapshot();
+            expect(lagged.diagnostics).toContainEqual(expect.objectContaining({ code: 'project_version_lags_checkout',
+                blockId: 'state', declaredVersion: '0.14.10', checkoutVersion: '0.15.0' }));
+            expect(lagged.diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch' }));
+
             attrs.state['custom-progress-code-version'] = '0.15.0';
-            expect((await snapshot()).diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch' }));
+            const aligned = await snapshot();
+            expect(aligned.diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_checkout_version_mismatch' }));
+            expect(aligned.diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_version_lags_checkout' }));
             delete attrs.state['custom-progress-runtime-version'];
             expect((await snapshot()).sourceFreshness).toMatchObject({
                 declared: { runtime: { version: '0.18.3', source: 'legacy_project_profile' } },
@@ -175,6 +193,7 @@ describe('project tool', () => {
             const dirty = await snapshot();
             expect(dirty.sourceFreshness.checkout).toMatchObject({ version: '0.15.1', revisionVerified: false });
             expect(dirty.diagnostics).toContainEqual(expect.objectContaining({ code: 'project_checkout_version_unverified' }));
+            expect(dirty.diagnostics).not.toContainEqual(expect.objectContaining({ code: 'project_version_lags_checkout' }));
 
             const open = vi.spyOn(fs.promises, 'open');
             try {
@@ -236,7 +255,7 @@ describe('project tool', () => {
                 'custom-provenance-target-atom-ids': '["atom-1"]',
                 'custom-progress-role': 'event',
                 'custom-progress-schema': '1',
-                'custom-progress-workstream': 'analysis',
+                'custom-progress-workstream': 'sisyphus-release',
                 'custom-progress-kind': 'knowledge',
             },
             session: {
@@ -284,7 +303,7 @@ describe('project tool', () => {
             artifacts: { id: 'artifacts', root_id: 'page', box: 'nb', path: '/page.sy', content: 'Artifacts', type: 'p' },
             state: { id: 'state', root_id: 'page', parent_id: 'page', box: 'nb', path: '/page.sy', content: 'Current Project State', type: 'h', sort: 10 },
             'state-body': { id: 'state-body', root_id: 'page', parent_id: 'page', box: 'nb', path: '/page.sy', content: 'State body', type: 'p', sort: 20 },
-            workstream: { id: 'workstream', root_id: 'page', box: 'nb', path: '/page.sy', content: 'Workstream', type: 'p' },
+            workstream: { id: 'workstream', root_id: 'page', parent_id: 'workstream-heading', box: 'nb', path: '/page.sy', content: 'Workstream', type: 'p' },
             event: { id: 'event', root_id: 'hub', box: 'nb', path: '/hub.sy', content: 'Event', type: 'p', created: '20260904010000' },
             backfill: { id: 'backfill', root_id: 'hub', box: 'nb', path: '/hub.sy', content: 'Backfill', type: 'p', created: '20260905010000' },
             session: { id: 'session', root_id: 'hub', box: 'nb', path: '/hub.sy', content: 'Session', type: 'p' },
@@ -350,6 +369,7 @@ describe('project tool', () => {
                     return Object.fromEntries((body?.ids as string[]).map((id) => [id, id === 'artifacts' ? '- output | result.txt | current\n- overview.txt' : rows[id]?.content || '']));
                 }
                 if (endpoint === '/api/block/getChildBlocks') {
+                    if (body?.id === 'page') return [rows.state, rows.workstream];
                     const values = body?.id === 'state'
                         ? ['- 当前焦点：界面摘要', '- **当前进展（2026-11-30 核对；区间：全量）** ：完整进展', '- 关键产物：overview.txt']
                         : ['- 当前进展(日期已核对)：工作线进展', `- 产物：[工作线结果](file://${path.join(fs.realpathSync(workspaceRoot), 'result.txt')})；/tmp/other/overview.txt；overview.txt.old`];
@@ -371,7 +391,10 @@ describe('project tool', () => {
                 complete: true,
                 scannedCount: 2,
                 projectHead: { id: 'event' },
-                workstreamHeads: [{ workstream: 'analysis', id: 'event' }],
+                workstreamHeads: [
+                    { workstream: 'analysis', id: 'event', hasStateBlock: true },
+                    { workstream: 'sisyphus-release', id: 'backfill', hasStateBlock: false },
+                ],
             });
             expect(result.knowledgeProducts[0]).toMatchObject({ id: 'atom-1', name: 'atom-one', verificationStatus: 'source-checked' });
             expect(result.knowledgeProducts).toHaveLength(20);
@@ -386,9 +409,12 @@ describe('project tool', () => {
             expect(result.artifacts[0].resolvedPath).toBe(path.join(fs.realpathSync(workspaceRoot), 'result.txt'));
             expect(result.artifacts[0].resolvedPath.length).toBeGreaterThan(320);
             const requestSpy = vi.spyOn(client, 'requestRead');
-            const compact = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'compact', workstreams: ['analysis'] }, buildDefaultToolConfig().project, permissions));
+            const compact = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'compact' }, buildDefaultToolConfig().project, permissions));
             expect(compact).toMatchObject({ view: 'compact', status: 'ready', project: { bindingStatus: 'available' },
-                current: { id: 'state', lastEventId: 'event' }, projectHead: { id: 'event' }, workstreamHeads: [{ id: 'event', workstream: 'analysis' }],
+                current: { id: 'state', lastEventId: 'event' }, projectHead: { id: 'event' }, workstreamHeads: [
+                    { id: 'event', workstream: 'analysis', hasStateBlock: true },
+                    { id: 'backfill', workstream: 'sisyphus-release', hasStateBlock: false },
+                ],
                 diagnostics: expect.arrayContaining([expect.objectContaining({ code: 'legacy_projection_layout' })]), omissions: { workstreamHeads: 0, diagnostics: 0 },
             });
             expect(Buffer.byteLength(JSON.stringify(compact), 'utf8')).toBeLessThan(5000);

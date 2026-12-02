@@ -105,7 +105,7 @@ export const DOCUMENT_ACTION_HINTS: Partial<Record<DocumentAction, string>> = {
     move: 'Use stable IDs or storage paths returned by lookup.',
     reorder: 'Provide the complete intended direct-child order.',
     get_doc: 'Read complete block windows and continue with nextWindow.',
-    get_outline: 'Returns the native heading tree without reading the body.',
+    get_outline: '读取原生标题树。只需要前几项时设置 limit，按大纲顺序计算全部层级的标题，保留返回部分的树结构。headingCount 是总数，omittedHeadingCount 是省略数量。',
 };
 export const BLOCK_ACTION_HINTS: Partial<Record<BlockAction, string>> = {
     insert: 'Provide nextID, previousID, or parentID.',

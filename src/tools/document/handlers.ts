@@ -766,12 +766,32 @@ const handleGetOutline: DocumentActionHandler = async ({ client, permMgr, rawArg
         context.notebook,
     );
     const outline = Array.isArray(result) ? result : [];
+    const headingCount = countOutlineNodes(outline);
+    let remaining = parsed.limit ?? headingCount;
+    function takeHeadings(nodes: unknown[]): Record<string, unknown>[] {
+        const slice: Record<string, unknown>[] = [];
+        for (const node of nodes) {
+            if (remaining === 0) break;
+            if (!node || typeof node !== 'object') continue;
+            remaining--;
+            const heading = { ...node } as Record<string, unknown>;
+            if (Array.isArray(heading.blocks)) heading.blocks = takeHeadings(heading.blocks);
+            if (Array.isArray(heading.children)) heading.children = takeHeadings(heading.children);
+            slice.push(heading);
+        }
+        return slice;
+    }
+    const limited = parsed.limit !== undefined && parsed.limit < headingCount;
+    const returnedHeadingCount = Math.min(parsed.limit ?? headingCount, headingCount);
     return createJsonResult({
         id: context.documentId,
         notebook: context.notebook,
         preview,
-        headingCount: countOutlineNodes(outline),
-        outline,
+        headingCount,
+        ...(parsed.limit !== undefined && {
+            returnedHeadingCount, omittedHeadingCount: headingCount - returnedHeadingCount, truncated: limited,
+        }),
+        outline: limited ? takeHeadings(outline) : outline,
     });
 };
 

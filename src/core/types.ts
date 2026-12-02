@@ -570,6 +570,7 @@ export const DocumentGetOutlineSchema = z.object({
     action: z.literal("get_outline"),
     id: z.string().describe("Document ID"),
     preview: z.boolean().optional().describe("Use SiYuan preview-mode outline semantics (default false)"),
+    limit: z.number().int().min(1).max(500).optional().describe('按大纲顺序最多返回多少个标题（含子标题）；省略返回完整大纲。'),
 });
 
 export const DocumentGetInsertionPointsSchema = z.object({

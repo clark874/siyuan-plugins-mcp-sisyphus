@@ -248,6 +248,11 @@ function slimObject(payload: Record<string, unknown>, ctx: SlimContext): Record<
             next[key] = value;
             continue;
         }
+        if (ctx.category === 'document' && ctx.action === 'get_outline'
+            && key === 'outline' && typeof payload.returnedHeadingCount === 'number') {
+            next.outline = value;
+            continue;
+        }
         const describesFallbackPaging = payload.paginationMode === 'keyword_or_first_window'
             && (key === 'paginationMode' || key === 'pagingHint');
         if (TOP_LEVEL_DROP_KEYS.has(key) && !describesFallbackPaging) continue;

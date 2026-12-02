@@ -1,3 +1,4 @@
+import { slimToolResult } from '@/core/slim-response';
 import { describe, expect, it, vi } from 'vitest';
 
 import { buildDefaultToolConfig } from '@/core/config';
@@ -156,12 +157,13 @@ describe('document.get_outline', () => {
         const outline = [{
             id: 'heading-1',
             name: 'Heading 1',
+            rootID: 'doc-1',
             depth: 0,
             blocks: [{
                 id: 'heading-2',
                 content: 'Heading 2',
                 depth: 1,
-                children: [],
+                children: [{ id: 'heading-3', name: 'Heading 3' }],
             }],
             children: [],
         }];
@@ -206,9 +208,17 @@ describe('document.get_outline', () => {
             id: 'doc-1',
             notebook: 'nb-1',
             preview: true,
-            headingCount: 2,
+            headingCount: 3,
             outline,
         });
+        const limited = await callDocumentTool(client,
+            { action: 'get_outline', id: 'doc-1', preview: true, limit: 2 },
+            buildDefaultToolConfig().document, permMgr as never);
+        expect(parseResult(slimToolResult(limited, { category: 'document', action: 'get_outline' }))).toMatchObject({
+            headingCount: 3, returnedHeadingCount: 2, omittedHeadingCount: 1, truncated: true,
+            outline: [{ ...outline[0], blocks: [{ ...outline[0].blocks[0], children: [] }] }],
+        });
+        expect(outline[0].blocks).toHaveLength(1);
     });
 });
 

@@ -238,7 +238,15 @@ async function projectionPlan(client: SiYuanClient, permMgr: PermissionManager, 
         if (incompatible.length) {
             projectionDiagnostic('projection_state_not_list', '状态标记在段落、标题或其他非列表块上。只推进段落状态的游标时请传 cursorOnly=true；编辑字段时请将状态标记放在列表块上。', incompatible);
         }
-        projectionDiagnostic('projection_state_missing', '未找到本项目与指定作用域的状态列表。请检查进度页上的项目、工作线和状态角色标记。', [scope.pageId]);
+        const availableWorkstreams = [...new Set(scope.projections.map(item => item.stream))].sort();
+        const events = await readProjectionEvents(client, permMgr, input.projectId, input.workstream).catch(() => undefined);
+        const currentHead = events?.[0] && projectionHead(events[0]);
+        const reason = currentHead ? '指定工作线已有可读事件头，但缺少状态块' : '未找到指定工作线的状态块';
+        const message = `${reason}。本项目可定位的状态工作线：${availableWorkstreams.join('、') || '无'}。`;
+        throw Object.assign(new Error(message), { code: 'invalid_arguments', diagnostics: [{
+            code: 'projection_state_missing', blockIds: [scope.pageId], requestedWorkstream: input.workstream,
+            availableWorkstreams, ...(currentHead && { currentHead }),
+        }] });
     }
     const projection = selected[0];
     if (!input.cursorOnly && !scope.children.some(child => child.id === projection.id && sameType(child, 'l'))) {

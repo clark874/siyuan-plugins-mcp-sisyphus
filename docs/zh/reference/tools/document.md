@@ -15,3 +15,5 @@
 ## 查找章节插入位置
 
 `document(action="get_insertion_points", id="<根文档 ID>")` 返回每个二级标题、直属块数和 `previousID`。子标题与正文按在文档中的实际顺序计入该节，列表和容器各占一个直属块。空节的锚点是标题自身。将 `previousID` 传给 `block.insert`，即可在该节末尾插入同级块。
+
+`get_outline` 支持 `limit`，按大纲顺序限制返回的标题总数，子标题计入。返回保留层级，并报告 `headingCount`、`returnedHeadingCount` 和 `omittedHeadingCount`。省略该参数时返回完整树。

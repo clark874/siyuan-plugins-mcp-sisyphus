@@ -119,6 +119,8 @@ type SnapshotDiagnostic = {
     message: string;
     blockId?: string;
     workstream?: string;
+    declaredVersion?: string;
+    checkoutVersion?: string;
 };
 
 const PROJECT_VERSION_FIELDS = {
@@ -131,6 +133,17 @@ const PROJECT_VERSION_FIELDS = {
 function normalizedProjectVersion(value: unknown): string | undefined {
     if (typeof value !== 'string') return;
     return PROJECT_PROGRESS_VERSION_PATTERN.exec(value.trim())?.[1];
+}
+
+/** 仅对可可靠排序的正式版本判断滞后；预发布版本保留不同版本提示。 */
+function isStableVersionAhead(checkout: string, declared: string): boolean {
+    const stableVersion = /^\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/u;
+    if (!stableVersion.test(checkout) || !stableVersion.test(declared)) return false;
+    const current = checkout.split(/[.+]/u, 3).map(Number);
+    const recorded = declared.split(/[.+]/u, 3).map(Number);
+    if (![...current, ...recorded].every(Number.isSafeInteger)) return false;
+    const firstDifference = current.findIndex((value, index) => value !== recorded[index]);
+    return firstDifference >= 0 && current[firstDifference] > recorded[firstDifference];
 }
 
 async function readSourceFreshness(
@@ -193,8 +206,16 @@ async function readSourceFreshness(
             message: '绑定工作树的 package.json 已读取，但其内容未通过登记提交及清单核验。' });
     }
     if (version && declared.code && version !== declared.code.version) {
-        diagnostics.push({ code: 'project_checkout_version_mismatch', severity: 'warning', status: 'stale', blockId: declared.code.blockId,
-            message: `项目声明的代码版本 ${declared.code.version} 与绑定工作树读取到的版本 ${version} 不同，请核对代码入口。` });
+        const lagging = checkout.revisionVerified && declared.code.source === 'project_state'
+            && isStableVersionAhead(version, declared.code.version);
+        diagnostics.push({
+            code: lagging ? 'project_version_lags_checkout' : 'project_checkout_version_mismatch',
+            severity: 'warning', status: 'stale', blockId: declared.code.blockId,
+            ...(lagging && { declaredVersion: declared.code.version, checkoutVersion: version }),
+            message: lagging
+                ? `项目状态的代码版本 ${declared.code.version} 落后于已核验的工作树版本 ${version}，请同步发布记录与项目状态。`
+                : `项目声明的代码版本 ${declared.code.version} 与绑定工作树读取到的版本 ${version} 不同，请核对代码入口。`,
+        });
     }
     return { ...declarationReport, checkout };
 }
@@ -554,6 +575,7 @@ async function compactSnapshot(client: SiYuanClient, scope: {
     latestEvent?: SnapshotEvent;
     chronologyComplete: boolean;
     workstreamHeads: Map<string, SnapshotEvent>;
+    stateWorkstreams: Set<string>;
     diagnostics: SnapshotDiagnostic[];
     matchesWorkstream: (workstream?: string) => boolean;
     sourceFreshness?: Awaited<ReturnType<typeof readSourceFreshness>>;
@@ -566,7 +588,9 @@ async function compactSnapshot(client: SiYuanClient, scope: {
     // 用稳定块 ID 表示事件头，完整事件属性由普通快照提供。
     const head = (event: SnapshotEvent) => ({ id: event.id, occurredAt: clip(event.occurredAt, 32) });
     const selectedHeads = chronologyComplete ? [...scope.workstreamHeads].filter(([name]) => matchesWorkstream(name)) : [];
-    const workstreamHeads = selectedHeads.slice(0, 12).map(([workstream, event]) => ({ workstream, ...head(event) }));
+    const workstreamHeads = selectedHeads.slice(0, 12).map(([workstream, event]) => ({
+        workstream, ...head(event), hasStateBlock: scope.stateWorkstreams.has(workstream),
+    }));
     const diagnostics = scope.diagnostics.slice(0, 10).map(row => ({ ...row, message: clip(row.message, 64) }));
     const lastEventId = overview?.attributes['custom-progress-last-event-id'];
     const result = {
@@ -699,6 +723,18 @@ async function buildSnapshot(
         if (chronologyComplete && latestId && state.attributes['custom-progress-last-event-id'] !== latestId && matchesWorkstream(state.workstream)) diagnostics.push({ code: 'workstream_state_lagging', severity: 'warning', status: 'stale', blockId: state.id, workstream: state.workstream, message: `工作线 ${state.workstream || '未命名'} 的状态投影落后。` });
     }
 
+    const stateWorkstreams = new Set<string>();
+    if (chronologyComplete && workstreamHeads.size && progressPage.length === 1) {
+        // SQL 的 parent_id 会指向标题；原生直接子块才与写入侧的状态定位一致。
+        const children = await blockApi.getChildBlocks(client, progressPage[0].id);
+        const directIds = new Set(children.map(block => block.id));
+        for (const item of projections) {
+            if (!directIds.has(item.id) || item.attributes['custom-progress-project-id'] !== projectId
+                || !['l', 'p'].includes(item.type ?? '')) continue;
+            if (item.role === 'project-state') stateWorkstreams.add('project');
+            if (item.role === 'workstream-state' && item.workstream) stateWorkstreams.add(item.workstream);
+        }
+    }
     const workstreams = projections.filter(item => item.role === 'workstream-state' && matchesWorkstream(item.workstream));
     const overview = projectState || projections.find(item => item.role === 'project-profile');
     const project = {
@@ -712,7 +748,7 @@ async function buildSnapshot(
     if (view === 'compact') {
         return { compact: await compactSnapshot(client, {
             project, progressPageId: progressPage[0]?.id, overview, latestEvent,
-            chronologyComplete, workstreamHeads, diagnostics, matchesWorkstream, sourceFreshness,
+            chronologyComplete, workstreamHeads, stateWorkstreams, diagnostics, matchesWorkstream, sourceFreshness,
         }) };
     }
 
@@ -905,7 +941,9 @@ async function buildSnapshot(
             scannedCount: allEventIds.length,
             projectHead: chronologyComplete ? eventHead(latestEvent) : null,
             workstreamHeads: chronologyComplete
-                ? [...workstreamHeads.entries()].filter(([workstream]) => matchesWorkstream(workstream)).map(([workstream, event]) => ({ workstream, ...eventHead(event) }))
+                ? [...workstreamHeads.entries()].filter(([workstream]) => matchesWorkstream(workstream)).map(([workstream, event]) => ({
+                    workstream, ...eventHead(event), hasStateBlock: stateWorkstreams.has(workstream),
+                }))
                 : [],
         },
         localProbeBaseline: {
