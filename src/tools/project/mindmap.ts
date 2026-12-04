@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { SiYuanClient } from '../../api/client';
 import * as blockApi from '../../api/block';
+import * as searchApi from '../../api/search';
 import { performTransactions, type TransactionOperation } from '../../api/transaction';
 import { hashWriteState } from '../../core/write-safety-hash';
 import type { PermissionManager } from '../../core/permissions';
@@ -51,6 +52,7 @@ export interface MindmapPlan {
     pageAttrs: Record<string, string>;
     rootAttrs: Record<string, string>;
     previous?: MindmapState;
+    replacedMissingRootId?: string;
     display?: ProjectMindmapDisplay;
     staleWorkstreams?: string[];
     actual: Record<string, { children: string[]; dom?: string }>;
@@ -315,7 +317,14 @@ function validateState(value: unknown, projectId: string, pageId: string, rootId
     return state;
 }
 
-export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, snapshot: any, display?: ProjectMindmapDisplay, allowStaleWorkstreams: string[] = []): Promise<MindmapPlan> {
+export async function isMissingMindmapRoot(client: SiYuanClient, rootId: string): Promise<boolean> {
+    if (!BLOCK_ID.test(rootId) || await blockApi.checkBlockExist(client, rootId) !== false) return false;
+    // 块树和索引不同步时保留原绑定，避免在目标仍可恢复或已移动时创建副本。
+    const rows = await searchApi.querySQL(client, `SELECT id FROM blocks WHERE id='${rootId}' LIMIT 1`);
+    return Array.isArray(rows) && rows.length === 0;
+}
+
+export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, snapshot: any, display?: ProjectMindmapDisplay, allowStaleWorkstreams: string[] = [], rebindIfMissing = false): Promise<MindmapPlan> {
     const styles = Object.values(display?.nodes ?? {});
     const uses3811 = styles.some(style => style.shape !== undefined || style.connectorStyle !== undefined)
         || display?.relations?.some(relation => relation.pathStyle !== undefined || relation.strokeStyle !== undefined);
@@ -351,8 +360,20 @@ export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionM
     if (!BLOCK_ID.test(rootId)) throw new Error('导图根块登记无效，停止同步。');
     // 仅遍历进度页内的直接子块，拒绝把登记指针用作跨文档写入入口。
     const roots = await blockApi.getChildBlocks(client, pageId);
-    if (!roots.some((row) => row.id === rootId && ['mindmap', 'NodeMindmap'].includes(row.type))) {
-        throw new Error('已登记导图根块缺失、被移动或类型改变，停止同步；不会另建副本。');
+    const isMindmap = (row: { type: string }) => ['mindmap', 'NodeMindmap'].includes(row.type);
+    if (!roots.some((row) => row.id === rootId && isMindmap(row))) {
+        if (roots.some(row => row.id === rootId) || !await isMissingMindmapRoot(client, rootId)) {
+            throw new Error('已登记导图根块被移动、类型改变或暂不可核实，停止同步。');
+        }
+        if (!rebindIfMissing) throw new Error('已登记导图根块已删除。可用 rebindIfMissing=true 进行严格预检并重建绑定。');
+        if (pageAttrs['custom-progress-project-id'] !== plan.projectId
+            || pageAttrs['custom-progress-role'] !== 'project-progress-page'
+            || permission.context?.documentId !== pageId || roots.some(isMindmap)) {
+            throw new Error('进度页不再符合项目归属，或已有其他原生导图，停止重绑。');
+        }
+        plan.replacedMissingRootId = rootId;
+        displayMetadata(plan, plan.desired.map((node) => ({ ...node, id: node.key })), '$root');
+        return plan;
     }
     plan.rootAttrs = await blockApi.getBlockAttrs(client, rootId);
     let saved: unknown;
@@ -478,5 +499,6 @@ export async function executeMindmapPlan(client: SiYuanClient, plan: MindmapPlan
     const pageAttrs = await blockApi.getBlockAttrs(client, plan.pageId);
     if (attrs[STATE_ATTR] !== JSON.stringify(state) || pageAttrs[MINDMAP_ROOT_ATTR] !== rootId || pageAttrs[MINDMAP_AUTO_ATTR] !== String(autoSync)) throw new Error('导图事务已提交，但管理记录回读不一致；不得盲目新建。');
     if ((!old || displayChanged) && hashWriteState(readNativeMetadata(attrs[DISPLAY_ATTR])) !== hashWriteState(metadata)) throw new Error('导图事务已提交，但原生显示配置回读不一致；请先核实实际状态。');
-    return { status: old ? 'updated' : 'created', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length, staleWorkstreams };
+    return { status: old ? 'updated' : 'created', rootId, projectId: plan.projectId, autoSync, nodeCount: nodes.length, staleWorkstreams,
+        ...(plan.replacedMissingRootId ? { replacedMissingRootId: plan.replacedMissingRootId } : {}) };
 }

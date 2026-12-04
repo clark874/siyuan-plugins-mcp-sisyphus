@@ -698,10 +698,12 @@ const handlePatchTable: BlockActionHandler = async ({ client, permMgr, rawArgs }
         throw createSemanticError('state_changed', '表格在预检后发生变化，请重新规划补丁。');
     }
     const changed = loaded.dom !== plan.patched;
+    let canonicalizedDiff: ReturnType<typeof verifyTablePatch>;
     if (changed) {
         await updateBlockPreservingAttrs(client, { id: parsed.id, dataType: 'dom', data: plan.patched });
         const { dom } = await blockApi.getBlockDOM(client, parsed.id);
-        if (!verifyTablePatch(dom, parsed.id, plan)) {
+        canonicalizedDiff = verifyTablePatch(dom, parsed.id, plan);
+        if (canonicalizedDiff === undefined) {
             return { ...createJsonResult({
                 error: { type: 'readback_mismatch', code: 'table_patch_readback_mismatch', message: '内核已接受表格补丁，但回读未通过，请先核对表格，不要重试。' },
                 id: parsed.id,
@@ -714,6 +716,7 @@ const handlePatchTable: BlockActionHandler = async ({ client, permMgr, rawArgs }
         id: parsed.id,
         changed,
         ...plan.summary,
+        ...(canonicalizedDiff?.length && { canonicalizedDiff }),
         verified: true,
     }), changed ? [{ type: 'reloadProtyle', id: loaded.context.documentId }] : []);
 };

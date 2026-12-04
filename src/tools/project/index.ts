@@ -7,7 +7,7 @@ import { hashWriteState, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safe
 import { KNOWLEDGE_PROTOCOL, readKnowledgeUpdateLedger } from '../../core/knowledge-update';
 import { readKnowledgeRelations } from '../../core/knowledge-relations';
 import { discoverProjectKnowledgeCatalogs } from './knowledge-catalog';
-import { executeMindmapPlan, readMindmapPlan, ProjectMindmapBlockedError, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
+import { executeMindmapPlan, isMissingMindmapRoot, readMindmapPlan, ProjectMindmapBlockedError, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
 import { advanceProjectProjection, archiveProjectProgress, readWorkingProjection } from './progress-write';
 import { workflowRecommendation } from '../../core/playbooks';
 import {
@@ -21,14 +21,17 @@ import {
 } from '../../core/project-sources';
 import {
     listProjectProvenanceSessions,
+    readProvenanceEventReferences,
     validateLocalAgentSession,
 } from '../../core/provenance';
 import type { PermissionManager } from '../../core/permissions';
 import { PROJECT_PROGRESS_VERSION_PATTERN, ProjectActionSchema, ProjectAdvanceProjectionSchema, ProjectArchiveProgressSchema, ProjectSnapshotSchema, ProjectSyncMindmapSchema, type ProjectMindmapDisplay } from '../../core/types';
 import { ensurePermissionForDocumentId, escapeSqlString } from '../internal/context';
 import { defineTool } from '../internal/define-tool';
+import { isMissingBlockError } from '../internal/errorTranslation';
 import { createJsonResult, createZodActionVariant, type ActionVariant, type ToolResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
+import { createSemanticError } from '../internal/validation';
 
 export const PROJECT_TOOL_NAME = 'project';
 export { readProjectProjectionWriteState, readProjectArchiveWriteState } from './progress-write';
@@ -42,18 +45,19 @@ async function requireMindmapKernel(client: SiYuanClient, display?: ProjectMindm
     }
 }
 
-async function projectMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, projectId: string, display?: ProjectMindmapDisplay, allowStaleWorkstreams?: string[]) {
+async function projectMindmapPlan(client: SiYuanClient, permMgr: PermissionManager, projectId: string, display?: ProjectMindmapDisplay, allowStaleWorkstreams?: string[], rebindIfMissing = false) {
     await requireMindmapKernel(client, display);
     const snapshot = await buildSnapshot(client, permMgr, { action: 'snapshot', projectId, validateSessions: false });
-    return readMindmapPlan(client, permMgr, snapshot, display, allowStaleWorkstreams);
+    return readMindmapPlan(client, permMgr, snapshot, display, allowStaleWorkstreams, rebindIfMissing);
 }
 
 export async function readProjectMindmapWriteState(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>) {
     const parsed = ProjectSyncMindmapSchema.parse(args);
-    const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams);
+    const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams, parsed.rebindIfMissing);
     return { hash: hashWriteState(plan), targetIds: [plan.pageId, ...(plan.previous ? [plan.previous.rootId] : [])],
         summary: { projectId: parsed.projectId, nodeCount: plan.desired.length, existingRootId: plan.previous?.rootId || null, staleWorkstreams: plan.staleWorkstreams ?? [],
-            nodes: plan.desired.map(({ key, parent, label }) => ({ key, parent, label })) } };
+            nodes: plan.desired.map(({ key, parent, label }) => ({ key, parent, label })),
+            ...(plan.replacedMissingRootId ? { replacedMissingRootId: plan.replacedMissingRootId } : {}) } };
 }
 
 /** 在外层严格写入的串行区内运行；内部不递归申请同一个写锁。 */
@@ -121,7 +125,11 @@ type SnapshotDiagnostic = {
     workstream?: string;
     declaredVersion?: string;
     checkoutVersion?: string;
+    missingBlockIds?: string[];
+    missingBlocks?: MissingSnapshotBlock[];
 };
+
+type MissingSnapshotBlock = { blockId: string; source: string; referencedBy?: string[] };
 
 const PROJECT_VERSION_FIELDS = {
     code: '代码版本',
@@ -317,27 +325,51 @@ function chunks<T>(values: T[], size: number): T[][] {
     return output;
 }
 
-async function batchAttrs(client: SiYuanClient, ids: string[]): Promise<Record<string, Record<string, string>>> {
-    const output: Record<string, Record<string, string>> = {};
-    for (const batch of chunks(ids, 20)) Object.assign(output, await blockApi.batchGetBlockAttrs(client, batch));
+async function readSnapshotBatch<T>(client: SiYuanClient, ids: string[],
+    read: (client: SiYuanClient, ids: string[]) => Promise<Record<string, T>>, onMissing: (id: string) => void,
+): Promise<Record<string, T>> {
+    const output: Record<string, T> = {};
+    const collect = async (batch: string[]) => {
+        let values: Record<string, T>;
+        try {
+            values = await read(client, batch);
+        } catch (error) {
+            if (!isMissingBlockError(error)) throw error;
+            if (batch.length === 1) return onMissing(batch[0]);
+            const middle = Math.floor(batch.length / 2);
+            await collect(batch.slice(0, middle));
+            await collect(batch.slice(middle));
+            return;
+        }
+        Object.assign(output, values);
+        for (const id of batch) {
+            if (!Object.prototype.hasOwnProperty.call(values, id) && await blockApi.checkBlockExist(client, id) === false) onMissing(id);
+        }
+    };
+    for (const batch of chunks(ids, 20)) await collect(batch);
     return output;
 }
 
-async function batchKramdown(client: SiYuanClient, ids: string[]): Promise<Record<string, string>> {
-    const output: Record<string, string> = {};
-    for (const batch of chunks(ids, 20)) Object.assign(output, await blockApi.getBlockKramdowns(client, batch));
-    return output;
+async function readSnapshotBlock<T>(id: string, read: () => Promise<T>, onMissing: (id: string) => void): Promise<T | null> {
+    try {
+        return await read();
+    } catch (error) {
+        if (!isMissingBlockError(error)) throw error;
+        onMissing(id);
+        return null;
+    }
 }
 
 async function readableIds(
     client: SiYuanClient,
     permMgr: PermissionManager,
     ids: string[],
+    onMissing: (id: string) => void,
 ): Promise<string[]> {
     const readable: string[] = [];
     for (const id of [...new Set(ids)]) {
-        const permission = await ensurePermissionForDocumentId(client, permMgr, id, 'read');
-        if (!permission.denied) readable.push(id);
+        const permission = await readSnapshotBlock(id, () => ensurePermissionForDocumentId(client, permMgr, id, 'read'), onMissing);
+        if (permission && !permission.denied) readable.push(id);
     }
     return readable;
 }
@@ -508,6 +540,7 @@ async function buildProjectionRepairPlan(
     projectId: string,
     progressPageId: string | undefined,
     projections: Array<BlockRow & { role?: string; workstream?: string; attributes: Record<string, string> }>,
+    onMissing: (id: string) => void,
 ) {
     const misplaced = projections.filter((item) => item.type === 'h' && item.role && item.role !== 'project-progress-page');
     const presentRoles = new Set(projections.map((item) => item.role).filter(Boolean));
@@ -517,12 +550,13 @@ async function buildProjectionRepairPlan(
 
     const rawRows = await searchApi.querySQL(client, `SELECT id, root_id, parent_id, content, type, subtype, sort FROM blocks WHERE root_id='${escapeSqlString(progressPageId)}' ORDER BY sort ASC LIMIT 500`);
     const rows = rawRows.map(asBlockRow).filter((row): row is BlockRow => Boolean(row));
-    const attrsById = await batchAttrs(client, rows.map((row) => row.id));
+    const attrsById = await readSnapshotBatch(client, rows.map((row) => row.id), blockApi.batchGetBlockAttrs, onMissing);
+    const liveRows = rows.filter(row => Object.prototype.hasOwnProperty.call(attrsById, row.id));
     const items = new Map<string, Record<string, string>>();
     const evidence: Array<{ headingId: string; targetId: string; role: string; workstream?: string }> = [];
 
-    for (let index = 0; index < rows.length; index += 1) {
-        const heading = rows[index];
+    for (let index = 0; index < liveRows.length; index += 1) {
+        const heading = liveRows[index];
         if (heading.type !== 'h') continue;
         const inferred = projectionRoleFromHeading(heading.content || '');
         const headingAttrs = attrsById[heading.id] || {};
@@ -530,7 +564,7 @@ async function buildProjectionRepairPlan(
         const role = existingRole && existingRole !== 'project-progress-page' ? existingRole : inferred?.role;
         if (!role || role === 'project-progress-page') continue;
         let target: BlockRow | undefined;
-        for (const candidate of rows.slice(index + 1)) {
+        for (const candidate of liveRows.slice(index + 1)) {
             if (candidate.parent_id !== heading.parent_id) continue;
             if (candidate.type === 'h') break;
             target = candidate;
@@ -637,8 +671,20 @@ async function buildSnapshot(
     if (!record.hubBlockId) {
         return { status: 'needs_initialization', reason: 'project_hub_missing', project: { projectId: record.projectId } };
     }
-    const hubPermission = await ensurePermissionForDocumentId(client, permMgr, record.hubBlockId, 'read');
-    if (hubPermission.denied) return { denied: hubPermission.denied };
+    const missingBlocks = new Map<string, MissingSnapshotBlock>();
+    const missingIds = new Set<string>();
+    const markMissing = (source: string, referencedBy?: (id: string) => string[]) => (blockId: string) => {
+        missingIds.add(blockId);
+        missingBlocks.set(`${source}:${blockId}`, { blockId, source, ...(referencedBy ? { referencedBy: referencedBy(blockId) } : {}) });
+    };
+    const missingDiagnostic = (): SnapshotDiagnostic => ({ code: 'project_snapshot_blocks_missing', severity: 'warning', status: 'missing',
+        message: '部分项目块已丢失，已跳过并返回其余快照。', missingBlockIds: [...missingIds].sort(),
+        missingBlocks: [...missingBlocks.values()].sort((a, b) => a.blockId.localeCompare(b.blockId) || a.source.localeCompare(b.source)) });
+    const hubPermission = await readSnapshotBlock(record.hubBlockId,
+        () => ensurePermissionForDocumentId(client, permMgr, record.hubBlockId!, 'read'), markMissing('project_hub'));
+    if (hubPermission?.denied) return { denied: hubPermission.denied };
+    // 项目中枢是整包权限锚。丢失时只返回已登记的项目标识和修复诊断。
+    if (!hubPermission) return { status: 'needs_initialization', reason: 'project_hub_missing', project: { projectId: record.projectId }, diagnostics: [missingDiagnostic()] };
     const hub = await blockRow(client, record.hubBlockId);
     const projectId = record.projectId;
     const escapedProjectId = escapeSqlString(projectId);
@@ -657,11 +703,13 @@ async function buildSnapshot(
     const chronologyComplete = allEventRowsRaw.length <= 500;
     const allEventRows = allEventRowsRaw.slice(0, 500).map(asBlockRow).filter((row): row is BlockRow => Boolean(row));
     const readableEventRows = allEventRows.filter((row) => typeof row.box === 'string' && permMgr.canRead(row.box));
-    const allEventIds = readableEventRows
+    const candidateEventIds = readableEventRows
         .map(rowId)
         .filter(Boolean);
-    const allEventAttrs = await batchAttrs(client, allEventIds);
+    const allEventAttrs = await readSnapshotBatch(client, candidateEventIds, blockApi.batchGetBlockAttrs, markMissing('project_event'));
+    const allEventIds = candidateEventIds.filter(id => !missingIds.has(id));
     const chronologicalEvents = readableEventRows
+        .filter(row => !missingIds.has(row.id))
         .map((row) => normalizeSnapshotEvent(row, allEventAttrs[row.id] || {}))
         .sort(compareSnapshotEvents);
     const knowledgeEventIds = allEventIds.filter((id) => allEventAttrs[id]?.['custom-provenance-kind'] === 'event');
@@ -669,16 +717,16 @@ async function buildSnapshot(
     const visibleEventRows = scopedEvents.slice(0, eventLimit);
     const detailIds = view === 'compact'
         ? projectionRows.filter(row => row.box && permMgr.canRead(row.box)).map(row => row.id)
-        : await readableIds(client, permMgr, [...projectionRows.map(row => row.id), ...visibleEventRows.map(row => row.id)]);
-    const attrsById = await batchAttrs(client, detailIds);
+        : await readableIds(client, permMgr, [...projectionRows.map(row => row.id), ...visibleEventRows.map(row => row.id)], markMissing('snapshot_detail'));
+    const attrsById = await readSnapshotBatch(client, detailIds, blockApi.batchGetBlockAttrs, markMissing('snapshot_detail'));
     const artifactIndexRow = projectionRows.find((row) => attrsById[row.id]?.['custom-progress-role'] === 'artifact-index');
     const kramdownIds = view === 'full'
         ? detailIds
         : view !== 'compact' && artifactIndexRow ? [artifactIndexRow.id] : [];
-    const kramdownById = await batchKramdown(client, kramdownIds);
+    const kramdownById = await readSnapshotBatch(client, kramdownIds.filter(id => !missingIds.has(id)), blockApi.getBlockKramdowns, markMissing('snapshot_markdown'));
 
     const projections = projectionRows
-        .filter((row) => detailIds.includes(row.id))
+        .filter((row) => detailIds.includes(row.id) && !missingIds.has(row.id))
         .map((row) => ({
             ...row,
             role: attrsById[row.id]?.['custom-progress-role'],
@@ -691,7 +739,7 @@ async function buildSnapshot(
             attributes: filteredAttrs(attrsById[row.id] || {}),
         }));
     const progressPage = projections.filter((item) => item.role === 'project-progress-page');
-    const repairPlan = view === 'compact' ? null : await buildProjectionRepairPlan(client, projectId, progressPage[0]?.id, projections);
+    const repairPlan = view === 'compact' ? null : await buildProjectionRepairPlan(client, projectId, progressPage[0]?.id, projections, markMissing('projection_repair'));
     const diagnostics: SnapshotDiagnostic[] = [];
     for (const role of SNAPSHOT_ROLES) {
         const matching = projections.filter((item) => item.role === role);
@@ -724,10 +772,15 @@ async function buildSnapshot(
     }
 
     const stateWorkstreams = new Set<string>();
-    if (chronologyComplete && workstreamHeads.size && progressPage.length === 1) {
+    const pageId = progressPage[0]?.id;
+    const mindmapRootId = pageId ? attrsById[pageId]?.[MINDMAP_ROOT_ATTR] : undefined;
+    if (pageId && progressPage.length === 1 && (chronologyComplete && workstreamHeads.size || mindmapRootId && view !== 'compact')) {
         // SQL 的 parent_id 会指向标题；原生直接子块才与写入侧的状态定位一致。
-        const children = await blockApi.getChildBlocks(client, progressPage[0].id);
-        const directIds = new Set(children.map(block => block.id));
+        const children = await readSnapshotBlock(pageId, () => blockApi.getChildBlocks(client, pageId), markMissing('project_progress_page'));
+        const directIds = new Set((children || []).map(block => block.id));
+        if (children && mindmapRootId && !directIds.has(mindmapRootId) && view !== 'compact' && await isMissingMindmapRoot(client, mindmapRootId)) {
+            markMissing('mindmap_binding', () => [pageId])(mindmapRootId);
+        }
         for (const item of projections) {
             if (!directIds.has(item.id) || item.attributes['custom-progress-project-id'] !== projectId
                 || !['l', 'p'].includes(item.type ?? '')) continue;
@@ -746,6 +799,7 @@ async function buildSnapshot(
         matchType: selection.matchType,
     };
     if (view === 'compact') {
+        if (missingIds.size > 0) diagnostics.unshift(missingDiagnostic());
         return { compact: await compactSnapshot(client, {
             project, progressPageId: progressPage[0]?.id, overview, latestEvent,
             chronologyComplete, workstreamHeads, stateWorkstreams, diagnostics, matchesWorkstream, sourceFreshness,
@@ -753,15 +807,17 @@ async function buildSnapshot(
     }
 
     const events = visibleEventRows
-        .filter((row) => detailIds.includes(row.id))
+        .filter((row) => detailIds.includes(row.id) && !missingIds.has(row.id))
         .map((row) => ({
             ...row,
             ...(view === 'full' ? { kramdown: clip(kramdownById[row.id], 1600) } : {}),
             attributes: filteredAttrs(allEventAttrs[row.id] || attrsById[row.id] || {}),
         }));
 
-    const sessionCandidates = await listProjectProvenanceSessions(client, projectId, 100);
-    const readableSessionIds = new Set(await readableIds(client, permMgr, sessionCandidates.map((session) => session.blockId)));
+    const markMissingSession = markMissing('provenance_session');
+    const sessionCandidates = await listProjectProvenanceSessions(client, projectId, 100,
+        id => readSnapshotBlock(id, () => blockApi.getBlockAttrs(client, id), markMissingSession));
+    const readableSessionIds = new Set(await readableIds(client, permMgr, sessionCandidates.map((session) => session.blockId), markMissingSession));
     const readableSessions = sessionCandidates.filter((session) => readableSessionIds.has(session.blockId));
     const visibleSessions = readableSessions.slice(0, sessionLimit).map((session) => ({
         ...session,
@@ -769,16 +825,20 @@ async function buildSnapshot(
     }));
     const registeredSessionKeys = new Set(readableSessions.map((session) => `${session.provider}\u0000${session.sessionId}`));
 
-    const refRows = knowledgeEventIds.length === 0 ? [] : await searchApi.querySQL(client, `SELECT DISTINCT block_id, def_block_id FROM refs WHERE block_id IN (${knowledgeEventIds.map((id) => `'${escapeSqlString(id)}'`).join(',')}) LIMIT 1000`);
     const knowledgeEventAttrs = Object.fromEntries(knowledgeEventIds.map((id) => [id, allEventAttrs[id] || {}]));
-    const atomIds = [...new Set(knowledgeEventIds.flatMap((eventId) => {
+    const targetsByEvent = new Map(knowledgeEventIds.map((eventId): [string, string[]] => {
         try {
             const parsedIds = JSON.parse(knowledgeEventAttrs[eventId]?.['custom-provenance-target-atom-ids'] || '[]');
-            return Array.isArray(parsedIds) ? parsedIds.filter((id): id is string => typeof id === 'string') : [];
+            return [eventId, Array.isArray(parsedIds) ? parsedIds.filter((id): id is string => typeof id === 'string') : []];
         } catch {
-            return [];
+            return [eventId, []];
         }
-    }))];
+    }));
+    const refsByEvent = await readProvenanceEventReferences(client, targetsByEvent);
+    const eventsByTarget = new Map<string, string[]>();
+    for (const [eventId, targetIds] of targetsByEvent) for (const id of new Set(targetIds)) {
+        eventsByTarget.set(id, [...(eventsByTarget.get(id) || []), eventId]);
+    }
     // 只查显式项目归属和资料角色；不按全库 name/alias 推断来源。
     const sourceRows: BlockRow[] = [];
     for (let offset = 0; ; offset += 200) {
@@ -786,8 +846,9 @@ async function buildSnapshot(
         sourceRows.push(...rows.map(asBlockRow).filter((row): row is BlockRow => Boolean(row)));
         if (rows.length < 200) break;
     }
-    const readableSourceIds = await readableIds(client, permMgr, sourceRows.filter((row) => row.box && permMgr.canRead(row.box)).map((row) => row.id));
-    const sourceAttrs = await batchAttrs(client, readableSourceIds);
+    const markMissingSource = markMissing('project_source');
+    const readableSourceIds = await readableIds(client, permMgr, sourceRows.filter((row) => row.box && permMgr.canRead(row.box)).map((row) => row.id), markMissingSource);
+    const sourceAttrs = await readSnapshotBatch(client, readableSourceIds, blockApi.batchGetBlockAttrs, markMissingSource);
     const sourceConflicts: string[] = [];
     const sourceIds = readableSourceIds.filter((id) => {
         const attrs = sourceAttrs[id] || {};
@@ -800,8 +861,11 @@ async function buildSnapshot(
         return (sourceProject || provenanceProject) === projectId
             && ['source-document', 'source-entry'].includes(attrs['custom-source-role']);
     });
-    const readableAtomIds = [...new Set([...await readableIds(client, permMgr, atomIds), ...sourceIds])];
-    const atomAttrs = await batchAttrs(client, readableAtomIds);
+    const markMissingTarget = markMissing('provenance_event_target', id => eventsByTarget.get(id) || []);
+    const candidateAtomIds = [...new Set([...await readableIds(client, permMgr, [...eventsByTarget.keys()], markMissingTarget), ...sourceIds])];
+    const atomAttrs = await readSnapshotBatch(client, candidateAtomIds, blockApi.batchGetBlockAttrs,
+        id => eventsByTarget.has(id) ? markMissingTarget(id) : markMissingSource(id));
+    const readableAtomIds = candidateAtomIds.filter(id => !missingIds.has(id));
     const atomRows: unknown[] = [];
     for (const ids of chunks(readableAtomIds, 200)) {
         atomRows.push(...await searchApi.querySQL(client, `SELECT id, content, markdown, updated, hpath FROM blocks WHERE id IN (${ids.map((id) => `'${escapeSqlString(id)}'`).join(',')})`));
@@ -830,14 +894,6 @@ async function buildSnapshot(
 
     for (const id of sourceConflicts) diagnostics.push({ code: 'source_project_conflict', severity: 'warning', status: 'invalid', blockId: id, message: '资料的显式项目归属属性冲突，已排除该资料；请核对原记录。' });
 
-    const refsByEvent = new Map<string, string[]>();
-    for (const row of refRows) {
-        if (!row || typeof row !== 'object') continue;
-        const blockId = (row as Record<string, unknown>).block_id;
-        const defId = (row as Record<string, unknown>).def_block_id;
-        if (typeof blockId !== 'string' || typeof defId !== 'string') continue;
-        refsByEvent.set(blockId, [...(refsByEvent.get(blockId) || []), defId]);
-    }
     for (const eventId of allEventIds) {
         const attrs = allEventAttrs[eventId] || {};
         const isKnowledge = attrs['custom-provenance-kind'] === 'event';
@@ -852,15 +908,9 @@ async function buildSnapshot(
         };
         const conflicting = Object.entries(fixed).some(([name, value]) => attrs[name] && attrs[name] !== value);
         const missing = [...Object.keys(fixed), 'custom-progress-workstream'].filter((name) => !attrs[name]);
-        let targetIds: string[] = [];
-        try {
-            const rawTargetIds = JSON.parse(attrs['custom-provenance-target-atom-ids'] || '[]');
-            targetIds = Array.isArray(rawTargetIds) ? rawTargetIds.filter((id): id is string => typeof id === 'string') : [];
-        } catch {
-            targetIds = [];
-        }
-        const eventRefs = refsByEvent.get(eventId) || [];
-        const hasRefs = targetIds.length > 0 && targetIds.every((id) => eventRefs.includes(id));
+        const targetIds = targetsByEvent.get(eventId) || [];
+        const eventRefs = refsByEvent.get(eventId);
+        const hasRefs = targetIds.length > 0 && targetIds.every((id) => eventRefs?.has(id) || missingIds.has(id));
         const sessionsValid = eventSessionKeys(attrs).every((key) => registeredSessionKeys.has(key));
         if (conflicting || !hasRefs || !sessionsValid) diagnostics.push({ code: 'knowledge_event_invalid', severity: 'error', status: 'invalid', blockId: eventId, message: '知识事件存在冲突属性、缺失引用或孤儿会话。' });
         else if (missing.length > 0) diagnostics.push({ code: 'knowledge_event_historical', severity: 'info', status: 'historical_repairable', blockId: eventId, message: `历史知识事件缺少可重放补齐的属性：${missing.join(', ')}。` });
@@ -876,12 +926,13 @@ async function buildSnapshot(
         if (ids.length > 1) diagnostics.push({ code: 'duplicate_atom_name', severity: 'error', status: 'invalid', message: `项目知识产物存在重复 name：${name}。` });
     }
 
+    const readWorkingBlock = (id: string) => readSnapshotBlock(id, () => readWorkingProjection(client, id), markMissing('working_projection'));
     const workingSet = view === 'working_set' ? await Promise.all([
-        overview ? readWorkingProjection(client, overview.id) : null,
-        Promise.all(workstreams.slice(0, parsed.workstreams?.length ?? 10).map(async row => ({
-            id: row.id, workstream: row.workstream, lastEventId: row.attributes['custom-progress-last-event-id'] || null,
-            ...await readWorkingProjection(client, row.id),
-        }))),
+        overview ? readWorkingBlock(overview.id) : null,
+        Promise.all(workstreams.slice(0, parsed.workstreams?.length ?? 10).map(async row => {
+            const result = await readWorkingBlock(row.id);
+            return result ? { id: row.id, workstream: row.workstream, lastEventId: row.attributes['custom-progress-last-event-id'] || null, ...result } : null;
+        })).then(rows => rows.filter(row => row !== null)),
     ]) : null;
     const artifactIndex = projections.find((item) => item.role === 'artifact-index');
     const projectArtifacts = parseArtifactPaths(artifactIndex ? kramdownById[artifactIndex.id] || '' : '', record.manifest?.entries || []);
@@ -906,6 +957,7 @@ async function buildSnapshot(
         requested: parsed.workstreams,
         missing: parsed.workstreams.filter(name => !workstreams.some(item => item.workstream === name)),
     } : undefined;
+    if (missingIds.size > 0) diagnostics.unshift(missingDiagnostic());
     return {
         view,
         status: progressPage.length === 0 ? 'needs_initialization' : 'ready',
@@ -1014,11 +1066,15 @@ const projectTool = defineTool<ProjectAction>({
     handlers: {
         sync_mindmap: async ({ client, rawArgs, permMgr }) => {
             const parsed = ProjectSyncMindmapSchema.parse(rawArgs);
-            const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams).catch(error => {
+            const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams, parsed.rebindIfMissing).catch(error => {
                 if (error instanceof ProjectMindmapBlockedError) return error;
                 throw error;
             });
             if (plan instanceof ProjectMindmapBlockedError) return { ...createJsonResult({ error: { code: plan.code, message: plan.message, blockingDiagnostics: plan.blockingDiagnostics } }), isError: true };
+            const verifiedHash = (rawArgs as { [VERIFIED_WRITE_STATE_HASH]?: string })[VERIFIED_WRITE_STATE_HASH];
+            if (verifiedHash !== undefined && verifiedHash !== hashWriteState(plan)) {
+                throw createSemanticError('state_changed', '导图绑定或内容在预检后发生变化，未执行同步。');
+            }
             const result = await executeMindmapPlan(client, plan, parsed.autoSync ?? true);
             // 无变化时未写笔记，外层严格协议仍执行状态回读，无须再检查和刷新整页。
             if (result.status === 'unchanged') return createJsonResult(result);

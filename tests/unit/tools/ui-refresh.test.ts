@@ -184,7 +184,7 @@ describe('UI refresh integration', () => {
 
         const parsed = parseResult(result);
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('reloads protyle after block append', async () => {
@@ -197,7 +197,7 @@ describe('UI refresh integration', () => {
 
         const parsed = parseResult(result);
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('单表格更新完成并刷新界面，无多行截断误报', async () => {
@@ -280,7 +280,7 @@ describe('UI refresh integration', () => {
             { type: 'reloadProtyle', id: 'doc-new' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenNthCalledWith(1, '/api/ui/reloadProtyle', { id: 'doc-new' });
+        expect(client.request).toHaveBeenNthCalledWith(1, '/api/ui/reloadProtyle', { id: 'doc-new' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenNthCalledWith(2, '/api/ui/reloadFiletree', {});
     });
 
@@ -322,7 +322,7 @@ describe('UI refresh integration', () => {
 
         const parsed = parseResult(result);
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('reloads protyle after av add_column when the owning document can be resolved', async () => {
@@ -336,7 +336,7 @@ describe('UI refresh integration', () => {
 
         const parsed = parseResult(result);
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('reloads protyle after av add_rows when the owning document can be resolved', async () => {
@@ -376,7 +376,7 @@ describe('UI refresh integration', () => {
 
         const parsed = parseResult(result);
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('falls back to attribute-view refresh when the owning document cannot be resolved', async () => {

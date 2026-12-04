@@ -171,6 +171,7 @@ export const ProjectSyncMindmapSchema = z.object({
     action: z.literal('sync_mindmap'),
     projectId: z.string().min(1).max(256).describe('已登记项目的精确标识'),
     autoSync: z.boolean().optional().describe('生成后自动同步；默认 true，false 停止后续自动同步'),
+    rebindIfMissing: z.boolean().optional().describe('仅在严格预检确认已登记根块被删除、原进度页仍属于项目且没有其他原生导图时重建绑定。'),
     display: ProjectMindmapDisplaySchema.optional(),
     allowStaleWorkstreams: ProjectWorkstreamsSchema.optional().describe('只允许列出的滞后工作线参与导图同步，并在其分支明确标记投影滞后。'),
 });

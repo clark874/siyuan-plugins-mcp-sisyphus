@@ -4,6 +4,7 @@ import type { PermissionManager } from '../../core/permissions';
 import { BlockPatchTableSchema } from '../../core/types';
 import { hashWriteState } from '../../core/write-safety-hash';
 import { ensurePermissionForDocumentId } from '../internal/context';
+import { compareInlineReadback, hasDynamicReadbackRefs } from '../internal/inline-readback';
 import { decodeHtml, escapeHtml } from '../internal/kramdown-safe';
 import { normalizeMarkdownInputRefs } from '../internal/markdown-input';
 import { createSemanticError } from '../internal/validation';
@@ -11,7 +12,7 @@ import { createSemanticError } from '../internal/validation';
 type Input = ReturnType<typeof BlockPatchTableSchema.parse>;
 type Span = { start: number; end: number; value: string };
 type Cell = { opening: string; inner: Span };
-type Row = { html: string; cells: Cell[] };
+type Row = { html: string; start: number; cells: Cell[] };
 
 function reject(message: string): never {
     throw createSemanticError('invalid_arguments', message);
@@ -27,6 +28,7 @@ function parseRows(html: string, offset: number, cellTag: 'th' | 'td'): Row[] {
         const start = offset + match.index;
         return {
             html: raw,
+            start,
             cells: Array.from(body.matchAll(cellPattern), match => {
                 if (/\b(?:rowspan|colspan)=/u.test(match[1])) reject('合并单元格的表格暂不支持局部更新。');
                 const cellStart = start + opening.length + match.index + match[1].length;
@@ -83,7 +85,7 @@ export async function loadTablePatch(client: SiYuanClient, permMgr: PermissionMa
 
 async function renderValue(client: SiYuanClient, permMgr: PermissionManager, value: string): Promise<string> {
     if (/<\/?[a-z!][^>]*>/iu.test(value) || /!\[[^\]]*\]\(/u.test(value)) reject('单元格只接受纯文本和行内 Markdown。');
-    return escapeHtml(await normalizeMarkdownInputRefs(client, permMgr, value, 'block.patch_table'));
+    return escapeHtml(await normalizeMarkdownInputRefs(client, permMgr, value, 'block.patch_table', { preserveQuotedRefs: true }));
 }
 
 export async function planTablePatch(client: SiYuanClient, permMgr: PermissionManager, loaded: Awaited<ReturnType<typeof loadTablePatch>>) {
@@ -130,29 +132,43 @@ export async function planTablePatch(client: SiYuanClient, permMgr: PermissionMa
     const replacements = edits.map(({ row, column, cell }) => ({ ...cell.inner, value: rendered.rows[row].cells[column].inner.value }));
     if (extraRows.length) replacements.push(appendSpan(table, rendered.rows.slice(table.rows.length).map(row => row.html).join('')));
     const patched = applySpans(dom, replacements);
+    const willCanonicalizeRefs = replacements.some(({ value }) => hasDynamicReadbackRefs(value));
     return {
         patched,
         table: parseTable(patched, input.id),
-        selectedRows: new Set(edits.map(({ row }) => row)),
+        selectedCells: selected,
         summary: {
             columns,
             previousRows: table.rows.length,
             appendedRows: extraRows.length,
             updatedCells: edits.map(({ row, column }) => ({ rowIndex: row + 1, col: column + 1 })),
+            ...(willCanonicalizeRefs && { willCanonicalizeRefs }),
         },
     };
 }
 
-export function verifyTablePatch(readbackDom: string, id: string, plan: Awaited<ReturnType<typeof planTablePatch>>): boolean {
+export function verifyTablePatch(readbackDom: string, id: string, plan: Awaited<ReturnType<typeof planTablePatch>>) {
     const readback = parseTable(readbackDom, id);
-    // 思源编辑态会把字面竖线序列化为实体，未修改的原始行仍按字节比较。
-    const normalizeRendered = (html: string) => html.replace(/&#(?:124|x7c);/giu, '|');
-    return readback.header.html === plan.table.header.html
-        && readback.rows.length === plan.table.rows.length
-        && readback.rows.every((row, index) => {
-            const expected = plan.table.rows[index].html;
-            return plan.selectedRows.has(index) || index >= plan.summary.previousRows
-                ? normalizeRendered(row.html) === normalizeRendered(expected)
-                : row.html === expected;
-        });
+    if (readback.header.html !== plan.table.header.html || readback.rows.length !== plan.table.rows.length) return;
+    const canonicalizedDiff: Array<{ rowIndex: number; col: number; rules: string[] }> = [];
+    const normalizePipes = (html: string) => html.replace(/&#(?:124|x7c);/giu, '|');
+    for (const [index, actual] of readback.rows.entries()) {
+        const expected = plan.table.rows[index];
+        if (actual.html === expected.html) continue;
+        const columns = expected.cells.flatMap((_cell, column) => index >= plan.summary.previousRows
+            || plan.selectedCells.has(`${index}:${column}`) ? [column] : []);
+        const withoutEditedCells = (row: Row) => applySpans(row.html, columns.map(column => {
+            const { start, end } = row.cells[column].inner;
+            return { start: start - row.start, end: end - row.start, value: '' };
+        }));
+        if (withoutEditedCells(actual) !== withoutEditedCells(expected)) return;
+        for (const column of columns) {
+            const left = actual.cells[column].inner.value;
+            const right = expected.cells[column].inner.value;
+            const rules = compareInlineReadback(normalizePipes(left), normalizePipes(right));
+            if (rules === undefined) return;
+            if (rules.length > 0) canonicalizedDiff.push({ rowIndex: index + 1, col: column + 1, rules });
+        }
+    }
+    return canonicalizedDiff;
 }

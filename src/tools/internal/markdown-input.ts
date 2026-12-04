@@ -73,10 +73,10 @@ export async function normalizeMarkdownInputRefs(
     permMgr: PermissionManager,
     markdown: string,
     actionName: string,
-    options: { matchingExisting?: boolean } = {},
+    options: { matchingExisting?: boolean; preserveQuotedRefs?: boolean } = {},
 ): Promise<string> {
     if (!options.matchingExisting) assertMarkdownInput(markdown, actionName);
-    const quoteNormalizedMarkdown = normalizeBlockRefQuoteStyle(markdown);
+    const quoteNormalizedMarkdown = options.preserveQuotedRefs ? markdown : normalizeBlockRefQuoteStyle(markdown);
     assertSafeBlockReferenceMarkdown(quoteNormalizedMarkdown, actionName, { allowNakedBlockRefs: true });
 
     const ids = [...new Set([...quoteNormalizedMarkdown.matchAll(NAKED_BLOCK_REF_PATTERN)].map((match) => match[1]))];

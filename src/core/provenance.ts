@@ -62,6 +62,7 @@ export interface EventRecord {
         verifiedReferences: string[];
         missingReferenceIds: string[];
         referenceAttempts: number;
+        reason?: 'index_lag' | 'index_query_failed';
         atomSummaryUpdates: Array<{
             atomId: string;
             disposition: 'advanced' | 'repaired' | 'preserved_newer' | 'preserved_equal_time' | 'preserved_unparseable_time';
@@ -318,32 +319,66 @@ async function verifyAttrs(client: SiYuanClient, id: string, expected: Record<st
     return attrs;
 }
 
+// 事件属性可能在列表项，真实块引用则由其直接子段落持有。
+const EVENT_REFERENCE_PARENT_SQL = "ref_block.type='p' AND event_block.id=ref_block.parent_id AND event_block.type='i'";
+
+export async function readProvenanceEventReferences(
+    client: SiYuanClient, targetsByEvent: ReadonlyMap<string, readonly string[]>,
+): Promise<Map<string, Set<string>>> {
+    const byEvent = new Map<string, Set<string>>();
+    const pairs = [...targetsByEvent].flatMap(([eventId, atomIds]) =>
+        [...new Set(atomIds)].map(atomId => `('${sql(eventId)}','${sql(atomId)}')`));
+    // 只核对声明的事件与目标对。让每批最大结果数等于待核对数，避免其他引用挤占结果。
+    for (let start = 0; start < pairs.length; start += 400) {
+        const batch = pairs.slice(start, start + 400);
+        const rows = await searchApi.querySQL(client, `SELECT DISTINCT expected.column1 AS block_id, r.def_block_id
+            FROM (VALUES ${batch.join(',')}) AS expected JOIN refs r ON r.def_block_id=expected.column2
+            WHERE r.block_id=expected.column1 OR EXISTS (
+                SELECT 1 FROM blocks ref_block JOIN blocks event_block ON ${EVENT_REFERENCE_PARENT_SQL}
+                WHERE ref_block.id=r.block_id AND event_block.id=expected.column1
+            ) LIMIT ${batch.length}`);
+        for (const row of rows) {
+            const { block_id, def_block_id } = (row ?? {}) as Record<string, unknown>;
+            if (typeof block_id !== 'string' || typeof def_block_id !== 'string') continue;
+            const targets = byEvent.get(block_id) ?? new Set<string>();
+            targets.add(def_block_id);
+            byEvent.set(block_id, targets);
+        }
+    }
+    return byEvent;
+}
+
 async function verifyEventReferences(client: SiYuanClient, eventBlockId: string, expectedIds: string[]): Promise<{
     status: 'verified' | 'deferred';
     verifiedReferences: string[];
     missingReferenceIds: string[];
     attempts: number;
+    deferredReason?: 'index_lag' | 'index_query_failed';
 }> {
     const expected = [...new Set(expectedIds)];
+    const targetsByEvent = new Map([[eventBlockId, expected]]);
     let actual = new Set<string>();
     let attempts = 0;
+    let deferredReason: 'index_lag' | 'index_query_failed' = 'index_lag';
     for (const delayMs of [0, 50, 150, 300]) {
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
         attempts += 1;
-        const rows = await searchApi.querySQL(client, `SELECT DISTINCT def_block_id FROM refs WHERE block_id='${sql(eventBlockId)}' LIMIT ${Math.max(20, expected.length + 5)}`);
-        actual = new Set(rows.flatMap((row) => row && typeof row === 'object' && typeof (row as Record<string, unknown>).def_block_id === 'string'
-            ? [(row as Record<string, string>).def_block_id]
-            : []));
+        try {
+            actual = (await readProvenanceEventReferences(client, targetsByEvent)).get(eventBlockId) ?? new Set();
+        } catch {
+            // 事件与原子属性已经回读，索引故障只延后引用核验。
+            deferredReason = 'index_query_failed';
+            break;
+        }
         if (expected.every((id) => actual.has(id))) {
             return { status: 'verified', verifiedReferences: [...actual], missingReferenceIds: [], attempts };
         }
         if (attempts === 1) {
-            for (const id of expected) {
-                try {
-                    await searchApi.refreshBacklink(client, id);
-                } catch {
-                    // 索引刷新失败不影响已经提交的事件；继续走 SQL 有界重试。
-                }
+            try {
+                // 一次刷新即可催动内核事务队列，无需遍历所有会话和原子的反链。
+                await searchApi.refreshBacklink(client, expected.find((id) => !actual.has(id))!);
+            } catch {
+                // 刷新失败后继续有界回读。
             }
         }
     }
@@ -352,6 +387,7 @@ async function verifyEventReferences(client: SiYuanClient, eventBlockId: string,
         verifiedReferences: [...actual],
         missingReferenceIds: expected.filter((id) => !actual.has(id)),
         attempts,
+        deferredReason,
     };
 }
 
@@ -427,13 +463,16 @@ function sessionFromAttrs(blockId: string, attrs: Record<string, string>): Sessi
     };
 }
 
-export async function listProjectProvenanceSessions(client: SiYuanClient, projectId: string, limit = 100): Promise<SessionRecord[]> {
+export async function listProjectProvenanceSessions(client: SiYuanClient, projectId: string, limit = 100,
+    readAttrs: (id: string) => Promise<Record<string, string> | null> = id => blockApi.getBlockAttrs(client, id),
+): Promise<SessionRecord[]> {
     const rows = await searchApi.querySQL(client, `SELECT DISTINCT b.id FROM blocks b JOIN attributes k ON k.block_id=b.id AND k.name='custom-provenance-kind' AND k.value='session' JOIN attributes p ON p.block_id=b.id AND p.name='custom-provenance-project-id' AND p.value='${sql(projectId)}' ORDER BY b.updated DESC LIMIT ${Math.max(1, Math.min(500, limit))}`);
     const records: SessionRecord[] = [];
     for (const row of rows) {
         const id = row && typeof row === 'object' && typeof (row as Record<string, unknown>).id === 'string' ? (row as Record<string, string>).id : '';
         if (!id) continue;
-        const record = sessionFromAttrs(id, await blockApi.getBlockAttrs(client, id));
+        const attrs = await readAttrs(id);
+        const record = attrs && sessionFromAttrs(id, attrs);
         if (record) records.push(record);
     }
     return records.sort((left, right) => right.lastSeenAt.localeCompare(left.lastSeenAt)
@@ -628,6 +667,7 @@ export async function recordProvenanceEvent(client: SiYuanClient, input: {
                 verifiedReferences: referenceVerification.verifiedReferences,
                 missingReferenceIds: referenceVerification.missingReferenceIds,
                 referenceAttempts: referenceVerification.attempts,
+                ...(referenceVerification.deferredReason && { reason: referenceVerification.deferredReason }),
                 atomSummaryUpdates,
             },
         };
@@ -707,6 +747,7 @@ export async function recordProvenanceEvent(client: SiYuanClient, input: {
             verifiedReferences: referenceVerification.verifiedReferences,
             missingReferenceIds: referenceVerification.missingReferenceIds,
             referenceAttempts: referenceVerification.attempts,
+            ...(referenceVerification.deferredReason && { reason: referenceVerification.deferredReason }),
             atomSummaryUpdates,
         },
     };
@@ -714,7 +755,11 @@ export async function recordProvenanceEvent(client: SiYuanClient, input: {
 
 export async function listAtomProvenanceEvents(client: SiYuanClient, atomId: string, limit = 100): Promise<Array<Record<string, unknown>>> {
     const boundedLimit = Math.max(1, Math.min(500, limit));
-    const rows = await searchApi.querySQL(client, `SELECT DISTINCT b.id FROM refs r JOIN blocks b ON b.id=r.block_id JOIN attributes k ON k.block_id=b.id AND k.name='custom-provenance-kind' AND k.value='event' WHERE r.def_block_id='${sql(atomId)}' ORDER BY b.created DESC LIMIT 500`);
+    const rows = await searchApi.querySQL(client, `SELECT DISTINCT event_block.id FROM refs r
+        JOIN blocks ref_block ON ref_block.id=r.block_id
+        JOIN blocks event_block ON event_block.id=ref_block.id OR (${EVENT_REFERENCE_PARENT_SQL})
+        JOIN attributes kind ON kind.block_id=event_block.id AND kind.name='custom-provenance-kind' AND kind.value='event'
+        WHERE r.def_block_id='${sql(atomId)}' ORDER BY event_block.created DESC LIMIT 500`);
     const events: Array<Record<string, unknown>> = [];
     for (const row of rows) {
         const id = row && typeof row === 'object' && typeof (row as Record<string, unknown>).id === 'string' ? (row as Record<string, string>).id : '';

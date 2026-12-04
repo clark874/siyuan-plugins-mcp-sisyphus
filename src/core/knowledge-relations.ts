@@ -131,15 +131,6 @@ export async function validateKnowledgeRelationMutation(
             toVerificationStatus: toStatus || null, allowedEndpointPairs: describeKnowledgeRelationPairs(kind),
         });
     }
-    // 新关系准备阶段只验证端点，提交后须沿原规则核对真实引用。
-    if (newRelationNotebook === undefined) {
-        const refs = await querySQL(client, `SELECT DISTINCT def_block_id FROM refs WHERE block_id=${sql(id)}
-            AND def_block_id IN (${sqlList([fromId, toId])}) LIMIT 2`) as Array<{ def_block_id: string }>;
-        if (!refs.some(ref => ref.def_block_id === fromId) || !refs.some(ref => ref.def_block_id === toId)) {
-            throw new Error('关系块的真实引用尚未确认两个端点。请核对正文和引用索引后重试预检。');
-        }
-    }
-
     const duplicates = await querySQL(client, `
         SELECT b.id, b.box, source.value AS originId FROM attributes source JOIN blocks b ON b.id=source.block_id
         JOIN attributes target ON target.block_id=b.id AND target.name=${sql(TO)}
@@ -207,6 +198,15 @@ export async function validateKnowledgeRelationMutation(
         if (cycle.some(row => row.id === fromId)) throw new Error('接替关系会形成循环，请核对现行版本与关系方向。');
         if (cycle.length) throw new Error('接替链达到本次核验窗口，无法完整排除循环；未写入。');
     }
+    // 新关系准备阶段只验证端点，提交后须沿原规则核对真实引用。
+    if (newRelationNotebook === undefined) {
+        const refs = await querySQL(client, `SELECT DISTINCT def_block_id FROM refs WHERE block_id=${sql(id)}
+            AND def_block_id IN (${sqlList([fromId, toId])}) LIMIT 2`) as Array<{ def_block_id: string }>;
+        if (!refs.some(ref => ref.def_block_id === fromId) || !refs.some(ref => ref.def_block_id === toId)) {
+            throw Object.assign(new Error('关系块的真实引用尚未确认两个端点。请核对正文和引用索引后重试预检。'), { code: 'index_lag' });
+        }
+    }
+
     return `${fromId}/${kind}/${toId}`;
 }
 

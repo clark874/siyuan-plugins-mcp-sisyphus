@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import {
     discoverLocalAgentSessions,
     hermesSessionExists,
+    listAtomProvenanceEvents,
     listProjectProvenanceSessions,
     recordProvenanceEvent,
     registerProvenanceSession,
@@ -140,10 +141,14 @@ describe('Agent 会话溯源核心', () => {
             request: async (endpoint: string, body: Record<string, unknown>) => {
                 if (endpoint === '/api/query/sql') {
                     const stmt = String(body.stmt || '');
-                    if (stmt.includes('FROM refs')) {
+                    if (stmt.includes('FROM refs') || stmt.includes('JOIN refs r')) {
+                        expect(stmt).toContain("ref_block.type='p' AND event_block.id=ref_block.parent_id");
+                        expect(stmt).toContain("event_block.type='i'");
+                        if (stmt.includes('SELECT DISTINCT event_block.id FROM')) return [{ id: 'new-3' }];
                         referenceReads += 1;
                         if (referenceReads === 1) return [];
-                        return ['new-1', 'new-2', 'atom-1'].map((id) => ({ def_block_id: id }));
+                        return ['new-1', 'new-2', stmt.includes("'atom-2'") ? 'atom-2' : 'atom-1']
+                            .map((id) => ({ block_id: `new-${inserted}`, def_block_id: id }));
                     }
                     return [];
                 }
@@ -171,9 +176,15 @@ describe('Agent 会话溯源核心', () => {
         };
         await registerProvenanceSession(client, input.projectBlockId, input.projectId, input.sourceSession, input.occurredAt);
         await registerProvenanceSession(client, input.projectBlockId, input.projectId, input.compileSession, input.occurredAt);
+        const other = { ...input, eventId: 'event-other', workstream: 'independent', targetAtomIds: ['atom-2'] };
+        const otherBefore = await readProvenanceWriteState(client, 'record_event', other);
         const first = await recordProvenanceEvent(client, input);
         expect(first.transactionState).toBe('committed');
         expect(first.verification.status).toBe('verified');
+        expect(await readProvenanceWriteState(client, 'record_event', other)).toEqual(otherBefore);
+        expect(await listAtomProvenanceEvents(client, 'atom-1')).toEqual([expect.objectContaining({
+            blockId: first.blockId, eventId: input.eventId, targetAtomIds: ['atom-1'],
+        })]);
         const completeState = await readProvenanceWriteState(client, 'record_event', input);
         delete attrs.get('atom-1')!['custom-compile-session'];
         delete attrs.get(first.blockId)!['custom-progress-schema'];
@@ -226,6 +237,12 @@ describe('Agent 会话溯源核心', () => {
         expect(historicalReplay.replayed).toBe(true);
         expect(historicalReplay.verification.atomSummaryUpdates).toEqual([{ atomId: 'atom-1', disposition: 'preserved_newer' }]);
         expect(inserted).toBe(4);
+
+        expect(await readProvenanceWriteState(client, 'record_event', other)).toEqual(otherBefore);
+        const independent = await recordProvenanceEvent(client, other);
+        expect(independent).toMatchObject({ transactionState: 'committed', verification: { status: 'verified' } });
+        expect(attrs.get('atom-2')?.['custom-provenance-event']).toBe(other.eventId);
+        expect(attrs.get('atom-1')?.['custom-provenance-event']).toBe('event-current');
     });
 
     it('拒绝引用尚未登记的会话', async () => {
@@ -275,6 +292,7 @@ describe('Agent 会话溯源核心', () => {
             verification: {
                 status: 'committed_but_verification_deferred',
                 referenceAttempts: 4,
+                reason: 'index_lag',
             },
         });
         expect(event.verification.missingReferenceIds).toHaveLength(2);

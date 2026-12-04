@@ -328,7 +328,7 @@ export class WriteSafetyCoordinator {
         }
         const recovery = autoCheckpoint ? { autoCheckpoint } : {};
         const isKnowledgeWrite = category === 'fs' && (action === 'write_atoms' || action === 'link_knowledge');
-        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress')
+        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress' || action === 'sync_mindmap')
             || category === 'file' && (action === 'scan_project_manifest' || action === 'register_project_source')
             || category === 'block' && (action === 'replace' || action === 'patch_table') || isKnowledgeWrite;
         const safeArgs = stripSafetyFields(args);
@@ -401,9 +401,10 @@ export class WriteSafetyCoordinator {
         let after: StateProbe | undefined;
         const payload = parseResultObject(result);
         const knowledgeReceipt = isKnowledgeWrite && payload?.success === true && Array.isArray(payload.ids)
-            && ['body-and-attribute-readback', 'identity-and-attribute-readback', 'endpoint-backlink-readback'].includes(String(payload.verification))
+            && ['body-and-attribute-readback', 'identity-and-attribute-readback', 'endpoint-backlink-readback', 'endpoint-body-readback'].includes(String(payload.verification))
             ? { ids: payload.ids, verification: payload.verification,
-                ...(Array.isArray(payload.bodyUnverifiedIds) && { bodyUnverifiedIds: payload.bodyUnverifiedIds }) } : undefined;
+                ...(Array.isArray(payload.bodyUnverifiedIds) && { bodyUnverifiedIds: payload.bodyUnverifiedIds }),
+                ...(Array.isArray(payload.indexLagIds) && { indexLagIds: payload.indexLagIds }) } : undefined;
         const checksFsAddress = category === 'fs' && (action === 'rm' || action === 'mv') && payload?.virtual !== true;
         const documentRecoveryPoint = category === 'timeline' && action === 'create_node' && args.scope === 'document';
         const timelineReceipt = documentRecoveryPoint && payload ? {

@@ -1015,7 +1015,7 @@ describe('fs tool', () => {
             { type: 'reloadProtyle', id: 'new-doc' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'new-doc' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'new-doc' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadFiletree', {});
     });
 
@@ -1170,7 +1170,7 @@ describe('fs tool', () => {
             { type: 'reloadProtyle', id: 'doc-1' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadFiletree', {});
     });
 
@@ -1652,7 +1652,7 @@ describe('fs tool', () => {
             { type: 'reloadProtyle', id: 'doc-1' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadFiletree', {});
     });
 
@@ -2203,7 +2203,7 @@ describe('fs tool', () => {
         expect(parsed.changed).toBe(false);
         expect(parsed.uiRefresh).toBeUndefined();
         expect(client.request).not.toHaveBeenCalledWith('/api/block/updateBlock', expect.anything());
-        expect(client.request).not.toHaveBeenCalledWith('/api/ui/reloadProtyle', expect.anything());
+        expect(client.request).not.toHaveBeenCalledWith('/api/ui/reloadProtyle', expect.anything(), expect.anything());
         expect(client.request).not.toHaveBeenCalledWith('/api/ui/reloadFiletree', expect.anything());
     });
 
@@ -2434,7 +2434,7 @@ describe('fs tool', () => {
             { type: 'reloadProtyle', id: 'doc-1' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadFiletree', {});
     });
 
@@ -2450,7 +2450,7 @@ describe('fs tool', () => {
             { type: 'reloadProtyle', id: 'doc-1' },
             { type: 'reloadFiletree' },
         ]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
         expect(client.request).toHaveBeenCalledWith('/api/ui/reloadFiletree', {});
     });
 

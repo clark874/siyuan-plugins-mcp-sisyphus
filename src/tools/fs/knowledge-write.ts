@@ -12,7 +12,7 @@ import { safetyError } from '../../core/write-safety-ledger';
 import { resolveDocumentContextById } from '../internal/context';
 import type { ToolActionHandler } from '../internal/define-tool';
 import { resolveFsScopePath } from '../internal/helpers/fs-path';
-import { normalizeBlockRefQuoteStyle, assertSafeBlockReferenceMarkdown } from '../internal/kramdown-safe';
+import { normalizeBlockRefQuoteStyle, assertSafeBlockReferenceMarkdown, toEditableMarkdownBlock } from '../internal/kramdown-safe';
 import { assertMarkdownInput } from '../internal/markdown-input';
 import { createJsonResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
@@ -36,6 +36,7 @@ interface ItemFailure {
     id: string;
     itemKey?: string;
     error: string;
+    code?: string;
     diagnostics?: unknown[];
     invalidKeys?: string[];
     allowedKeys?: string[];
@@ -50,6 +51,7 @@ function failedItem(index: number, id: string, error: unknown, itemKey?: string)
     return {
         index, id, ...(itemKey !== undefined && { itemKey }),
         error: error instanceof Error ? error.message : String(error),
+        ...('code' in details && typeof details.code === 'string' && { code: details.code }),
         ...(details.diagnostics && { diagnostics: details.diagnostics }),
         ...(details.invalidKeys && { invalidKeys: details.invalidKeys, allowedKeys: details.allowedKeys }),
         ...(details.allowedEndpointPairs && { fromAtomType: details.fromAtomType, toAtomType: details.toAtomType,
@@ -393,9 +395,15 @@ async function observeAtomWrite(client: SiYuanClient, plan: Awaited<ReturnType<t
 
     const bodyUnverifiedIds: string[] = [];
     let normalizedByLute = false;
-    for (const item of items) {
-        const markdown = observed.get(item.id);
-        const saved = typeof markdown === 'string' ? normalizeBlockRefQuoteStyle(markdown.trim()) : '';
+    const changedBodies = items.filter(item => normalizeBlockRefQuoteStyle(observed.get(item.id)?.trim() ?? '') !== item.markdown);
+    const savedBodies = changedBodies.length
+        ? await blocks.getBlockKramdowns(client, changedBodies.map(item => item.id)).catch(() => undefined)
+        : undefined;
+    for (const item of changedBodies) {
+        const kramdown = savedBodies?.[item.id];
+        const saved = normalizeBlockRefQuoteStyle((typeof kramdown === 'string'
+            ? toEditableMarkdownBlock({ kramdown, type: 'p' })
+            : observed.get(item.id) ?? '').trim());
         if (saved === item.markdown) continue;
         // 正文核对与落盘确认分开。有稳定身份和属性的块不能回到待写列表。
         if (saved && await sameMarkdown(client, saved, item.markdown).catch(() => false)) normalizedByLute = true;
@@ -444,7 +452,7 @@ export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMg
     let observed = plan;
     let lastError: unknown = appendError;
     // 关系索引可能晚于文档树落盘数秒，不能拿即时索引空表当作写入失败。
-    const delays = [0, 100, 200, 400, 800, 1600, 2500];
+    const delays = [0, 100, 200, 400, 800];
     for (const delay of delays) {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
         try {
@@ -459,6 +467,15 @@ export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMg
         } catch (error) {
             lastError = error;
         }
+    }
+    if (!observed.pending.length && observed.reuse.length === plan.reuse.length + plan.pending.length
+        && observed.failed.length && observed.failed.every(item => item.code === 'index_lag')) {
+        // prepare 已核对原块身份、正文、属性和端点，尚未观测到的是引用索引。
+        return applyUiRefresh(client, createJsonResult({
+            ...observed.summary, failed: [], success: true, changed: true, ids: observed.summary.existingIds,
+            verification: 'endpoint-body-readback', indexLagIds: observed.failed.map(item => item.id),
+            warnings: ['index_lag'],
+        }), [{ type: 'reloadProtyle', id: plan.scope.id }]);
     }
     return { ...createJsonResult({ success: false, ...observed.summary, ids: observed.summary.existingIds,
         error: {

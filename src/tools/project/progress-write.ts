@@ -9,6 +9,7 @@ import { readProjectSourceState } from '../../core/project-sources';
 import { ProjectAdvanceProjectionSchema, ProjectArchiveProgressSchema } from '../../core/types';
 import { hashWriteState } from '../../core/write-safety-hash';
 import { assertMarkdownInput } from '../internal/markdown-input';
+import { compareInlineReadback, hasDynamicReadbackRefs } from '../internal/inline-readback';
 import { ensurePermissionForDocumentId, escapeSqlString } from '../internal/context';
 
 type Advance = ReturnType<typeof ProjectAdvanceProjectionSchema.parse>;
@@ -365,6 +366,7 @@ export async function readProjectProjectionWriteState(client: SiYuanClient, perm
         targetIds: [plan.scope.pageId, plan.projection.id, plan.event.id, ...plan.edits.keys()],
         summary: { projectId: input.projectId, workstream: input.workstream, projectionId: plan.projection.id,
             eventBlockId: plan.event.id, currentHead: projectionHead(plan.event), changedBlockIds: plan.changedIds,
+            ...(plan.changedIds.some(id => hasDynamicReadbackRefs(plan.edits.get(id)!.expected)) && { willCanonicalizeRefs: true }),
             cursorAction: plan.cursorAction, willAdvanceCursor: plan.cursorAction === 'advanced',
             recentEventDisplay: plan.recentEventDisplay,
             ...(plan.crossWorkstream && { sourceWorkstream: plan.sourceWorkstream }) },
@@ -386,12 +388,17 @@ export async function advanceProjectProjection(client: SiYuanClient, permMgr: Pe
         blockApi.getBlockAttrs(client, plan.projection.id),
         plan.edits.size ? blockApi.getBlockDOMs(client, [...plan.edits.keys()]) : {},
     ]);
+    const comparisons = [...plan.edits].map(([blockId, edit]) => ({
+        blockId, rules: compareInlineReadback(actual[blockId]?.match(CONTENT_DOM)?.[2], edit.expected),
+    }));
     if (Object.entries(plan.patch).some(([key, value]) => attrs[key] !== value)
         || (plan.crossWorkstream && [CURSOR_ATTR, UPDATED_ATTR].some(key => attrs[key] !== plan.projection.attributes[key]))
-        || [...plan.edits].some(([id, edit]) => actual[id]?.match(CONTENT_DOM)?.[2] !== edit.expected)) {
+        || comparisons.some(({ rules }) => rules === undefined)) {
         fail('状态投影事务已提交，正文、事件游标或版本属性回读不一致；请核对现行状态。', 'readback_mismatch');
     }
-    return { ...result, status: 'advanced', changed: true, changedBlockIds: plan.changedIds };
+    const canonicalizedDiff = comparisons.filter(({ rules }) => rules?.length);
+    return { ...result, status: 'advanced', changed: true, changedBlockIds: plan.changedIds,
+        ...(canonicalizedDiff.length > 0 && { canonicalizedDiff }) };
 }
 
 function entryDate(markdown: string): string | undefined {

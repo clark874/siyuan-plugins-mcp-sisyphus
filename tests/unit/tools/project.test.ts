@@ -46,6 +46,11 @@ describe('project tool', () => {
         };
         const eventRows = [{ id: event, box: 'nb', created: '20261201100000' }];
         let dom = '<div><div contenteditable="true">最近事件：无</div></div>';
+        let recentDone = false;
+        let rewriteStatic = false;
+        const dynamic = `<span data-type="block-ref" data-subtype="d" data-id="${hub}">别名</span>`;
+        const fixed = `<span data-type="block-ref" data-subtype="s" data-id="${hub}">固定词</span>`;
+        const formula = '<span data-type="inline-math" data-subtype="math" data-content="x+y"></span>';
         let stateType = 'l';
         const request = vi.fn(async (endpoint: string, body) => {
             if (endpoint.endsWith('/sql')) {
@@ -62,13 +67,18 @@ describe('project tool', () => {
             if (endpoint.endsWith('/getDocInfo')) return { rootID: page };
             if (endpoint.endsWith('/getBlockAttrs')) return attrs[body.id];
             if (endpoint.endsWith('/batchGetBlockAttrs')) return Object.fromEntries(body.ids.map((id: string) => [id, attrs[id]]));
-            if (endpoint.endsWith('/getChildBlocks')) return body.id === page ? [{ id: state, type: stateType }, { id: coordination, type: 'l' }]
-                : body.id === state ? [{ id: item, type: 'i', markdown: '- 最近事件：无' }]
-                : [{ id: paragraph, type: 'p', markdown: '最近事件：无' }];
+            if (endpoint.endsWith('/getChildBlocks')) {
+                const label = recentDone ? '最近完成' : '最近事件';
+                return body.id === page ? [{ id: state, type: stateType }, { id: coordination, type: 'l' }]
+                    : body.id === state ? [{ id: item, type: 'i', markdown: `- ${label}：无` }]
+                    : [{ id: paragraph, type: 'p', markdown: `${label}：无` }];
+            }
             if (endpoint.endsWith('/getBlockDOMs')) return { [paragraph]: dom };
+            if (endpoint.endsWith('/spinBlockDOM')) return { dom: `<div data-node-id="${paragraph}"><div contenteditable="true">最近完成：见${dynamic}${fixed}得${formula}值</div></div>` };
             if (endpoint === '/api/transactions') for (const operation of body.transactions[0].doOperations) {
                 if (operation.action === 'setAttrs') Object.assign(attrs[operation.id], JSON.parse(operation.data));
-                if (operation.action === 'update') dom = operation.data;
+                if (operation.action === 'update') dom = operation.data.replace('>别名<', '>目标名称<').replace(`得${formula}值`, `得 ${formula} 值`)
+                    .replace('>固定词<', rewriteStatic ? '>失真<': '>固定词<');
             }
         });
         const client = createMockClient({
@@ -117,6 +127,18 @@ describe('project tool', () => {
             cursorAction: 'advanced', recentEventDisplay: 'skipped_cursor_only', changedBlockIds: [],
         });
         expect(attrs[state]['custom-progress-last-event-id']).toBe(event);
+
+        stateType = 'l';
+        recentDone = true;
+        dom = '<div><div contenteditable="true">最近完成：无</div></div>';
+        const withRef = ProjectAdvanceProjectionSchema.parse({ ...input, recentDone: `见((${hub} '别名'))((${hub} "固定词"))得$x+y$值` });
+        const refPreflight = await readProjectProjectionWriteState(client, permissions, withRef);
+        expect(refPreflight.summary.willCanonicalizeRefs).toBe(true);
+        await expect(advanceProjectProjection(client, permissions, withRef, refPreflight.hash)).resolves.toMatchObject({
+            status: 'advanced', canonicalizedDiff: [{ blockId: paragraph, rules: ['dynamic-reference-anchor', 'inline-cjk-spacing'] }],
+        });
+        rewriteStatic = true;
+        await expect(advanceProjectProjection(client, permissions, withRef)).rejects.toMatchObject({ code: 'readback_mismatch' });
     });
 
     it('按显式代码版本与登记工作树比较，区分发布、安装和运行声明', async () => {
@@ -352,7 +374,7 @@ describe('project tool', () => {
                         expect(stmt).not.toContain('EXISTS');
                         return [rows.backfill, rows.event];
                     }
-                    if (stmt.includes('FROM refs')) return [
+                    if (stmt.includes('JOIN refs r')) return [
                         { block_id: 'event', def_block_id: 'atom-1' },
                         { block_id: 'backfill', def_block_id: 'atom-1' },
                     ];
@@ -419,7 +441,7 @@ describe('project tool', () => {
             });
             expect(Buffer.byteLength(JSON.stringify(compact), 'utf8')).toBeLessThan(5000);
             expect(compact).not.toHaveProperty('knowledgeProducts');
-            expect(requestSpy.mock.calls.some(([, args]) => /custom-source-role|FROM refs/.test(String((args as { stmt?: string } | undefined)?.stmt)))).toBe(false);
+            expect(requestSpy.mock.calls.some(([, args]) => /custom-source-role|(?:FROM|JOIN) refs/.test(String((args as { stmt?: string } | undefined)?.stmt)))).toBe(false);
             requestSpy.mockRestore();
             const scoped = parseResult(await callProjectTool(client, { action: 'snapshot', projectId: 'project-a', view: 'working_set', workstreams: ['analysis'] }, buildDefaultToolConfig().project, permissions));
             expect(scoped.current.fields).toEqual({ progress: '完整进展' });

@@ -37,7 +37,7 @@ export async function reloadFiletree(client: SiYuanClient): Promise<null> {
 }
 
 export async function reloadProtyle(client: SiYuanClient, id: string): Promise<null> {
-    return client.requestWrite<null>('/api/ui/reloadProtyle', { id });
+    return client.requestWrite<null>('/api/ui/reloadProtyle', { id }, { timeoutMs: 1500 });
 }
 
 export async function reloadAttributeView(client: SiYuanClient, id: string): Promise<null> {

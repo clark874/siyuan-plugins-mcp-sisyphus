@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { buildDefaultToolConfig } from '@/core/config';
 import { BLOCK_VARIANTS, callBlockTool, listBlockTools } from '@/tools/block';
+import { readBlockPatchTableState } from '@/tools/block/handlers';
 import { isMissingBlockError } from '@/tools/internal/errorTranslation';
 import { createMockClient } from '../../helpers/mock-client';
 import { parseResult } from '../../helpers/parse-result';
@@ -695,6 +696,33 @@ describe('block tool', () => {
         });
     });
 
+    it('表格补丁保留静态锚并核对动态锚的规范化回读', async () => {
+        const id = '20261201100000-table00';
+        const target = '20261201100000-target0';
+        const dynamic = `<span data-type="block-ref" data-subtype="d" data-id="${target}">别名</span>`;
+        const fixed = `<span data-type="block-ref" data-subtype="s" data-id="${target}">固定词</span>`;
+        const table = (value: string) => `<div data-node-id="${id}" data-type="NodeTable"><table><thead><tr><th>标题</th></tr></thead><tbody><tr><td>${value}</td></tr></tbody></table></div>`;
+        let current = table('原文');
+        const client = createMockClient({ request: async (endpoint: string, body: Record<string, string>) => {
+            if (endpoint.endsWith('/sql')) return [{ id, root_id: 'doc-1', box: 'nb-1', path: '/doc-1.sy' }];
+            if (endpoint.endsWith('/getBlockDOM')) return { dom: current };
+            if (endpoint.endsWith('/spinBlockDOM')) {
+                expect(body.dom).toContain(`((${target} &quot;固定词&quot;))`);
+                return { dom: table(dynamic + fixed) };
+            }
+            if (endpoint.endsWith('/updateBlock')) current = body.data.replace('>别名<', '>目标名称<');
+            if (endpoint.endsWith('/getBlockAttrs')) return {};
+            return null;
+        } });
+        const args = { action: 'patch_table', id, updateCells: [{ rowIndex: 1, col: 1, value: `((${target} '别名'))((${target} "固定词"))` }] };
+        const preview = await readBlockPatchTableState(client, permMgr as never, { ...args, validateOnly: true });
+        expect(preview.summary).toMatchObject({ tablePatch: { willCanonicalizeRefs: true } });
+        const result = await callBlockTool(client, args, buildDefaultToolConfig().block, permMgr as never);
+        expect(parseResult(result)).toMatchObject({ verified: true,
+            canonicalizedDiff: [{ rowIndex: 1, col: 1, rules: ['dynamic-reference-anchor'] }] });
+        expect(current).toContain(fixed);
+    });
+
     it('supports sequential block replacements with replace_all', async () => {
         const client = createBlockReplaceClient('foo\nbaz\nbaz');
 
@@ -949,7 +977,7 @@ describe('block tool', () => {
 
         expect(parsed).toMatchObject({ success: true, changed: false, editsApplied: 1 });
         expect(client.request).not.toHaveBeenCalledWith('/api/block/updateBlock', expect.anything());
-        expect(client.request).not.toHaveBeenCalledWith('/api/ui/reloadProtyle', expect.anything());
+        expect(client.request).not.toHaveBeenCalledWith('/api/ui/reloadProtyle', expect.anything(), expect.anything());
     });
 
     it('reloads the owning document after block replace changes content', async () => {
@@ -963,7 +991,7 @@ describe('block tool', () => {
         const parsed = parseResult(result);
 
         expect(parsed.uiRefresh.operations).toEqual([{ type: 'reloadProtyle', id: 'doc-1' }]);
-        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' });
+        expect(client.request).toHaveBeenCalledWith('/api/ui/reloadProtyle', { id: 'doc-1' }, { timeoutMs: 1500 });
     });
 
     it('rejects batched insert when any block is missing parentID, previousID, and nextID', async () => {

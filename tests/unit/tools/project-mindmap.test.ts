@@ -8,6 +8,7 @@ const sourceId = '20260930000000-bbbbbbb';
 
 function fixture() {
     let state: any;
+    let survivingRootId: string | undefined;
     const paragraphDOMs = new Map<string, string>();
     const writeOrder: string[] = [];
     let edited = false;
@@ -47,10 +48,12 @@ function fixture() {
         if (endpoint === '/api/block/updateBlock') { writeOrder.push('引用正文'); paragraphDOMs.set(body.id, body.data); return []; }
         if (endpoint === '/api/sqlite/flushTransaction') { writeOrder.push('刷新'); return null; }
         if (endpoint === '/api/block/getBlockDOM') return { id: body.id, dom: paragraphDOMs.get(body.id) };
-        if (endpoint === '/api/query/sql') return [{ id: pageId, root_id: pageId, box: 'nb', path: '/page.sy' }];
+        if (endpoint === '/api/query/sql') return String(body.stmt).startsWith('SELECT id FROM blocks WHERE id=')
+            ? [] : [{ id: pageId, root_id: pageId, box: 'nb', path: '/page.sy' }];
+        if (endpoint === '/api/block/checkBlockExist') return state?.rootId === body.id;
         if (endpoint === '/api/attr/getBlockAttrs') return body.id === pageId ? pageAttrs : { ...rootAttrs, 'custom-project-mindmap-state': JSON.stringify(state) };
         if (endpoint === '/api/block/getChildBlocks') {
-            if (body.id === pageId) return [{ id: state.rootId, type: 'mindmap' }];
+            if (body.id === pageId) return [state?.rootId, survivingRootId].filter(Boolean).map(id => ({ id, type: 'mindmap' }));
             const children = body.id === state.rootId ? state.nodes.filter((n: any) => !n.parent).map((n: any) => n.id)
                 : state.nodes.find((n: any) => n.id === body.id) ? [state.nodes.find((n: any) => n.id === body.id).paragraphId, state.nodes.find((n: any) => n.id === body.id).listId].filter(Boolean)
                 : state.nodes.filter((n: any) => n.parent === state.nodes.find((p: any) => p.listId === body.id)?.key).map((n: any) => n.id);
@@ -65,7 +68,8 @@ function fixture() {
     }) });
     const snapshot = { project: { projectId: '验收项目', bindingStatus: 'available' }, progressPage: { id: pageId }, chronology: { complete: true }, diagnostics: [], projections: { projectState: { id: sourceId, content: '当前状态' }, workstreams: [] }, knowledgeProducts: [], events: [] as any[] };
     const plan: MindmapPlan = { projectId: '验收项目', pageId, title: '验收项目', desired: [{ key: 'stages', parent: null, label: '阶段' }, { key: 'project-state', parent: 'stages', label: '当前状态', sourceId }], pageAttrs, rootAttrs: {}, actual: {} };
-    return { client, transaction, writeOrder, snapshot, plan, getState: () => state, getPeakReads: () => peakReads, getDisplay: () => JSON.parse(rootAttrs['custom-sy-list-mindmap-data']), edit: () => { edited = true; }, refreshSource: (label?: string) => { sourceLabel = label; } };
+    return { client, transaction, writeOrder, snapshot, plan, getState: () => state, getPeakReads: () => peakReads, getDisplay: () => JSON.parse(rootAttrs['custom-sy-list-mindmap-data']), edit: () => { edited = true; }, refreshSource: (label?: string) => { sourceLabel = label; },
+        deleteRoot: (otherRoot?: string) => { state = undefined; survivingRootId = otherRoot; } };
 }
 
 describe('项目原生导图', () => {
@@ -152,5 +156,22 @@ describe('项目原生导图', () => {
         f.edit();
         await expect(readMindmapPlan(f.client, createMockPermissionManager(), f.snapshot)).rejects.toThrow('人工修改');
         expect(f.transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('只在明确启用且原进度页没有其他导图时重绑已删除根块', async () => {
+        const f = fixture();
+        const permMgr = createMockPermissionManager();
+        Object.assign(f.plan.pageAttrs, { 'custom-progress-project-id': f.plan.projectId, 'custom-progress-role': 'project-progress-page' });
+        const original = await executeMindmapPlan(f.client, f.plan, true);
+        f.deleteRoot('20260930000000-ccccccc');
+        await expect(readMindmapPlan(f.client, permMgr, f.snapshot, undefined, [], true)).rejects.toThrow('已有其他原生导图');
+        f.deleteRoot();
+        await expect(readMindmapPlan(f.client, permMgr, f.snapshot)).rejects.toThrow('rebindIfMissing=true');
+        const plan = await readMindmapPlan(f.client, permMgr, f.snapshot, undefined, [], true);
+        const repair = await executeMindmapPlan(f.client, plan, true);
+        expect(repair).toMatchObject({ status: 'created', replacedMissingRootId: original.rootId });
+        expect(repair.rootId).not.toBe(original.rootId);
+        expect((await readMindmapPlan(f.client, permMgr, f.snapshot)).previous?.rootId).toBe(repair.rootId);
+        expect(f.transaction).toHaveBeenCalledTimes(2);
     });
 });
