@@ -55,12 +55,8 @@ describe('write safety action policy', () => {
         expect(strictBlock.inputSchema.properties).toHaveProperty('requestId');
         expect(strictBlock.inputSchema.properties).toHaveProperty('expectedStateHash');
         const credentialPattern = new RegExp((strictBlock.inputSchema.properties as any).expectedStateHash.pattern);
-        expect(credentialPattern.test('sha256:v1:8ac2')).toBe(true);
-        expect(credentialPattern.test('8AC2')).toBe(true);
-        expect(credentialPattern.test('f'.repeat(64))).toBe(true);
-        expect(credentialPattern.test('abc')).toBe(false);
-        expect(credentialPattern.test('f'.repeat(65))).toBe(false);
-        expect(credentialPattern.test('sha256:v2:8ac2')).toBe(false);
+        expect(credentialPattern.test(`lease:v1:1796350000000:${'a'.repeat(64)}:${'b'.repeat(64)}:${'c'.repeat(64)}`)).toBe(true);
+        expect(credentialPattern.test('sha256:v1:8ac2')).toBe(false);
 
         strict.writeSafety.strictMode = false;
         const legacyBlock = listAllTools(strict).find((tool) => tool.name === 'block')!;

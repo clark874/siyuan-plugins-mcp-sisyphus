@@ -44,3 +44,40 @@ it('用更新时间与块 ID 续扫同秒变更，已豁免问题和到期原因
     expect(final.findings).toContainEqual({ rule: 'orphan_atom_candidate', ids: [second.id] });
     expect(final.exemptionDiagnostics).toContainEqual(expect.objectContaining({ id: second.id, state: 'expired' }));
 });
+
+it('按有效勘误追踪正文和同源原子，排除流水账，并以精确块 ID 确认修复', async () => {
+    const id = (suffix: string) => `20261121000000-${suffix}`;
+    const notebook = id('book001');
+    const target = id('source1'), erratum = id('errat01'), relation = id('relat01'), body = id('body001'), derived = id('deriv01');
+    const archived = id('event01'), hidden = id('hidden1');
+    const sourcePath = '/project/method.md';
+    let acknowledged = false;
+    const rows = () => [
+        { id: body, type: 'p', sourcePath, erratumAcked: acknowledged ? JSON.stringify([erratum]) : '[]' },
+        { id: derived, type: 'p', sourcePath, erratumAcked: JSON.stringify([id('other01')]) },
+        { id: archived, type: 'p', sourcePath, historical: 1 },
+    ];
+    const client = createMockClient({ request: vi.fn(async (_endpoint, { stmt }) => {
+        if (stmt.includes('strftime(')) return [{ cutoffUpdated: '20261121120100', replaySince: '20261121120000' }];
+        if (stmt.includes('ORDER BY b.updated,b.id')) {
+            expect(stmt).toContain('history.block_id IN (b.id,b.parent_id,b.root_id)');
+            return rows();
+        }
+        if (stmt.includes('lint_erratum_targets')) return [{ id: target, box: notebook, sourcePath }];
+        if (stmt.includes('FROM attributes anchor')) return [
+            { relation_id: relation, relation_box: notebook, kind: 'erratum-for', from_id: erratum,
+                from_box: notebook, from_type: 'warning', to_id: target, to_box: notebook, to_type: 'evidence' },
+            { relation_id: relation, relation_box: notebook, kind: 'erratum-for', from_id: hidden,
+                from_box: 'private', from_type: 'warning', to_id: target, to_box: notebook, to_type: 'evidence' },
+        ];
+        if (stmt.includes('FROM refs') || stmt.includes('knowledge_erratum_markers')) return [];
+        throw new Error(stmt);
+    }) });
+    const permissions = createMockPermissionManager({ canRead: box => box !== 'private' });
+    const run = async () => JSON.parse((await lintKnowledgeScope(client, permissions,
+        SearchLintSchema.parse({ action: 'lint', notebook }))).content[0].text);
+    const finding = (id: string) => ({ rule: 'erratum_propagation_pending', ids: [id], targetId: target, erratumId: erratum });
+    expect((await run()).findings).toEqual([finding(body), finding(derived)]);
+    acknowledged = true;
+    expect((await run()).findings).toEqual([finding(derived)]);
+});

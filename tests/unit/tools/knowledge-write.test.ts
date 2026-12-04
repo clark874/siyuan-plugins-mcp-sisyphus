@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { WriteOutcomeUnknownError, type SiYuanClient } from '../../../src/api/client';
+import { MCP_TOOLS_CONFIG_API_PATH } from '../../../src/core/config';
 import type { PermissionManager } from '../../../src/core/permissions';
+import { PROJECT_SOURCE_REGISTRY_PATH } from '../../../src/core/project-sources';
 import { VERIFIED_WRITE_STATE_HASH } from '../../../src/core/write-safety-hash';
 import { handleKnowledgeFsWrite, readKnowledgeFsWriteState } from '../../../src/tools/fs/knowledge-write';
 
@@ -53,6 +59,102 @@ const atom = (name: string, markdown = '证据对应原始资料。') => ({ mark
 const payload = (result: Awaited<ReturnType<typeof handleKnowledgeFsWrite>>) => JSON.parse((result.content[0] as { text: string }).text);
 
 describe('知识原子批量追加', () => {
+    it('核对已登记原稿的完整段落，阻断丢失定义的证据转述，允许带一致定义的公式及唯一性表述', async () => {
+        const env = fixture();
+        const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sisyphus-proof-')));
+        const relativePath = 'original.md';
+        const filename = path.join(root, relativePath);
+        const source = '这里定义 $w_f \\equiv A_f(1-\\rho_f)\\rho_f$。\n\n所以多视图联合使用 $w_f$。\n';
+        const hash = 'sha256:' + createHash('sha256').update(source).digest('hex');
+        vi.stubEnv('SIYUAN_MCP_HOST_ID', 'host-proof-test');
+        try {
+            writeFileSync(filename, source);
+            env.client.readFile = async file => file === MCP_TOOLS_CONFIG_API_PATH ? '' : file === PROJECT_SOURCE_REGISTRY_PATH
+                ? JSON.stringify({ schemaVersion: 1, projects: [{
+                    projectId: 'joint-study', sourceKind: 'directory', hubBlockId: DOC,
+                    bindings: { 'host-proof-test': { workspaceRoot: root, revision: 'registered' } },
+                    manifest: { revision: 'registered', entries: [{ relativePath, hash }] },
+                }] }) : '';
+            const read = env.read.getMockImplementation()!;
+            env.read.mockImplementation(async (endpoint, args) => {
+                if (endpoint === '/api/block/getDocInfo') return { id: DOC, rootID: DOC, name: '目录' };
+                if (endpoint === '/api/system/getWorkspaces') return [];
+                return read(endpoint, args);
+            });
+            const rawArgs = {
+                action: 'write_atoms', path: PATH, batchId: '证据核验',
+                atoms: [{
+                    markdown: '联合式保留 $w_f$ 且全局唯一。',
+                    attrs: { name: 'joint-proof', 'custom-atom-type': 'claim', 'custom-knowledge-project-id': 'joint-study',
+                        'custom-derivation-mode': 'paraphrased', 'custom-verification-status': 'evidence-verified',
+                        'custom-verification-axes': 'symbolic', 'custom-verification-evidence': '复核证明',
+                        'custom-source-path': filename, 'custom-source-range': 'L3' },
+                    artifactDigests: [{ relativePath, sha256: hash }],
+                }],
+            };
+            const rejected = await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs);
+            expect(rejected.summary).toMatchObject({ ready: false, failed: [{
+                diagnostics: [{ code: 'formula_definition_dropped', severity: 'error', symbols: ['w_f'] }],
+            }] });
+            expect(env.write).not.toHaveBeenCalled();
+            rawArgs.atoms[0].attrs['custom-symbol-defs'] = JSON.stringify({ w_f: 'A_f(1-\\rho_f)\\rho_f' });
+            const valid = await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs);
+            expect(valid.summary).toMatchObject({ ready: true, failed: [] });
+            expect(valid.summary).not.toHaveProperty('formulaDiagnostics');
+        } finally {
+            vi.unstubAllEnvs();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it('执行核验可引用其他已登记项目的当前产物，修改实际文件后预检拒绝', async () => {
+        const env = fixture();
+        const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sisyphus-external-proof-')));
+        const relativePath = 'result.json';
+        const absolutePath = path.join(root, relativePath);
+        const content = '{"result":42}';
+        const sha256 = createHash('sha256').update(content).digest('hex');
+        vi.stubEnv('SIYUAN_MCP_HOST_ID', 'host-proof-test');
+        try {
+            writeFileSync(absolutePath, content);
+            env.client.readFile = async file => file === PROJECT_SOURCE_REGISTRY_PATH
+                ? JSON.stringify({ schemaVersion: 1, projects: [{
+                    projectId: 'other-project', sourceKind: 'directory', hubBlockId: DOC,
+                    bindings: { 'host-proof-test': { workspaceRoot: root, revision: 'registered' } },
+                    manifest: { revision: 'registered', entries: [{ relativePath }] },
+                }] }) : '';
+            const read = env.read.getMockImplementation()!;
+            const session = '20261121123000-session';
+            env.read.mockImplementation(async (endpoint, args) => {
+                if (endpoint === '/api/block/getDocInfo') return { id: DOC, rootID: DOC, name: '目录' };
+                if (endpoint === '/api/system/getWorkspaces') return [];
+                if (endpoint === '/api/attr/getBlockAttrs' && args.id === session) return {
+                    'custom-provenance-kind': 'session', 'custom-provenance-schema': '1',
+                    'custom-provenance-project-id': 'owner-project', 'custom-provenance-session-id': 'test-session',
+                    'custom-provenance-session-key': 'session-key', 'custom-provenance-provider': 'other',
+                    'custom-provenance-first-seen-at': '2026-12-01T00:00:00.000Z',
+                };
+                return read(endpoint, args);
+            });
+            const rawArgs = { action: 'write_atoms', path: PATH, batchId: '跨项目复算', atoms: [{
+                markdown: '复算结果为 42。',
+                attrs: { name: 'external-proof', 'custom-atom-type': 'evidence', 'custom-source-path': absolutePath,
+                    'custom-knowledge-project-id': 'owner-project', 'custom-verification-status': 'execution-verified',
+                    'custom-verification-evidence': '复算记录', 'custom-verification-context': session,
+                    'custom-verification-axes': 'numeric' },
+                externalArtifactDigests: [{ absolutePath, sha256, commandSummary: '复算并生成结果', exitCode: 0 }],
+            }] };
+            expect((await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs)).summary).toMatchObject({ ready: true, failed: [] });
+            writeFileSync(absolutePath, '{"result":36}');
+            expect((await readKnowledgeFsWriteState(env.client, env.permMgr, rawArgs)).summary).toMatchObject({
+                ready: false, failed: [{ error: expect.stringContaining('跨项目产物 SHA-256 不匹配') }],
+            });
+        } finally {
+            vi.unstubAllEnvs();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+
     it('接受渲染等价的回读排版并报告警告，继续拒绝正文变化', async () => {
         const env = fixture();
         const original = '**结论 `code` 示例**：正文。';

@@ -85,7 +85,7 @@ export const PROVENANCE_GUIDANCE = [
 ];
 
 export const FS_ACTION_HINTS: Partial<Record<FsAction, string>> = {
-    write_atoms: `一个原子对应一个正文段落。续接保留 batchId 和条目身份；全部提供不同的 itemKey 时可重排，全部省略时保留原清单及次序。默认全部通过后一次追加；bestEffort 跳过预检失败项，身份冲突时停止。预检返回 plannedIds、existingIds、failed 和 identityBasis。attrs 允许 ${ATOM_WRITE_ATTRIBUTES.join('、')}。新原子可同次提供 custom-source-path（绝对路径）、custom-verification-evidence、项目 ID 与 custom-verification-context（同项目已登记会话或事件块），直接写为 execution-verified。写入 evidence-verified 时须提供 custom-knowledge-project-id、custom-verification-evidence 和条目的 artifactDigests，服务端独立核对已登记项目文本产物的 SHA-256。摘要证明当次核对的产物版本，主张仍须回读证据。若回执含 bodyUnverifiedIds，这些块已确认落盘并保留计划属性；按 ID 核读正文，勿重发新增。`,
+    write_atoms: `一个原子对应一个正文段落。续接保留 batchId 和条目身份；全部提供不同的 itemKey 时可重排，全部省略时保留原清单及次序。默认全部通过后一次追加；bestEffort 跳过预检失败项，身份冲突时停止。预检返回 plannedIds、existingIds、failed 和 identityBasis。attrs 允许 ${ATOM_WRITE_ATTRIBUTES.join('、')}。新原子可同次提供 custom-source-path（绝对路径）、custom-verification-evidence、项目 ID 与 custom-verification-context（同项目已登记会话或事件块），直接写为 execution-verified。跨仓复算可传 externalArtifactDigests，需 numeric 轴、可读的外部登记清单和实算一致的 SHA-256。写入 evidence-verified 须有项目 ID、核验依据、custom-derivation-mode、分号连接的 custom-verification-axes 和 artifactDigests。逐字证据使用 sourceExcerpt。提取公式时保留定义及来源行号；数学断言的二次转述须有 symbolic 轴。溯源属性由 provenance.record_event 自动写入。核验依据须由操作者沿来源回读。若回执含 bodyUnverifiedIds，这些块已确认落盘并保留计划属性；按 ID 核读正文，勿重发新增。`,
     link_knowledge: `需要可写的既有目标文档与可读原子。单条提供 fromId、toId、kind 和 evidence；多条改用 links 数组，均通过预检后一次追加。每条说明关系方向与适用边界，提交后回读真实端点引用。允许组合：${formatKnowledgeRelationHelp()}。`,
     search: '别名 search_markdown。按路径搜索原始 Markdown，不触发导出；matchScope 默认 line，block 可在块内跨行，document 仅用于单文档。查思源全文索引用 search.fulltext，按自然问题探索用 search.knowledge。',
     read: 'Returns complete display-block windows with outline and continuation metadata.',
@@ -115,7 +115,7 @@ export const BLOCK_ACTION_HINTS: Partial<Record<BlockAction, string>> = {
     patch_table: '局部更新普通表格单元格或追加数据行。行列号从 1 开始，表头不计入行号。按列匹配时须在原表命中唯一行；预检可核对匹配后的行列号。',
     move: 'Provide stable block IDs and a destination selector.',
     batch_kramdown: 'Reads up to 20 blocks while preserving order and per-item errors.',
-    set_attrs: 'Use one id plus attrs or an atomic items batch.',
+    set_attrs: '提交 id、attrs 或同一批 items。首次证据晋级或清除陈旧核验时使用 verification 提交结构化凭据，服务端回读当前正文并实算产物摘要。陈旧标记与核验指纹由服务端维护。',
 };
 export const AV_ACTION_HINTS: Partial<Record<AvAction, string>> = {
     get_automations: '读取所有镜像共享的完整规则配置。',
@@ -146,7 +146,7 @@ export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
     semantic: 'Returns candidates from the configured embedding index; verify source attributes before reuse.',
     knowledge: '自然语言探索用 hybrid，向量超时保留本地命中。立项前用 prior_art 与 projectId 核对已有成果、关联警告及裁决，回读原块和凭据，空结果不足以判定新颖性。',
     list_atoms: '按 projectId、rootIds、atomTypes、workstream、verificationStatus 分页读取可读原子的元数据和短预览。查重和选择关系端点均可用。',
-    check_anchor: '写入前用 candidates=["词元"] 和 candidateKind="name"|"alias" 检查命名碰撞，逗号拆分后最多 50 项。',
+    check_anchor: '写入前用 candidates=["词元"] 和 candidateKind="name"|"alias" 检查命名碰撞。用 candidateKind="prior_art" 和 projectId 核对同项目的先例锚点变体，如 breusch1999:moment-redundancy。拆分后最多 50 项。',
     query_sql: '仅接受只读 SELECT，支持以 SELECT 结束的 WITH。请用 LIMIT、maxRows 或 maxBytes 限制输出。显式列清单原样返回；通配查询精简时会列出 omittedColumns。原子清单优先用 search.list_atoms，断链检查用 search.list_invalid_refs。',
     find_replace: 'Mutates content and requires strict preflight plus exact target scope.',
     criteria_save: 'Overwrites the named saved-search criterion after strict validation.',

@@ -44,11 +44,15 @@
 
 用 `knowledge(retrievalMode="prior_art", projectId=...)` 对照拟议主张与可读项目知识。响应按先例、红线警告和既有裁决分组，来源可包含已核验的一跳约束。混合查询采用独立的语义分支时限。看到 `retrieval.semantic="timeout_degraded"` 时，已获得的本地候选仍可继续回读。
 
+用 `check_anchor(candidateKind="prior_art", projectId=..., candidates=["breusch1999:moment-redundancy"])` 查看同项目已登记的变体。先例查询的 `claimDiagnostics` 提示不同工作线对同一锚点登记的首要创新主张。外部转述或待本地归档资料在 `pendingArchive` 单列。
+
 ## 按项目知识目录筛选
 
 从 `project.snapshot.knowledgeCatalogs` 选择已登记目录。将 `catalogBlockId`、可选 `projectId`、`offset` 及 `filters` 放入 `catalog`。字段包括 `workstream`、`objectRole`、`atomType`、`verificationStatus`、`compileStatus`。同字段接受单值或多个可选值，不同字段同时满足。此时 `query` 记录提问意图，实际候选由目录字段确定，返回可直接回读的稳定块 ID。核验状态来自原块；返回的 `catalog.nextOffset` 用于继续读。
 
 `includeRelations=true` 对本页候选附上一跳有向关系，包括关系块 ID、起点和终点。可分别从任一端继续查询；`hasUnresolvedLegacy` 表示有仍待核定端点的历史关系。
+
+知识检索自动附上当前候选的可读勘误 `errataByBlockId`。巡检沿直接块引用和相同来源路径查找待同步的正文及知识原子，排除标记的进度页、历史事件及关系记录。处理后把确切勘误块 ID 写入相关块的 `custom-erratum-acked` JSON 数组。巡检也检查公式和符号表，在已登记且哈希一致的来源上可核对原文定义。检查覆盖看 `erratumScanComplete`、`formulaScanComplete`、`formulaSourceWindowsSkipped` 与 `priorArtClaimScanComplete`。
 
 ## 知识库巡检
 

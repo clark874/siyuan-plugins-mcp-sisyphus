@@ -54,6 +54,9 @@ describe('block tool', () => {
                 if (endpoint === '/api/block/updateBlock') {
                     return { updated: true };
                 }
+                if (endpoint === '/api/lute/md2html') {
+                    return { html: `<p>${body?.markdown}</p>` };
+                }
                 if (endpoint.startsWith('/api/ui/')) {
                     return null;
                 }
@@ -109,11 +112,12 @@ describe('block tool', () => {
             }),
         });
 
-        const accepted = parseResult(await callBlockTool(client, {
+        const refused = parseResult(await callBlockTool(client, {
             action: 'set_attrs', id: 'block-1', attrs: { 'custom-verification-status': 'evidence-verified', 'custom-verification-evidence': '((verified-source))' },
         }, buildDefaultToolConfig().block, permMgr as never));
-        expect(accepted.verification).toMatchObject({ status: 'verified' });
+        expect(refused.error.message).toContain('须提供 verification');
 
+        attrs = { 'custom-verification-status': 'evidence-verified', 'custom-verification-evidence': '((verified-source))' };
         const clearedEvidence = parseResult(await callBlockTool(client, {
             action: 'set_attrs', id: 'block-1', attrs: { 'custom-verification-evidence': '  ' },
         }, buildDefaultToolConfig().block, permMgr as never));
@@ -800,6 +804,25 @@ describe('block tool', () => {
             id: 'block-1',
             dataType: 'markdown',
             data: '替换后的普通文本',
+        });
+    });
+
+    it('原始替换跨行内公式和代码，保留块属性并标陈实质改动', async () => {
+        const first = '计算 $x^2$ 使用 `fit`。';
+        const attrs = { 'custom-verification-status': 'execution-verified', name: 'fit-proof' };
+        const client = createBlockReplaceClient(first + '\n{: id="block-1"}', undefined, attrs);
+        const invoke = (next: string) => callBlockTool(client, {
+            action: 'replace', id: 'block-1', mode: 'kramdown_raw', editKind: 'editorial', edit: { old: first, new: next },
+        }, buildDefaultToolConfig().block, permMgr as never);
+        expect(parseResult(await invoke('计算 $x^2$ 使用 `fit`！')).success).toBe(true);
+        expect(client.request).not.toHaveBeenCalledWith('/api/attr/setBlockAttrs',
+            expect.objectContaining({ attrs: { 'custom-verification-stale': 'true' } }));
+        expect(parseResult(await invoke('计算 $x^3$ 使用 `fit2`。')).success).toBe(true);
+        expect(client.request).toHaveBeenCalledWith('/api/block/updateBlock', {
+            id: 'block-1', dataType: 'markdown', data: '计算 $x^3$ 使用 `fit2`。',
+        });
+        expect(client.request).toHaveBeenCalledWith('/api/attr/setBlockAttrs', {
+            id: 'block-1', attrs: { ...attrs, 'custom-verification-stale': 'true' },
         });
     });
 

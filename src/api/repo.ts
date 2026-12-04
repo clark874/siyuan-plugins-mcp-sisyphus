@@ -54,8 +54,8 @@ export interface RepoSnapshotFileContent {
 const SNAPSHOT_REQUEST_OPTIONS = { timeoutMs: 15_000 };
 const SNAPSHOT_WRITE_OPTIONS = { timeoutMs: 30_000 };
 
-export async function createSnapshot(client: SiYuanClient, memo = ''): Promise<{ id: string; created: boolean } | null> {
-    return client.requestWrite('/api/repo/createSnapshot', { memo }, SNAPSHOT_WRITE_OPTIONS);
+export async function createSnapshot(client: SiYuanClient, memo = '', timeoutMs = SNAPSHOT_WRITE_OPTIONS.timeoutMs): Promise<{ id: string; created: boolean } | null> {
+    return client.requestWrite('/api/repo/createSnapshot', { memo }, { timeoutMs });
 }
 
 export async function tagSnapshot(client: SiYuanClient, id: string, name = ''): Promise<unknown> {

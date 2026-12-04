@@ -4,12 +4,15 @@ export const ATOM_WRITE_ATTRIBUTES = [
     'custom-knowledge-project-id', 'custom-knowledge-workstream', 'custom-reuse-scope',
     'custom-source-manifest', 'custom-source-path', 'custom-source-url', 'custom-source-hash',
     'custom-source-revision', 'custom-source-range', 'custom-source-checked', 'custom-source-id',
+    'custom-derivation-mode', 'custom-verification-axes', 'custom-symbol-defs', 'custom-symbol-glossary',
+    'custom-prior-art-anchors', 'custom-claim-scope', 'custom-source-archive-state',
+    'custom-erratum-id', 'custom-erratum-acked',
 ];
 
 export const EVIDENCE_DIGESTS_ATTRIBUTE = 'custom-verification-artifact-digests';
 
 export const KNOWLEDGE_RELATION_KINDS = ['produced-by', 'supports', 'constrained-by', 'implements', 'part-of', 'reuses',
-    'supersedes', 'active-reuse', 'compatibility-reference', 'historical-compatibility'] as const;
+    'supersedes', 'active-reuse', 'compatibility-reference', 'historical-compatibility', 'erratum-for', 'refines', 'corroborates'] as const;
 
 const evidenceTypes = ['evidence', 'output', 'result'];
 const methodTypes = ['recipe', 'process', 'method'];
@@ -43,6 +46,9 @@ const directions: Record<typeof KNOWLEDGE_RELATION_KINDS[number], RelationDirect
     'historical-compatibility': [reuseDirection],
     reuses: [reuseDirection, verifiedSummary],
     supersedes: [],
+    'erratum-for': [{ from: ['warning', 'evidence'], to: ['evidence', 'claim', 'summary', 'method', 'decision'] }],
+    refines: ['decision', 'method', 'claim', 'evidence'].map(type => ({ from: [type], to: [type] })),
+    corroborates: [{ from: evidenceTypes, to: ['evidence'] }],
 };
 
 export function isKnowledgeRelationKind(kind: string): kind is keyof typeof directions {

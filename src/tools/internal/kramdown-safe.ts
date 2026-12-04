@@ -777,6 +777,22 @@ export function replaceSingleKramdownBlockContentInDom(
     };
 }
 
+export function replaceRawKramdownBlock(kramdown: string, edits: ExactReplaceEdit[]) {
+    const ialMatch = kramdown.match(IAL_PATTERN);
+    let markdown = kramdown.slice(0, ialMatch?.index ?? kramdown.length).trimEnd();
+    const summary = edits.map((edit, index) => {
+        if ([edit.old, edit.new].some(text => /(?:^|\n)\s*\{:/u.test(text))) {
+            throw new Error('原始替换只能修改块正文，属性请通过 block.set_attrs 修改。');
+        }
+        const result = applyReplaceToContent(markdown, edit);
+        if (!result.replaced) throw new Error(`第 ${index + 1} 项未匹配指定块的原始正文。`);
+        markdown = result.content;
+        return { index: index + 1, replaced: result.replaced, replace_all: result.replaceAll };
+    });
+    if (/(?:^|\n)\s*\{:/u.test(markdown)) throw new Error('替换后的正文不得包含块属性。');
+    return { markdown, kramdown: markdown + (ialMatch?.[0] ?? ''), dom: '', summary };
+}
+
 export function replaceEditTouchesIndexedInline(edit: ExactReplaceEdit): boolean {
     return BLOCK_REF_WITH_ANCHOR_DETECT_PATTERN.test(edit.old)
         || BLOCK_REF_WITH_ANCHOR_DETECT_PATTERN.test(edit.new)

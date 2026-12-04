@@ -67,6 +67,7 @@ export async function validateKnowledgeRelationMutation(
     pendingAttrs: ReadonlyMap<string, Record<string, string>>,
     newRelationNotebook?: string,
     newRelationIds?: ReadonlySet<string>,
+    observedRelationNotebook?: string,
 ): Promise<string | undefined> {
     if (![FROM, TO, KIND, STATUS].some(key => hasKey(attrs, key))) return undefined;
     const next = { ...current, ...attrs };
@@ -90,7 +91,7 @@ export async function validateKnowledgeRelationMutation(
         WHERE b.id IN (${sqlList([id, fromId, toId])}) LIMIT 3
     `) as RelationEndpointRow[];
     const relation = rows.find(row => row.id === id);
-    const relationBox = relation?.box ?? newRelationNotebook;
+    const relationBox = relation?.box ?? newRelationNotebook ?? observedRelationNotebook;
     if (!relationBox || !permMgr.canWrite(relationBox)) {
         throw new Error('知识关系块缺失或不可写。');
     }
@@ -284,6 +285,51 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         hasMore: anchors.length > ANCHOR_LIMIT || result.kernelTruncated || result.rows.length > EDGE_LIMIT,
         hasUnresolvedLegacy: legacy.some(row => row.relation_box && row.target_box
             && permMgr.canRead(row.relation_box) && permMgr.canRead(row.target_box)),
+    };
+}
+
+/** 正向披露当前块的勘误。只有勘误、目标与关系自身均可读时才返回。 */
+export async function readKnowledgeErrata(client: SiYuanClient, permMgr: PermissionManager, ids: string[]) {
+    const anchors = [...new Set(ids.filter(id => BLOCK_ID.test(id)))];
+    const entries: Array<{ erratumId: string; targetId: string; relationBlockId?: string }> = [];
+    if (!anchors.length) return { entries, hasMore: false };
+    const scope = new Set(anchors.slice(0, ANCHOR_LIMIT));
+    const [relationships, marked] = await Promise.all([
+        readKnowledgeRelations(client, permMgr, [...scope], 'erratum-for'),
+        (async () => {
+            await permMgr.reload();
+            return querySQLWithMeta(client, `
+                /* knowledge_erratum_markers */ SELECT DISTINCT target.id AS target_id, target.box AS target_box,
+                    erratum.id AS erratum_id, erratum.box AS erratum_box
+                FROM attributes marker JOIN blocks target ON target.id=marker.block_id
+                JOIN blocks erratum ON erratum.id=marker.value
+                JOIN attributes atom ON atom.block_id=erratum.id AND atom.name='custom-atom-type'
+                WHERE marker.name='custom-erratum-id' AND target.id IN (${sqlList([...scope])})
+                AND target.id<>erratum.id AND atom.value IN ('warning','evidence')
+                ${readableBoxes(permMgr, ['target.box', 'erratum.box'])}
+                ORDER BY target.id,erratum.id LIMIT ${EDGE_LIMIT + 1}
+            `);
+        })(),
+    ]);
+    const seen = new Set<string>();
+    for (const edge of relationships.edges) {
+        if (!scope.has(edge.toId)) continue;
+        seen.add(`${edge.toId}/${edge.fromId}`);
+        entries.push({ erratumId: edge.fromId, targetId: edge.toId, relationBlockId: edge.relationBlockId });
+    }
+    for (const row of marked.rows.slice(0, EDGE_LIMIT) as {
+        target_id: string; target_box: string; erratum_id: string; erratum_box: string;
+    }[]) {
+        if (!scope.has(row.target_id) || !BLOCK_ID.test(row.erratum_id) || row.target_id === row.erratum_id
+            || ![row.target_box, row.erratum_box].every(box => box && permMgr.canRead(box))) continue;
+        const key = `${row.target_id}/${row.erratum_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        entries.push({ erratumId: row.erratum_id, targetId: row.target_id });
+    }
+    return {
+        entries, hasMore: anchors.length > ANCHOR_LIMIT || relationships.hasMore || relationships.hasUnresolvedLegacy
+            || marked.kernelTruncated || marked.rows.length > EDGE_LIMIT,
     };
 }
 

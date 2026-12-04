@@ -20,16 +20,15 @@
 }
 ```
 
-预检只读取目标，不执行修改。服务端计算完整 SHA-256，并在当前 MCP Server 进程内创建一条 10 分钟有效的预检租约。响应会给出 `preconditionField`、最短唯一短凭据和服务端签发的 UUIDv7，例如：
+预检只读取目标。服务端计算完整 SHA-256 并签发 10 分钟有效的凭据。响应给出 `preconditionField`、签名凭据和本次请求编号，例如：
 
 ```json
 {
   "validateOnly": true,
   "writeAttempted": false,
   "preconditionField": "expectedStateHash",
-  "stateHash": "sha256:v1:8ac2",
+  "stateHash": "<lease:v1:...>",
   "issuedRequestId": "019c1234-5678-7abc-8def-0123456789ab",
-  "hashPrefixLength": 4,
   "leaseExpiresAt": 1786543200000
 }
 ```
@@ -43,7 +42,7 @@
   "dataType": "markdown",
   "data": "新内容",
   "requestId": "019c1234-5678-7abc-8def-0123456789ab",
-  "expectedStateHash": "sha256:v1:8ac2"
+  "expectedStateHash": "<lease:v1:...>"
 }
 ```
 
@@ -53,16 +52,14 @@
 
 创建、追加等新增型 action 没有状态前置条件，不暴露 expected-hash 字段，也不签发租约。具备原生 UUIDv7 生成能力的客户端可以直接执行一次；其他客户端先调用 `validateOnly=true`，再原样使用返回的 `issuedRequestId` 执行。该预检会给出 `mutationProtocol: "request-id-only"`、`preflightRequired: false` 与可执行的 `nextStep`，不会返回 `preconditionField` 或哈希凭据；这不是预检失败。缺少 request ID 的拒绝响应也会返回一个用于恢复的 `issuedRequestId`，且不会执行写入。
 
-凭据接受 `sha256:v1:<4～64 位十六进制>` 或裸 `<4～64 位十六进制>`，不区分大小写。4 位只是租约查找键，不是把正确性降低为 16 bit 比较：正式写入会按 `tool + action + 业务参数摘要 + 排序后的目标 ID` 查找唯一活动租约，取出其中的完整 256-bit SHA-256，重新读取实时状态并做完整比较。即使提交 64 位完整值，也必须能解析到活动租约，不能绕过预检。
-
-同一操作作用域出现前缀碰撞时，新预检会自动返回 5 位或更长的最短唯一前缀。若旧的 4 位凭据随后变得歧义，服务端不会猜测候选项，也不会泄露完整哈希，而是要求重新预检。租约仅保存在内存，不保存笔记内容，不写入配置或幂等账本，插件/MCP Server 重启后立即全部失效；成功写入或结果未知后也会被消费。
+预检返回 `lease:v1:…` 签名凭据。原样保留凭据与本次签发的请求编号，有效期 10 分钟。签名绑定动作、业务参数、目标、内核地址和完整状态哈希。本机使用同一密钥时，服务重启后仍可核验有效的凭据。执行前重新读取状态，发生变化即拒绝。旧版短凭据需重新签发。
 
 ## 它提高了什么正确性
 
 - 哈希使用稳定键序、保留数组顺序的规范化 JSON，再以带版本前缀的 SHA-256 计算；同一状态在不同入口得到同一摘要。
 - `block.update` 与 `block.replace` 在内核重写正文前后自动保留目标块既有的用户 IAL 属性；内核管理的 `id` 和 `updated` 不会回写，元数据变更仍必须显式使用 `block.set_attrs`。
 - `fs.reorder` 与 `document.reorder` 使用结构前置条件，覆盖父级、实际生效的排序模式、笔记本配置，以及每个可见直属子文档的 ID、存储路径、`sort` 值和当前顺序。并发新增、删除、移动或重排都会使租约失效；提交后还必须读回精确目标顺序与自定义排序模式。思源 3.8.1 及以上版本的父文档重排只修改该文档的本地子文档排序；笔记本根和旧内核兼容路径仍使用笔记本配置。
-- Agent 提交短凭据，但安全判断始终比较两份完整 SHA-256；短前缀绝不直接与实时哈希比较。
+- 执行核对签名后比较两份完整 SHA-256。签名密钥保存在本机宿主，不进入笔记同步和安装包。
 - 插件 HTTP 服务持有进程级唯一写协调器，所有严格修改串行通过该入口。CLI 与 stdio 不在本地另开写通道。
 - 写 HTTP 请求最多发送一次；读取请求仍可针对瞬时故障重试。
 - 执行前先把 `requestId` 记为 `executing`，提交后读回目标并记为 `committed`。账本只保存 request ID、action、目标 ID 和哈希，不保存笔记正文或二进制内容。
@@ -73,8 +70,7 @@
 | 错误码 | 含义 | 调用方行为 |
 | --- | --- | --- |
 | `precondition_required` | 缺少预检哈希或 request ID | 复制响应中的 `issuedRequestId`，或重新预检；不要猜哈希或手工构造 UUIDv7 |
-| `preflight_lease_invalid` | 租约缺失、过期、被淘汰或服务已重启 | 使用相同业务参数重新 `validateOnly` |
-| `ambiguous_hash_prefix` | 短前缀在当前作用域匹配多条活动租约 | 重新预检，使用服务端签发的更长前缀 |
+| `preflight_lease_invalid` | 凭据过期、范围或签名不符，或为旧版短凭据 | 使用相同业务参数重新 `validateOnly` |
 | `state_changed` | 预检后目标已变化 | 停止，重新读取并决定是否仍要修改 |
 | `outcome_unknown` | 写入开始后连接中断，结果无法确定 | 不要换新 ID 自动重试；先检查目标 |
 | `readback_mismatch` | 接口返回后无法确认最终状态 | 视为未知结果，人工或只读检查 |
@@ -95,6 +91,6 @@
 
 这不是思源内核级 CAS 事务。统一协调器能串行化所有经过 Sisyphus 的写入，但思源界面、其他插件或直接调用内核 API 的写入仍可能在“最后一次状态检查”和实际执行之间插入。提交后读回可以暴露异常最终状态，却不会自动回滚；出现 `outcome_unknown` 或 `readback_mismatch` 时必须先检查目标。
 
-短哈希租约本身不会调用 `/api/repo/*`，不会创建思源仓库快照，也不会为了预检保存完整正文（时间线工具原有的仓库状态读取不属于租约存储）。成功响应中的 `previousHash`、`resultHash` 等完整审计摘要不能直接作为下一次写入凭据；下一次修改仍需重新预检取得活动租约。
+签名预检本身不会调用 `/api/repo/*`，不会创建思源仓库快照，也不会为了预检保存完整正文（时间线工具原有的仓库状态读取不属于租约存储）。成功响应中的 `previousHash`、`resultHash` 等完整审计摘要不能直接作为下一次写入凭据；下一次修改仍需重新预检取得活动租约。
 
 关闭“严格安全写入”只用于确实需要旧调用方式的场景。关闭后 Schema 不再暴露安全字段，修改直接执行且不自动重试，但响应会标记 `writeSafetyGuaranteed: false`。

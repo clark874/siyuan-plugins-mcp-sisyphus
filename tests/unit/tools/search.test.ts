@@ -128,9 +128,11 @@ describe('search tool filtering', () => {
         const outside = { ...verified, id: '20261101000000-cover01', path: '/outside.sy' };
         const decision = { ...verified, id: '20261101000000-decide1', content: '经裁决排除在当前稿件之外' };
         const warning = { ...verified, id: '20261101000000-warn001', content: '证据范围警告' };
+        const erratum = { ...warning, id: '20261101000000-errat01' };
+        const archivedPending = { ...verified, id: '20261101000000-extern1', content: '外部研究的识别结果' };
         const relationId = '20261101000000-link001';
         const query = '这篇论文回顾交叉滞后理论与统计识别条件；识别';
-        let blocks = [draft, ref, executed, verified, decision, sourceChecked];
+        let blocks = [draft, ref, executed, verified, decision, sourceChecked, archivedPending];
         const attr = (block: { id: string }, name: string, value: string) => ({ block_id: block.id, name, value });
         const request = vi.fn(async (endpoint: string, body: Record<string, unknown>) => {
             if (endpoint === '/api/search/semanticSearchBlock' || endpoint === '/api/search/fullTextSearchBlock') {
@@ -158,11 +160,26 @@ describe('search tool filtering', () => {
                 attr(decision, 'custom-verification-status', 'source-checked'),
                 attr(warning, 'custom-atom-type', 'warning'),
                 attr(warning, 'custom-verification-status', 'source-checked'),
+                attr(archivedPending, 'custom-verification-status', 'evidence-verified'),
+                attr(archivedPending, 'custom-verification-evidence', '外部研究报告'),
+                attr(archivedPending, 'custom-source-archive-state', 'external-reported'),
+                attr(verified, 'custom-prior-art-anchors', 'breusch1999:moment-redundancy'),
+                attr(verified, 'custom-knowledge-project-id', 'research'),
             ];
             if (stmt.includes('SELECT id, root_id, box, path, hpath, type, subtype, name, alias, content, markdown,') && stmt.includes('FROM blocks WHERE id IN')) {
                 expect(stmt).toContain("scope.value='research'");
-                return [draft, ref, verified, outside, executed, decision, sourceChecked];
+                return [draft, ref, verified, outside, executed, decision, sourceChecked, archivedPending];
             }
+            if (stmt.includes('prior_art_anchor_rows')) return [
+                { id: verified.id, box: 'allowed', anchors: 'breusch1999:moment-redundancy', workstream: '一线' },
+                { id: executed.id, box: 'allowed', anchors: 'breusch1999:moment-redundancy', workstream: '二线' },
+                { id: outside.id, box: 'hidden', anchors: 'breusch1999:moment-redundancy', workstream: '隐藏线' },
+            ];
+            if (stmt.includes('FROM attributes anchor') && stmt.includes("kind.value IN ('erratum-for')")) return [{
+                relation_id: relationId, relation_box: 'allowed', kind: 'erratum-for',
+                from_id: erratum.id, from_box: 'allowed', from_type: 'warning',
+                to_id: verified.id, to_box: 'allowed', to_type: 'evidence',
+            }];
             if (stmt.includes('FROM attributes anchor')) return [{
                 relation_id: relationId, relation_box: 'allowed', kind: 'constrained-by',
                 from_id: verified.id, from_box: 'allowed', from_type: 'claim',
@@ -171,7 +188,7 @@ describe('search tool filtering', () => {
             if (stmt.includes('prior_art_guard_targets')) return [warning];
             return [];
         });
-        const permMgr = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
+        const permMgr = { reload: async () => {}, canRead: (box: string) => box !== 'hidden', getAll: () => ({}) };
         const run = async () => parseResult(await callSearchTool(createMockClient({ request }), {
             action: 'knowledge', retrievalMode: 'prior_art', namespaceMode: 'off', query, paths: ['/inside.sy'], projectId: 'research',
         }, buildDefaultToolConfig().search, permMgr as never));
@@ -180,12 +197,15 @@ describe('search tool filtering', () => {
             keywordFallback: { status: 'applied', tokens: expect.arrayContaining(['识别']) },
             priorArt: {
                 scope: { projectId: 'research', searchedProjectPathCount: 1 },
-                recordedVerifiedCandidates: 2, recordedSourceCheckedCandidates: 2, excludedUnverified: 1, noveltyEstablished: false,
+                recordedVerifiedCandidates: 2, recordedSourceCheckedCandidates: 2, excludedUnverified: 2, noveltyEstablished: false,
                 precedents: [{ id: verified.id }, { id: executed.id }],
                 sourceCheckedPrecedents: [{ id: sourceChecked.id, verificationStatus: 'source-checked' }],
                 warnings: [{ id: warning.id, viaRelation: [{ fromId: verified.id, relationBlockId: relationId }] }],
                 decisions: [{ id: decision.id, verificationStatus: 'source-checked' }],
+                pendingArchive: [{ id: archivedPending.id, sourceArchiveState: 'external-reported', priorArtReview: 'archive_pending' }],
+                claimDiagnostics: [{ rule: 'cross_workstream_duplicate_claim', ids: [verified.id, executed.id], value: 'breusch1999:moment-redundancy' }],
             },
+            errataByBlockId: { [verified.id]: [{ erratumId: erratum.id, relationBlockId: relationId }] },
             data: [{ id: verified.id, verificationStatus: 'evidence-verified', verificationEvidence: '复算记录' }, { id: executed.id }],
         });
 
@@ -384,6 +404,13 @@ describe('search tool filtering', () => {
     it('checks normalized name and alias collisions with scoped disambiguation', async () => {
         const request = vi.fn(async (endpoint: string, body: { stmt?: string }) => {
             expect(endpoint).toBe('/api/query/sql');
+            if (body.stmt?.includes('prior_art_anchor_rows')) {
+                expect(body.stmt).toContain("scope.value='research'");
+                return [
+                    { id: 'first', box: 'allowed', anchors: 'breusch1999:moment-redundancy' },
+                    { id: 'hidden', box: 'blocked', anchors: 'breusch1999:secret-variant' },
+                ];
+            }
             if (body.stmt?.includes('FROM blocks')) {
                 return [
                     { id: 'name-1', root_id: 'doc-1', box: 'allowed', path: '/doc-1.sy', hpath: '/方法甲', type: 'p', name: 'Textnets-Projection', alias: '', content: '规范方法原子' },
@@ -432,6 +459,10 @@ describe('search tool filtering', () => {
         expect(parsed.partial).toBe(true);
         expect(parsed.checks[0].returnedTargetCount).toBe(1);
         expect(parsed.checks[0].targets[0].scopes).toEqual(['textnets', 'network-analysis']);
+        const priorArt = parseResult(await callSearchTool(createMockClient({ request }), {
+            action: 'check_anchor', candidateKind: 'prior_art', projectId: 'research', candidates: ['breusch1999:moment-conditions'],
+        }, buildDefaultToolConfig().search, permMgr as never));
+        expect(priorArt.priorArtAnchorVariants).toEqual([{ prefix: 'breusch1999', existingAnchors: ['breusch1999:moment-redundancy'] }]);
     });
 
     it('explains the required check_anchor shape when a retrieval-style query is passed', async () => {

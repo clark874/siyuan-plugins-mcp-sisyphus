@@ -4,7 +4,6 @@ import {
     canonicalizeWriteState,
     hashWriteState,
     isVersionedWriteHash,
-    parseWriteHashCredential,
 } from '@/core/write-safety-hash';
 
 describe('write state hashing', () => {
@@ -21,14 +20,5 @@ describe('write state hashing', () => {
         expect(canonicalizeWriteState({ value: undefined })).toContain('undefined');
     });
 
-    it('accepts bare or versioned 4-64 digit credentials case-insensitively', () => {
-        expect(parseWriteHashCredential('8ac2')).toBe('8ac2');
-        expect(parseWriteHashCredential('sha256:v1:8AC2')).toBe('8ac2');
-        expect(parseWriteHashCredential('A'.repeat(64))).toBe('a'.repeat(64));
-        expect(parseWriteHashCredential(`sha256:v1:${'f'.repeat(64)}`)).toBe('f'.repeat(64));
-        expect(parseWriteHashCredential('abc')).toBeUndefined();
-        expect(parseWriteHashCredential('a'.repeat(65))).toBeUndefined();
-        expect(parseWriteHashCredential('sha256:v2:8ac2')).toBeUndefined();
-        expect(parseWriteHashCredential('xyz1')).toBeUndefined();
-    });
+
 });

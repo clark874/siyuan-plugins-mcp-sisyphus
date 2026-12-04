@@ -1,5 +1,6 @@
 import { ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { WritePreflightSigner } from './write-preflight-lease';
 import { z } from 'zod';
 import { startHttpMcpServer, type TlsOptions } from './http-transport';
 import { buildServerInstructions } from './server-instructions';
@@ -150,7 +151,7 @@ export interface SiYuanServerRuntime {
 }
 
 export async function createSiYuanServerRuntime(
-    options: Pick<CreateSiYuanServerOptions, 'officialMcpFetch'> = {},
+    options: Pick<CreateSiYuanServerOptions, 'officialMcpFetch'> & { writeGatewayId?: string } = {},
 ): Promise<SiYuanServerRuntime> {
     const client = await initSiYuanClient();
     const fastClient = createFastClient();
@@ -169,7 +170,8 @@ export async function createSiYuanServerRuntime(
     const initialConfigLoad: ToolConfigLoadResult = await loadToolConfigFromApiFileWithStatus(instructionClient);
     const officialMcpBridge = new OfficialMcpBridge(client, { fetch: options.officialMcpFetch });
     const permMgr = new PermissionManager(fastClient);
-    const writeSafetyCoordinator = new WriteSafetyCoordinator(client);
+    const writeSafetyCoordinator = new WriteSafetyCoordinator(client,
+        options.writeGatewayId ? WritePreflightSigner.forGateway(options.writeGatewayId) : undefined);
     try {
         await permMgr.load();
     } catch {
@@ -540,10 +542,11 @@ export async function startMcpServer() {
             throw new Error('[MCP] HTTPS requires both SIYUAN_MCP_TLS_CERT and SIYUAN_MCP_TLS_KEY to be set.');
         }
 
-        const runtime = await createSiYuanServerRuntime();
+        const host = process.env.SIYUAN_MCP_HOST ?? '127.0.0.1';
+        const runtime = await createSiYuanServerRuntime({ writeGatewayId: `${host}:${port}` });
         try {
             await startHttpMcpServer({
-                host: process.env.SIYUAN_MCP_HOST ?? '127.0.0.1',
+                host,
                 port,
                 token: process.env.SIYUAN_MCP_TOKEN || undefined,
                 path: process.env.SIYUAN_MCP_PATH || '/mcp',

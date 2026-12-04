@@ -308,18 +308,37 @@ export const FsWriteSchema = z.object({
     overwrite: z.boolean().optional().describe("When true, replace an existing document body while keeping the document node and title. This is a full body replacement."),
 });
 
+const KnowledgeArtifactDigestsSchema = z.array(z.object({
+    relativePath: z.string().trim().min(1).max(255).describe('当前主机已登记项目清单中的相对路径'),
+    sha256: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/iu).describe('本次核验的产物 SHA-256'),
+}).strict()).min(1).max(5).optional();
+
+const KnowledgeVerificationProofSchema = z.object({
+    artifactDigests: KnowledgeArtifactDigestsSchema.describe('仅 evidence-verified 使用，服务端按主项目清单核验产物。'),
+    externalArtifactDigests: z.array(z.object({
+        absolutePath: z.string().trim().min(1).max(4096),
+        sha256: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/iu),
+        commandSummary: z.string().trim().min(1).max(512),
+        exitCode: z.literal(0),
+    }).strict()).min(1).max(5).optional().describe('仅 execution-verified 使用，引用其他已登记项目中的产物。命令及退出状态由提交方登记。'),
+    sourceExcerpt: z.object({
+        relativePath: z.string().trim().min(1).max(255),
+        startLine: z.number().int().min(1).max(1_000_000),
+        endLine: z.number().int().min(1).max(1_000_000),
+        sha256: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/iu).describe('原文指定行以 LF 连接、无额外尾部换行的 SHA-256。'),
+    }).strict().optional().describe('主项目原文精确锚点，须同时列入 artifactDigests。'),
+    overrideReason: z.string().trim().min(1).max(512).optional().describe('主张优先权软告警的豁免依据。'),
+}).strict();
+export type KnowledgeVerificationProof = z.infer<typeof KnowledgeVerificationProofSchema>;
+
 export const FsWriteAtomsSchema = z.object({
     action: z.literal('write_atoms'),
     path: z.string().min(1).describe('已存在的目标文档路径'),
     batchId: z.string().min(1).max(128).describe('本批稳定标识，重试时使用同一批次。'),
-    atoms: z.array(z.object({
+    atoms: z.array(KnowledgeVerificationProofSchema.extend({
         itemKey: z.string().trim().min(1).max(128).optional().describe('条目的固定键。同批要么全填要么全省略；全填时可以重排重试，省略时维持原始次序。'),
         markdown: z.string().trim().min(1).max(16000).describe('一个 Markdown 正文段落'),
         attrs: z.record(z.string(), z.string().max(4096)),
-        artifactDigests: z.array(z.object({
-            relativePath: z.string().trim().min(1).max(255).describe('当前主机已登记项目清单中的相对路径'),
-            sha256: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/iu).describe('本次核验的产物 SHA-256'),
-        }).strict()).min(1).max(5).optional().describe('仅 evidence-verified 原子使用，服务端回读已登记项目产物并实算比对。'),
     }).strict()).min(1).max(50),
     mode: z.enum(['atomic', 'bestEffort']).optional().describe('默认 atomic。bestEffort 跳过预检拒绝的项，其余一次提交'),
 });
@@ -625,6 +644,7 @@ export const BlockAppendSchema = z.object({
 
 export const BlockUpdateSchema = z.object({
     action: z.literal("update"),
+    editKind: z.enum(["editorial", "substantive"]).optional().describe("仅标点或排版调整可声明 editorial，服务端独立核对"),
     dataType: z.enum(["markdown", "dom"]).optional().describe("Data format"),
     data: z.string().optional().describe("New block content"),
     id: z.string().optional().describe("Block ID"),
@@ -648,6 +668,8 @@ export const BlockUpdateSchema = z.object({
 export const BlockReplaceSchema = z.object({
     action: z.literal("replace"),
     id: z.string().describe("Block ID"),
+    mode: z.literal("kramdown_raw").optional().describe("在指定段落或表格中精确替换 Markdown，可跨行内公式、代码和块引用"),
+    editKind: z.enum(["editorial", "substantive"]).optional().describe("仅标点或排版调整可声明 editorial，服务端独立核对"),
     edit: z.union([
         FsReplaceEditSchema,
         z.array(FsReplaceEditSchema).min(1),
@@ -726,15 +748,17 @@ export const BlockTransferReferencesSchema = z.object({
 const BlockSetAttrsItemSchema = z.object({
     id: z.string().min(1).describe("Block ID"),
     attrs: z.record(z.string(), z.string()).describe("Block attributes"),
+    verification: KnowledgeVerificationProofSchema.optional().describe('原位晋级或解除过期标记时重新实算的核验凭据。'),
 });
 
 export const BlockSetAttrsSchema = z.object({
     action: z.literal("set_attrs"),
     id: z.string().min(1).optional().describe("Single block ID"),
     attrs: z.record(z.string(), z.string()).optional().describe("Single-block attributes"),
+    verification: KnowledgeVerificationProofSchema.optional().describe('单块原位核验的结构化凭据，和 items 互斥。'),
     items: z.array(BlockSetAttrsItemSchema).min(1).max(100).optional().describe("Atomic batch of block attribute updates"),
 }).superRefine((value, ctx) => {
-    const hasSingle = typeof value.id === "string" || value.attrs !== undefined;
+    const hasSingle = typeof value.id === "string" || value.attrs !== undefined || value.verification !== undefined;
     const hasBatch = value.items !== undefined;
     if (hasSingle === hasBatch || (hasSingle && (!value.id || !value.attrs))) {
         ctx.addIssue({
@@ -1266,7 +1290,8 @@ export const SearchKnowledgeSchema = z.object({
 export const SearchCheckAnchorSchema = z.object({
     action: z.literal("check_anchor"),
     candidates: z.array(z.string().trim().min(1).max(2048)).min(1).max(50).describe('检查名称或别名。支持中英文逗号拆分，每次拆分后最多 50 个不同候选。'),
-    candidateKind: z.enum(["name", "alias"]).describe("Whether the candidates will be written as canonical names or retrieval aliases."),
+    candidateKind: z.enum(["name", "alias", "prior_art"]).describe("检查名称、别名或项目内先例锚点。"),
+    projectId: z.string().trim().min(1).max(256).optional().describe("candidateKind=prior_art 时指定项目 ID。"),
     excludeBlockIds: z.array(z.string()).max(100).optional().describe("Existing block IDs being edited; exclude them from collision results."),
     activeScopes: z.array(z.string().min(1)).max(50).optional().describe("Optional active custom-anchor-scope values used to test deterministic scoped resolution."),
 });
@@ -1382,12 +1407,12 @@ export const TagRemoveSchema = z.object({
 
 export const TimelineListNodesSchema = z.object({
     action: z.literal("list_nodes"),
-    scope: z.enum(["global", "document", "all"]).describe("Node scope to list"),
+    scope: z.enum(["global", "document", "all"]).optional().describe("未指定时，有 documentId 则按文档列出，否则列出工作区全局节点"),
     documentId: z.string().optional().describe("Required for document or all scope"),
     page: z.number().int().min(1).optional().describe("Page number (default 1)"),
     pageSize: z.number().int().min(1).max(100).optional().describe("Nodes per page (default 50)"),
 }).superRefine((value, ctx) => {
-    if (value.scope !== "global" && !value.documentId) {
+    if ((value.scope === "document" || value.scope === "all") && !value.documentId) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["documentId"], message: "documentId is required for document or all scope." });
     }
 });

@@ -46,7 +46,11 @@
 
 `write_atoms` 在既有文档写入一批原子。重试时保留 `batchId` 和稳定 `itemKey`。无实质变化的 Lute 排版差异通过回读，返回 `normalized_by_lute`。动作用实际解析结果及属性核对，内容、公式、链接与真实块引用仍须一致。
 
-写入 `evidence-verified` 时，随原子提交已登记项目 ID、核验依据和 `artifactDigests: [{relativePath, sha256}]`。服务端按当前主机的已登记项目源重算哈希，读取受限或哈希不符会导致预检拒绝。该核验确认产物身份，研究结论仍需按证据审阅。
+写入 `evidence-verified` 时，随原子提交已登记项目 ID、核验依据、`custom-derivation-mode`、`custom-verification-axes` 和 `artifactDigests: [{relativePath, sha256}]`。转述方式为 `verbatim`、`excerpted`、`paraphrased` 或 `synthesized`。核验轴用分号连接，从 `numeric`、`symbolic`、`prior_art` 和 `source_quote` 选择。服务端比对活文件、登记清单及提交的三方 SHA-256。
+
+- 精确摘录用 `sourceExcerpt: {relativePath, startLine, endLine, sha256}`。以 1 为起始行号，片段按 LF 连接各行计算 UTF-8 SHA-256，末尾无需额外换行。逐字及摘录模式同时核对原子正文。公式转述核对来源行段和复合符号定义，必要时补 `custom-symbol-defs` 或项目符号表。服务端区分公式格式错误、定义丢失和未申报符号核验。
+- 跨仓执行核验使用 `execution-verified`、`numeric` 轴、同项目已登记的核验上下文及 `externalArtifactDigests: [{absolutePath, sha256, commandSummary, exitCode}]`。产物须在本机另一项目的可读清单中。服务端实算产物指纹，运行经过由操作者登记。
+- 原位晋级或重验用 `block.set_attrs(verification=...)`，随 `attrs` 提交同形的结构化凭据。验证当前正文及来源后，服务端同步指纹与陈旧标记。归档状态与先例核验轴分别记录，具体主张仍须回到正文判断。
 
 `link_knowledge` 接受一条关系，或使用 `links` 批量提交同一文档中的关系。使用 `siyuan://help/action/fs/write_atoms` 和 `siyuan://help/action/fs/link_knowledge` 查看当前可用字段、属性白名单与端点类型。
 

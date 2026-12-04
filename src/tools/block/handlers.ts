@@ -2,7 +2,7 @@ import type { SiYuanClient } from '../../api/client';
 import * as attributeApi from '../../api/block';
 import * as blockApi from '../../api/block';
 import * as transactionApi from '../../api/transaction';
-import { validateBlockAttributeMutations } from '../../core/attribute-governance';
+import { readCurrentKnowledgeVerificationBody, validateBlockAttributeMutations } from '../../core/attribute-governance';
 import type { PermissionManager } from '../../core/permissions';
 import type { BlockAction } from '../../core/config';
 import { normalizeKramdownResult, stripZeroWidthChars } from '../../core/normalize';
@@ -32,7 +32,7 @@ import type { ToolActionHandler } from '../internal/define-tool';
 import { filterItemsByPermission } from '../search';
 import { createJsonResult, createPaginatedResult, createWriteSuccessResult, paginate, type ToolResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
-import { createFootnoteReferenceHint, createSiyuanBlockLinkHint, createUnresolvedBlockRefHint, hasBlockRefIdFallbackAnchors, hasFootnoteReferences, hasSiyuanBlockLinks, normalizeDomInlineRefsAndTags, replaceEditTouchesIndexedInline, replaceSingleKramdownBlockContentInDom } from '../internal/kramdown-safe';
+import { createFootnoteReferenceHint, createSiyuanBlockLinkHint, createUnresolvedBlockRefHint, extractKramdownContentForEditing, hasBlockRefIdFallbackAnchors, hasFootnoteReferences, hasSiyuanBlockLinks, normalizeDomInlineRefsAndTags, replaceEditTouchesIndexedInline, replaceRawKramdownBlock, replaceSingleKramdownBlockContentInDom } from '../internal/kramdown-safe';
 import { normalizeMarkdownInputRefs, normalizeReplaceEditsRefs } from '../internal/markdown-input';
 import { summarizeMarkdownDiff } from '../../core/write-diagnostics';
 import { VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
@@ -353,9 +353,15 @@ function selectRestorableUpdateAttrs(value: unknown): Record<string, string> {
 
 async function updateBlockPreservingAttrs(
     client: SiYuanClient,
-    block: { id: string; dataType: 'markdown' | 'dom'; data: string },
+    block: { id: string; dataType: 'markdown' | 'dom'; data: string; editKind?: 'editorial' | 'substantive'; verificationMarkdown?: string },
 ): Promise<{ result: unknown; preservedAttributeCount: number }> {
     const attrs = selectRestorableUpdateAttrs(await blockApi.getBlockAttrs(client, block.id));
+    const stale = await needsVerificationRefresh(client, block, attrs);
+    if (stale) {
+        // 先标陈，避免正文已落盘而属性恢复失败时仍呈现旧核验。
+        attrs['custom-verification-stale'] = 'true';
+        await blockApi.setBlockAttrs(client, block.id, { 'custom-verification-stale': 'true' });
+    }
     const result = await blockApi.updateBlock(client, block.dataType, block.data, block.id);
     if (Object.keys(attrs).length > 0) {
         await blockApi.setBlockAttrs(client, block.id, attrs);
@@ -363,15 +369,43 @@ async function updateBlockPreservingAttrs(
     return { result, preservedAttributeCount: Object.keys(attrs).length };
 }
 
+function editorialText(markdown: string): string {
+    // 只放行句末全角标点。中间标点可能分隔数字或改变命题范围。
+    return markdown.replace(/[。！]+$/u, '');
+}
+
+async function needsVerificationRefresh(client: SiYuanClient,
+    block: { id: string; dataType: 'markdown' | 'dom'; data: string; editKind?: 'editorial' | 'substantive'; verificationMarkdown?: string },
+    attrs: Record<string, string>): Promise<boolean> {
+    if (!['evidence-verified', 'execution-verified'].includes(attrs['custom-verification-status'])
+        || attrs['custom-verification-stale'] === 'true') return false;
+    if (block.dataType === 'dom' && block.verificationMarkdown === undefined) {
+        return (await blockApi.getBlockDOM(client, block.id)).dom !== block.data;
+    }
+    const before = extractKramdownContentForEditing((await blockApi.getBlockKramdown(client, block.id)).kramdown).trim();
+    const after = extractKramdownContentForEditing(block.verificationMarkdown ?? block.data).trim();
+    return before !== after && (block.editKind !== 'editorial' || editorialText(before) !== editorialText(after));
+}
+
 async function batchUpdateBlocksPreservingAttrs(
     client: SiYuanClient,
     blocks: Array<{ id: string; dataType: 'markdown' | 'dom'; data: string }>,
+    editKind?: 'editorial' | 'substantive',
 ): Promise<{ result: unknown; preservedAttributeCount: number }> {
     const attrsById = await blockApi.batchGetBlockAttrs(client, blocks.map((block) => block.id));
+    const stale: Array<{ id: string; attrs: Record<string, string> }> = [];
+    for (const block of blocks) {
+        const attrs = attrsById?.[block.id];
+        if (attrs && await needsVerificationRefresh(client, { ...block, editKind }, attrs)) {
+            attrs['custom-verification-stale'] = 'true';
+            stale.push({ id: block.id, attrs: { 'custom-verification-stale': 'true' } });
+        }
+    }
     const restorations = blocks.flatMap((block) => {
         const attrs = selectRestorableUpdateAttrs(attrsById?.[block.id]);
         return Object.keys(attrs).length > 0 ? [{ id: block.id, attrs }] : [];
     });
+    if (stale.length) await blockApi.batchSetBlockAttrs(client, stale);
     const result = await blockApi.batchUpdateBlock(client, blocks);
     await blockApi.batchSetBlockAttrs(client, restorations);
     return {
@@ -532,8 +566,8 @@ async function syncMindmapsForBlocks(client: SiYuanClient, permMgr: PermissionMa
     return syncEnabledProjectMindmaps(client, permMgr, projects);
 }
 
-async function checkUpdateMarkdown(client: SiYuanClient, blockType: string | undefined, dataType: string, markdown: string) {
-    if (dataType !== 'markdown' || !/[\r\n]/.test(markdown.trim())) return;
+async function checkUpdateMarkdown(client: SiYuanClient, blockType: string | undefined, dataType: string, markdown: string, force = false) {
+    if (dataType !== 'markdown' || (!force && !/[\r\n]/.test(markdown.trim()))) return;
     if (!blockType) throw createSemanticError('state_changed', '暂时无法核对目标块类型，未执行多行更新。');
     if (blockType !== 'p' && blockType !== 't') return;
     const { html } = await client.requestRead<{ html?: string }>('/api/lute/md2html', { markdown, mode: '' });
@@ -571,7 +605,7 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
             if (blockType === 'av') databaseBlockIds.push(block.id);
             reloadIds.add(context.documentId);
         }
-        const { result, preservedAttributeCount } = await batchUpdateBlocksPreservingAttrs(client, items);
+        const { result, preservedAttributeCount } = await batchUpdateBlocksPreservingAttrs(client, items, parsed.editKind);
         const mindmapSync = await syncMindmapsForBlocks(client, permMgr, items.map((item) => item.id));
         return applyUiRefresh(client, createJsonResult({
             success: true,
@@ -597,6 +631,7 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
         id: parsed.id!,
         dataType: parsed.dataType!,
         data,
+        editKind: parsed.editKind,
     });
     const mindmapSync = await syncMindmapsForBlocks(client, permMgr, [parsed.id!]);
     return applyUiRefresh(client, createUpdateResult(result, {
@@ -629,7 +664,20 @@ async function findReplaceParagraph(client: SiYuanClient, parentId: string, orig
 }
 
 async function planBlockReplace(client: SiYuanClient, permMgr: PermissionManager, parsed: ReturnType<typeof BlockReplaceSchema.parse>) {
-    const edits = await normalizeReplaceEditsRefs(client, permMgr, Array.isArray(parsed.edit) ? parsed.edit : [parsed.edit], 'block.replace');
+    const editsInput = Array.isArray(parsed.edit) ? parsed.edit : [parsed.edit];
+    if (parsed.mode === 'kramdown_raw') {
+        const { dom } = await blockApi.getBlockDOM(client, parsed.id);
+        const nodeType = /^\s*<[^>]+\sdata-type=["'](NodeParagraph|NodeTable)["']/u.exec(dom)?.[1];
+        const type = nodeType === 'NodeParagraph' ? 'p' : nodeType === 'NodeTable' ? 't' : undefined;
+        if (type !== 'p' && type !== 't') throw createSemanticError('invalid_arguments', '原始替换仅支持指定的段落或表格块。列表请指定段落 ID。');
+        const { kramdown: originalContent } = normalizeKramdownResult(await blockApi.getBlockKramdown(client, parsed.id));
+        const result = replaceRawKramdownBlock(originalContent, editsInput);
+        const markdown = await normalizeMarkdownInputRefs(client, permMgr, result.markdown, 'block.replace', { preserveQuotedRefs: true });
+        await checkUpdateMarkdown(client, type, 'markdown', markdown, true);
+        return { targetId: parsed.id, originalContent, edits: editsInput, ...result, markdown,
+            kramdown: markdown + result.kramdown.slice(result.markdown.length) };
+    }
+    const edits = await normalizeReplaceEditsRefs(client, permMgr, editsInput, 'block.replace');
     const requestedDom = await blockApi.getBlockDOM(client, parsed.id);
     const isList = /^\s*<[^>]+\sdata-type=["'](?:NodeList|NodeListItem)["']/u.test(requestedDom?.dom ?? '');
     const targetId = isList ? await findReplaceParagraph(client, parsed.id, edits[0].old) : parsed.id;
@@ -660,11 +708,13 @@ const handleReplace: BlockActionHandler = async ({ client, permMgr, rawArgs }) =
     const changed = nextContent !== originalContent;
 
     if (changed) {
-        const shouldReparseIndexedInline = edits.some(replaceEditTouchesIndexedInline);
+        const shouldReparseIndexedInline = parsed.mode === 'kramdown_raw' || edits.some(replaceEditTouchesIndexedInline);
         await updateBlockPreservingAttrs(client, {
             id: targetId,
             dataType: shouldReparseIndexedInline ? 'markdown' : 'dom',
             data: shouldReparseIndexedInline ? nextMarkdown : nextDom,
+            editKind: parsed.editKind,
+            verificationMarkdown: nextMarkdown,
         });
     }
 
@@ -902,14 +952,21 @@ const handleTransferReferences: BlockActionHandler = async ({ client, permMgr, r
 
 const handleSetAttrs: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = BlockSetAttrsSchema.parse(rawArgs);
-    const items = parsed.items ?? [{ id: parsed.id!, attrs: parsed.attrs! }];
+    const inputItems = parsed.items ?? [{ id: parsed.id!, attrs: parsed.attrs!, verification: parsed.verification }];
     const contexts = [];
-    for (const item of items) {
+    for (const item of inputItems) {
         const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, item.id, 'write');
         if (denied) return denied;
         contexts.push(context);
     }
-    const mindmapProjects = await validateBlockAttributeMutations(client, permMgr, items);
+    const { completedProjects: mindmapProjects, items } = await validateBlockAttributeMutations(client, permMgr, inputItems);
+    const verifiedItems = items.filter(item => item.verifiedBody !== undefined);
+    if (verifiedItems.length) {
+        const latest = await Promise.all(verifiedItems.map(item => readCurrentKnowledgeVerificationBody(client, item.id)));
+        if (verifiedItems.some((item, index) => latest[index] !== item.verifiedBody)) {
+            throw createSemanticError('state_changed', '原子正文在本次重验期间变化，请重新预检。');
+        }
+    }
     await transactionApi.performTransactions(client, [{
         doOperations: items.map((item) => ({
             action: 'setAttrs',
@@ -934,7 +991,7 @@ const handleSetAttrs: BlockActionHandler = async ({ client, permMgr, rawArgs }) 
         .map((id) => ({ type: 'reloadProtyle' as const, id }));
     return applyUiRefresh(client, createJsonResult({
         success: true,
-        ...(parsed.items ? { items: readbacks } : { id: parsed.id, attrs: parsed.attrs }),
+        ...(parsed.items ? { items: readbacks } : { id: parsed.id, attrs: readbacks[0].attrs }),
         verification: { status: 'verified', method: 'attribute-readback', itemCount: items.length },
         ...(mindmapSync.length ? { mindmapSync } : {}),
     }), refreshes);

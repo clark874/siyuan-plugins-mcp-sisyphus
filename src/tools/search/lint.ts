@@ -3,20 +3,47 @@ import { hashWriteState } from '../../core/write-safety-hash';
 import type { SiYuanClient } from '../../api/client';
 import { querySQLWithMeta } from '../../api/search';
 import { listManagedDocumentIssues, MANAGED_DOCUMENT_KB_TYPES, normalizeAnchorToken } from '../../core/attribute-governance';
+import { findPriorArtDuplicateClaims, readPriorArtAnchors } from '../../core/knowledge-prior-art';
+import { inspectKnowledgeFormula, loadKnowledgeSymbolGlossary } from '../../core/knowledge-verification';
+import { EXCERPT_PROOF_ATTRIBUTE, readLineRange, VERIFICATION_OVERRIDE_ATTRIBUTE } from '../../core/knowledge-evidence';
+import { EVIDENCE_DIGESTS_ATTRIBUTE } from '../../core/knowledge-write-contract';
+import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
+import { readProjectSource } from '../../core/project-sources';
 import type { PermissionManager } from '../../core/permissions';
 import type { SearchLintSchema } from '../../core/types';
-import { escapeSqlString, ensurePermissionForDocumentId, ensurePermissionForNotebook } from '../internal/context';
+import { escapeSqlString, ensurePermissionForDocumentId, ensurePermissionForNotebook, resolveDocumentContextById } from '../internal/context';
 import { createSemanticError } from '../internal/validation';
 import { createJsonResult } from '../internal/shared';
+import { inspectErratumPropagation } from './errata-lint';
 
-type BlockRow = { id: string; updated: string; name: string; alias: string; type: string; atomType: string; content: string; chars: number; revision: string; sourceHash: string; markdown: string; markdownChars: number; lintExempt?: string };
+type BlockRow = { id: string; updated: string; name: string; alias: string; type: string; atomType: string; content: string; chars: number; revision: string; sourceHash: string; markdown: string; markdownChars: number; lintExempt?: string;
+    projectId?: string; sourceProjectId?: string; sourcePath?: string; priorArtAnchors?: string; claimScope?: string;
+    derivationMode?: string; verificationStatus?: string; verificationAxes?: string; symbolDefs?: string; historical?: number; erratumAcked?: string;
+    sourceRange?: string; artifactDigests?: string; sourceExcerpt?: string; overrideReason?: string; };
 type RefRow = { sourceId: string; targetId: string; targetBox?: string; declaredSourceHash?: string; declaredSourceRevision?: string; sourceRole?: string };
-type Finding = { rule: string; ids: string[]; value?: string; targetId?: string; chars?: number; targetStatus?: 'missing_or_unreadable' };
+type Finding = { rule: string; ids: string[]; value?: string; targetId?: string; chars?: number; targetStatus?: 'missing_or_unreadable';
+    erratumId?: string; projectId?: string; severity?: 'error' | 'warning' | 'info'; message?: string; symbols?: string[] };
 type Exemption = { reason: string; until?: string };
 const rules = new Set(['dead_reference', 'duplicate_name', 'alias_collision_candidate',
     'orphan_atom_candidate', 'stale_source_revision', 'oversize_atom', 'duplicate_atom_content']);
 
 const literal = (value: string) => `'${escapeSqlString(value)}'`;
+
+function storedFormulaSource(row: BlockRow) {
+    if (!row.artifactDigests) return undefined;
+    let artifacts: Array<{ relativePath: string; sha256: string }>;
+    let excerpt: { relativePath?: string; startLine?: number; endLine?: number } | undefined;
+    try {
+        artifacts = JSON.parse(row.artifactDigests);
+        if (row.sourceExcerpt) excerpt = JSON.parse(row.sourceExcerpt);
+    } catch { return undefined; }
+    if (!Array.isArray(artifacts)) return undefined;
+    const artifact = artifacts.find(entry => entry && typeof entry.relativePath === 'string' && /\.(?:md|markdown|mdx)$/iu.test(entry.relativePath)
+        && typeof entry.sha256 === 'string' && /^sha256:[a-f0-9]{64}$/u.test(entry.sha256)
+        && (excerpt?.relativePath ? entry.relativePath === excerpt.relativePath : row.sourcePath?.endsWith('/' + entry.relativePath)));
+    const range = excerpt?.relativePath ? readLineRange(`${excerpt.startLine}-${excerpt.endLine}`) : readLineRange(row.sourceRange);
+    return artifact && range ? { ...artifact, range } : undefined;
+}
 
 function readExemptions(rows: BlockRow[], today: string) {
     const entries = new Map<string, Record<string, Exemption>>();
@@ -99,6 +126,13 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         : `b.box = ${literal(box!)}${rootId ? ` AND b.root_id = ${literal(rootId)}` : ''}`;
     const field = (id: string, name: string) => `(SELECT a.value FROM attributes a WHERE a.block_id = ${id} AND a.name = '${name}' LIMIT 1)`;
     const atomType = field('b.id', 'custom-atom-type');
+    const historical = `EXISTS (SELECT 1 FROM attributes history
+        WHERE history.block_id IN (b.id,b.parent_id,b.root_id) AND (
+            (history.name='custom-progress-role' AND history.value IN ('event','project-progress-page','stage-ledger'))
+            OR (history.name='custom-provenance-kind' AND history.value IN ('event','session'))
+            OR (history.name='custom-relation-kind' AND trim(history.value)<>'')
+            OR (history.name='custom-verification-status' AND history.value='deprecated')
+        ))`;
     const basicFields = `b.id, b.updated, b.name, b.alias, b.type,
         CASE WHEN COALESCE(${atomType}, '') != '' THEN substr(b.content, 1, 12000) ELSE '' END AS content,
         length(b.content) AS chars, ${atomType} AS atomType, ${field('b.id', 'custom-lint-exempt')} AS lintExempt`;
@@ -108,7 +142,22 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         SELECT ${basicFields},
                substr(b.markdown, 1, 16000) AS markdown, length(b.markdown) AS markdownChars,
                ${field('b.id', 'custom-source-hash')} AS sourceHash,
-               ${field('b.id', 'custom-source-revision')} AS revision
+               ${field('b.id', 'custom-source-revision')} AS revision,
+               ${field('b.id', 'custom-knowledge-project-id')} AS projectId,
+               ${field('b.id', 'custom-source-project-id')} AS sourceProjectId,
+               ${field('b.id', 'custom-source-path')} AS sourcePath,
+               ${field('b.id', 'custom-source-range')} AS sourceRange,
+               ${field('b.id', EVIDENCE_DIGESTS_ATTRIBUTE)} AS artifactDigests,
+               ${field('b.id', EXCERPT_PROOF_ATTRIBUTE)} AS sourceExcerpt,
+               ${field('b.id', VERIFICATION_OVERRIDE_ATTRIBUTE)} AS overrideReason,
+               ${field('b.id', 'custom-prior-art-anchors')} AS priorArtAnchors,
+               ${field('b.id', 'custom-claim-scope')} AS claimScope,
+               ${field('b.id', 'custom-derivation-mode')} AS derivationMode,
+               ${field('b.id', 'custom-verification-status')} AS verificationStatus,
+               ${field('b.id', 'custom-verification-axes')} AS verificationAxes,
+               ${field('b.id', 'custom-symbol-defs')} AS symbolDefs,
+               ${field('b.id', 'custom-erratum-acked')} AS erratumAcked,
+               ${historical} AS historical
           FROM blocks b WHERE ${scope} AND ${timeRange} ORDER BY b.updated,b.id LIMIT ${maxBlocks + 1}`);
     const blocks = (indexed.rows as BlockRow[]).slice(0, maxBlocks);
     const hasMore = indexed.rows.length > maxBlocks || indexed.kernelTruncated;
@@ -216,6 +265,66 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         if (group.size > 1 && group.size !== names.length && ids.some(id => blockById.has(id))) findings.push({ rule: 'alias_collision_candidate', ids, value });
     }
     for (const ids of repeatedBody.values()) if (ids.length > 1 && ids.some(id => blockById.has(id))) findings.push({ rule: 'duplicate_atom_content', ids });
+    const activeBlocks = blocks.filter(block => !block.historical);
+    const projectOf = ({ projectId, sourceProjectId }: BlockRow) =>
+        projectId && sourceProjectId && projectId !== sourceProjectId ? '' : projectId || sourceProjectId || '';
+    const [errata, duplicateClaims] = await Promise.all([
+        inspectErratumPropagation(client, permissions, activeBlocks, refs.rows),
+        findPriorArtDuplicateClaims(client, permissions, activeBlocks.flatMap(block => block.claimScope === 'primary_novelty'
+            ? [{ id: block.id, projectId: projectOf(block), anchors: readPriorArtAnchors(block.priorArtAnchors) }] : [])),
+    ]);
+    findings.push(...errata.findings, ...duplicateClaims.findings);
+    const glossaries = new Map<string, Awaited<ReturnType<typeof loadKnowledgeSymbolGlossary>>>();
+    const sourceWindows = new Map<string, string | undefined>();
+    let sourceReadEnabled: boolean | undefined;
+    let formulaSourceWindowsSkipped = 0;
+    let formulaScanComplete = true;
+    for (const row of activeBlocks) {
+        if (!row.atomType || !row.markdown) continue;
+        if (row.markdownChars > 16000) { formulaScanComplete = false; continue; }
+        const projectId = projectOf(row);
+        if (!row.derivationMode && !row.verificationAxes && ['execution-verified', 'evidence-verified'].includes(row.verificationStatus ?? '')) {
+            findings.push({ rule: 'legacy_v1_6_info', ids: [row.id], severity: 'info',
+                message: '这是旧契约下登记的核验状态。正文仍可回读，重新核验时补充推导方式和实际核验轴。' });
+        }
+        const hasMath = /[$\\]/u.test(row.markdown);
+        if (hasMath && projectId && !glossaries.has(projectId)) {
+            if (glossaries.size < 12) {
+                const glossary = await loadKnowledgeSymbolGlossary(client, permissions, projectId).catch(() => undefined);
+                if (!glossary) formulaScanComplete = false;
+                glossaries.set(projectId, glossary ?? new Set());
+            } else formulaScanComplete = false;
+        }
+        let sourceWindow: string | undefined;
+        const basis = hasMath && projectId ? storedFormulaSource(row) : undefined;
+        if (basis) {
+            const key = JSON.stringify([projectId, basis, row.sourcePath]);
+            if (!sourceWindows.has(key) && sourceWindows.size < 12) {
+                sourceReadEnabled ??= await loadToolConfigFromApiFileWithStatus(client).then(config =>
+                    config.ok && config.config.file.enabled && config.config.file.actions.read_project_source).catch(() => false);
+                const observed = sourceReadEnabled ? await readProjectSource(client, { projectId, relativePath: basis.relativePath, limit: 1 }, {
+                    authorizeAnchors: async ids => {
+                        if (!ids.length) throw new Error('项目源没有可读授权锚点。');
+                        for (const id of new Set(ids)) {
+                            const anchor = await resolveDocumentContextById(client, id);
+                            if (!anchor.notebook || !permissions.canRead(anchor.notebook)) throw new Error('项目源不可读。');
+                        }
+                    },
+                    verification: { range: basis.range },
+                }).catch(() => undefined) : undefined;
+                sourceWindows.set(key, observed?.hash === basis.sha256 && observed.contentHashVerified
+                    && (!row.sourcePath || observed.verifiedAbsolutePath === row.sourcePath) ? observed.evidenceWindow?.context : undefined);
+            }
+            sourceWindow = sourceWindows.get(key);
+            if (!sourceWindow) formulaSourceWindowsSkipped++;
+        }
+        const diagnostics = inspectKnowledgeFormula(row.markdown, {
+            'custom-atom-type': row.atomType, 'custom-derivation-mode': row.derivationMode ?? '',
+            'custom-verification-status': row.verificationStatus ?? '', 'custom-verification-axes': row.verificationAxes ?? '',
+            'custom-symbol-defs': row.symbolDefs ?? '',
+        }, { glossary: glossaries.get(projectId), sourceWindow, overrideReason: row.overrideReason });
+        findings.push(...diagnostics.map(({ code, ...detail }) => ({ rule: code, ids: [row.id], ...detail })));
+    }
     const today = `${cutoffUpdated.slice(0, 4)}-${cutoffUpdated.slice(4, 6)}-${cutoffUpdated.slice(6, 8)}`;
     const { entries, diagnostics } = readExemptions([...peers.values()], today);
     const active: Finding[] = [];
@@ -230,7 +339,7 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
     }
     const referenceScanComplete = !refs.kernelTruncated && !inbound.kernelTruncated && !explicitRefsPartial;
     const truncated = active.length > maxFindings || exemptions.length > maxFindings || diagnostics.length > maxFindings;
-    const pageComplete = referenceScanComplete && comparisonComplete && !truncated;
+    const pageComplete = referenceScanComplete && comparisonComplete && formulaScanComplete && errata.complete && duplicateClaims.complete && !truncated;
     const completeThroughPage = pageComplete && (cursor?.previousPagesComplete ?? true);
     const scanComplete = completeThroughPage && !hasMore;
     const last = blocks.at(-1);
@@ -252,6 +361,8 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         ...(documentChecks ? { documentChecks } : {}), scannedBlocks: blocks.length,
         scanMode: updatedSince ? 'incremental' : 'full', cutoffUpdated, ...(updatedSince ? { updatedSince } : {}),
         scanComplete, referenceScanComplete, comparisonComplete, truncated,
+        formulaScanComplete, erratumScanComplete: errata.complete, priorArtClaimScanComplete: duplicateClaims.complete,
+        ...(formulaSourceWindowsSkipped > 0 && { formulaSourceWindowsSkipped }),
         totalFindings: active.length, findings: active.slice(0, maxFindings),
         fullyExemptedFindings: findings.length - active.length,
         exemptions: exemptions.slice(0, maxFindings), exemptionDiagnostics: diagnostics.slice(0, maxFindings),

@@ -11,6 +11,8 @@ Use `knowledge` for governed natural-language retrieval, `semantic` for candidat
 
 `search.fulltext` 查思源的块索引。指定文档的 Markdown 原行匹配使用 `fs.search`。普通多词关键词首窗为空时，`keywordFallback` 报告字面词元 `OR` 回退。`matchedTokens`、`unmatchedTokens` 和 `confidence` 仅反映当前结果；未命中时可用核心术语或别名重查。相同正文的重复普通块保留来源 ID，可用 `dedupe=false` 检查各命中。`check_anchor` 接受拆分后最多 50 个候选。
 
+用 `check_anchor(candidateKind="prior_art", projectId=..., candidates=["breusch1999:moment-redundancy"])` 检查项目内先例锚点变体。先例查询的 `claimDiagnostics` 提示跨工作线重复主张，`pendingArchive` 报告归档状态。知识检索通过 `errataByBlockId` 披露可读勘误。巡检报告待同步正文及原子，按 `custom-erratum-acked` 中的确切勘误块 ID 消警，并检查公式符号定义。
+
 撰写新颖性主张前使用 `search.knowledge` 的 `retrievalMode=prior_art`，将主张放入 `query`，用 `notebooks` 或 `paths` 限定范围。该模式调用已配置的向量服务，返回召回窗口内有凭据的执行或证据核验结果。回读原块、核验凭据和接替关系后再作比较，空结果不足以建立新颖性结论。
 
 ## 混合召回、上下文与文本精排

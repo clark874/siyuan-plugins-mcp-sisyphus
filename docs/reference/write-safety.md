@@ -20,16 +20,15 @@ For a mutation with a precondition, first call the same action and business argu
 }
 ```
 
-The preflight reads without mutating, computes a complete SHA-256 digest, and creates a ten-minute lease inside the current MCP Server process. It returns `preconditionField`, the shortest unique credential, and a server-issued UUIDv7:
+The preflight reads without mutating, computes a complete SHA-256 digest, and signs a ten-minute credential. It returns `preconditionField`, the signed credential, and a server-issued UUIDv7:
 
 ```json
 {
   "validateOnly": true,
   "writeAttempted": false,
   "preconditionField": "expectedStateHash",
-  "stateHash": "sha256:v1:8ac2",
+  "stateHash": "<lease:v1:...>",
   "issuedRequestId": "019c1234-5678-7abc-8def-0123456789ab",
-  "hashPrefixLength": 4,
   "leaseExpiresAt": 1786543200000
 }
 ```
@@ -43,7 +42,7 @@ Copy `issuedRequestId` and submit the real write once with that field. Do not ha
   "dataType": "markdown",
   "data": "New content",
   "requestId": "019c1234-5678-7abc-8def-0123456789ab",
-  "expectedStateHash": "sha256:v1:8ac2"
+  "expectedStateHash": "<lease:v1:...>"
 }
 ```
 
@@ -53,16 +52,14 @@ Actions may use `expectedStateHash`, `expectedStructureHash`, `expectedManifestH
 
 Additive actions such as create and append have no state precondition, no expected-hash field, and no lease. A capable client may execute once with its own fresh UUIDv7. Otherwise call `validateOnly=true` first and execute once with the returned `issuedRequestId`. This preflight returns `mutationProtocol: "request-id-only"` and `preflightRequired: false`; it does not issue `preconditionField` or a hash credential and must not be interpreted as a failed preflight. A missing-request-ID rejection also carries a recovery `issuedRequestId` and performs no write.
 
-Credentials accept either `sha256:v1:<4-64 hex digits>` or bare `<4-64 hex digits>`, case-insensitively. Four digits are only a lease lookup key, not a 16-bit correctness check. The real write resolves the credential within `tool + action + business-argument digest + sorted target IDs`, retrieves the lease's complete 256-bit SHA-256, rereads current state, and compares the complete digests. Even a 64-digit credential must resolve to an active lease and cannot bypass preflight.
-
-If active hashes in the same operation scope share four digits, a new preflight automatically returns the shortest unique prefix of five or more digits. If a previously issued short prefix becomes ambiguous later, the server neither guesses nor returns candidate hashes; it requires another preflight. Leases exist only in memory, contain no note body, and disappear on plugin/MCP Server restart. A committed or uncertain write also consumes its lease.
+Preflight returns a signed `lease:v1:…` credential with a 10-minute lifetime. Copy it verbatim with the issued request ID. The signature binds the action, business arguments, targets, kernel address and full state digest. A service restart on the same host preserves active credentials. Execution still rereads and compares the target state. Credentials issued before this change require a fresh preflight.
 
 ## Correctness properties
 
 - State is canonicalized with stable object-key ordering and preserved array ordering, then hashed with versioned SHA-256.
 - Content-oriented `block.update` and `block.replace` preserve the target's existing user IAL attributes around the kernel content rewrite. Kernel-managed `id` and `updated` are not restored; metadata changes remain explicit `block.set_attrs` operations.
 - `fs.reorder` and `document.reorder` use a structure precondition covering the parent, effective sort mode, notebook configuration, and every visible direct child's ID, storage path, sort value, and current order. A concurrent create, delete, move, or reorder invalidates the lease; commit readback requires the exact requested order under custom sorting mode. On SiYuan 3.8.1+, document-parent reorder changes only that document's local child sort mode; notebook-root and legacy-kernel flows use notebook configuration.
-- The Agent submits a short credential, but correctness always compares two complete SHA-256 digests; the prefix is never compared directly to live state.
+- The server verifies the signature and compares two complete SHA-256 digests. The signing key stays on the host.
 - The plugin HTTP server owns one process-wide serial write coordinator. CLI and stdio strict writes forward to that coordinator instead of creating independent write paths.
 - Write HTTP requests are attempted once; read requests may still retry transient failures.
 - The ledger records `executing` before dispatch and `committed` only after readback. It stores request/action/target identifiers and hashes, never note bodies or binary payloads.
@@ -73,8 +70,7 @@ If active hashes in the same operation scope share four digits, a new preflight 
 | Code | Meaning | Caller action |
 | --- | --- | --- |
 | `precondition_required` | A request ID or required hash is absent | Copy the returned `issuedRequestId`, or run preflight again; never invent a hash or UUIDv7 |
-| `preflight_lease_invalid` | The lease is missing, expired, evicted, or belonged to a previous process | Run the same `validateOnly` call again |
-| `ambiguous_hash_prefix` | The prefix matches multiple active leases in this scope | Re-preflight and use the newly issued longer prefix |
+| `preflight_lease_invalid` | The credential expired, has a different scope or signature, or uses the old format | Run the same `validateOnly` call again |
 | `state_changed` | The target changed after preflight | Stop and reread before deciding to write |
 | `outcome_unknown` | The connection failed after execution began | Do not retry with a new ID; inspect the target |
 | `readback_mismatch` | The returned mutation could not be verified | Treat the outcome as unknown |
@@ -96,6 +92,6 @@ Third-party and native SiYuan tools forwarded through `extension` are outside Si
 
 This is not a kernel-level compare-and-swap transaction. The coordinator serializes every write that passes through Sisyphus, but the SiYuan UI, another plugin, or a direct kernel API caller can still write between the last state check and execution. Post-write readback exposes an abnormal final state but does not roll it back; inspect the target before acting on `outcome_unknown` or `readback_mismatch`.
 
-The short-hash lease itself never calls `/api/repo/*`, creates no SiYuan repository snapshots, and stores no full content for preflight (the timeline tool's existing repository-state reads are unrelated to lease storage). Complete audit digests such as `previousHash` and `resultHash` in successful responses are not credentials for the next write; another preflight is required to create an active lease.
+The signed preflight itself never calls `/api/repo/*`, creates no SiYuan repository snapshots, and stores no full content for preflight (the timeline tool's existing repository-state reads are unrelated to lease storage). Complete audit digests such as `previousHash` and `resultHash` in successful responses are not credentials for the next write; another preflight is required to create an active lease.
 
 Disabling Strict Safe Writes restores the legacy schema and direct invocation. Mutations still avoid transport retries, but responses state `writeSafetyGuaranteed: false`.

@@ -38,7 +38,7 @@ export const SEARCH_VARIANTS: ActionVariant<SearchAction>[] = [
     createZodActionVariant('semantic', SearchSemanticSchema, 'Run low-level semantic discovery through the SiYuan 3.8 embedding index.'),
     createZodActionVariant('knowledge', SearchKnowledgeSchema, '检索知识：受控名称直达，支持混合召回、相邻上下文、可选TypeSafe文本精排及 prior_art 已核验成果预检。'),
     createZodActionVariant('list_atoms', SearchListAtomsSchema, '按项目、文档、类型、工作线及核验状态分页读取知识原子清单。'),
-    createZodActionVariant('check_anchor', SearchCheckAnchorSchema, 'Check candidate name or alias tokens against the readable knowledge anchor namespace.'),
+    createZodActionVariant('check_anchor', SearchCheckAnchorSchema, '检查可读知识域中的名称、别名冲突或同一项目的先例锚点变体。'),
     createZodActionVariant('lint', SearchLintSchema, '审计指定文档集合或笔记本的断链、名称冲突、孤儿、陈旧来源、大小及重复原子。'),
     createZodActionVariant('query_sql', SearchQuerySqlSchema, 'Execute a read-only SQL query against the database.'),
     createZodActionVariant('sql_schema', SearchSqlSchemaSchema, '读取当前思源内核的 SQL 表结构与字段说明。'),

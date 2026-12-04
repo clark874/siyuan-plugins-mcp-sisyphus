@@ -11,7 +11,7 @@ import { validateKnowledgeRelationMutation } from './knowledge-relations';
 export const KNOWLEDGE_UPDATE_ATTR = 'custom-knowledge-update-ledger';
 export const KNOWLEDGE_PROTOCOL = {
     version: 2,
-    contractVersion: '1.6',
+    contractVersion: '1.7',
     skill: 'siyuan',
     reference: 'skill://siyuan/references/recording-contract.md',
 } as const;

@@ -67,9 +67,10 @@ describe('严格安全写入协调器', () => {
 
     it('完成状态预检、单次提交和请求编号重放', async () => {
         let updated = '20260812010101';
+        let ledger: string | undefined;
         const client = {
-            readFile: vi.fn(async () => { throw new Error('HTTP error: 404 Not Found'); }),
-            writeFile: vi.fn(async () => undefined),
+            readFile: vi.fn(async () => { if (ledger === undefined) throw new Error('HTTP error: 404 Not Found'); return ledger; }),
+            writeFile: vi.fn(async (_path, content) => { ledger = content; }),
             requestRead: vi.fn(async (endpoint: string) => {
                 if (endpoint === '/api/block/checkBlockExist') return true;
                 if (endpoint === '/api/block/getBlockInfo') return { id: '20260812000000-abcdefg', box: 'nb-1', updated };
@@ -87,11 +88,11 @@ describe('严格安全写入协调器', () => {
         const preflight = parseResult(await coordinator.run({
             client, permMgr, category: 'block', action: 'update', args: { ...baseArgs, validateOnly: true }, strictMode: true, execute: vi.fn(),
         }));
-        expect(preflight.stateHash).toMatch(/^sha256:v1:[a-f0-9]{4}$/);
+        expect(preflight.stateHash).toMatch(/^lease:v1:/);
 
         const execute = vi.fn(async () => { updated = '20260812020202'; return success({ success: true }); });
         const args = { ...baseArgs, requestId: String(preflight.issuedRequestId), expectedStateHash: String(preflight.stateHash) };
-        const committed = parseResult(await coordinator.run({ client, permMgr, category: 'block', action: 'update', args, strictMode: true, execute }));
+        const committed = parseResult(await new WriteSafetyCoordinator(client).run({ client, permMgr, category: 'block', action: 'update', args, strictMode: true, execute }));
         expect(committed.safety).toMatchObject({ transactionState: 'committed', writeExecuted: true });
         const replayed = parseResult(await coordinator.run({ client, permMgr, category: 'block', action: 'update', args, strictMode: true, execute }));
         expect(replayed.replayed).toBe(true);

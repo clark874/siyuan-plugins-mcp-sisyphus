@@ -63,11 +63,12 @@ const timelineTool = defineTool<TimelineAction>({
     handlers: {
         list_nodes: async ({ client, permMgr, rawArgs }) => {
             const parsed = TimelineListNodesSchema.parse(rawArgs);
-            if (parsed.scope !== 'global') {
+            const scope = parsed.scope ?? (parsed.documentId ? 'document' : 'global');
+            if (scope !== 'global') {
                 const { denied } = await ensurePermissionForDocumentId(client, permMgr, parsed.documentId!, 'read');
                 if (denied) return denied;
             }
-            return createJsonResult(await listTimelineNodes(client, parsed));
+            return createJsonResult(await listTimelineNodes(client, { ...parsed, scope }));
         },
         create_node: async ({ client, permMgr, rawArgs }) => {
             const { parsed, documentIds, denied } = await prepareTimelineCreate({ client, permMgr, rawArgs });

@@ -1181,7 +1181,10 @@ function validReadWindow(input: ReadProjectSourceInput): { offset: number; limit
 export async function readProjectSource(
     client: SiYuanClient,
     input: ReadProjectSourceInput,
-    options: ProjectSourceRuntimeOptions & { authorizeAnchors?: (ids: string[]) => Promise<void> } = {},
+    options: ProjectSourceRuntimeOptions & {
+        authorizeAnchors?: (ids: string[]) => Promise<void>;
+        verification?: { range?: { startLine: number; endLine: number } };
+    } = {},
 ) {
     const projectId = normalizeProjectId(input.projectId);
     const relativePath = normalizeProjectRelativePath(input.relativePath);
@@ -1276,7 +1279,7 @@ export async function readProjectSource(
             ...base,
             ...metadata,
             revisionVerified: pathRevisionVerified,
-            ...await hashProjectFileForMetadata(realCandidate, stat),
+            ...(!options.verification && await hashProjectFileForMetadata(realCandidate, stat)),
             reason: policyReason,
         };
     }
@@ -1285,7 +1288,7 @@ export async function readProjectSource(
             ...base,
             ...metadata,
             revisionVerified: pathRevisionVerified,
-            ...await hashProjectFileForMetadata(realCandidate, stat),
+            ...(!options.verification && await hashProjectFileForMetadata(realCandidate, stat)),
             reason: 'file_too_large' as const,
             maxReadableBytes: MAX_PROJECT_TEXT_BYTES,
         };
@@ -1336,6 +1339,28 @@ export async function readProjectSource(
         };
     }
     const redacted = redactText(decoded);
+    const range = options.verification?.range;
+    let evidenceWindow: { excerpt: string; context: string; sha256: string } | undefined;
+    if (range && !redacted.redacted) {
+        const lines = decoded.split(/\r?\n/u);
+        if (range.startLine >= 1 && range.endLine >= range.startLine && range.endLine <= lines.length) {
+            const start = range.startLine - 1;
+            const stop = range.endLine;
+            let left = start;
+            let right = stop;
+            while (left > 0 && lines[left - 1].trim()) left--;
+            while (left > 0 && !lines[left - 1].trim()) left--;
+            while (left > 0 && lines[left - 1].trim()) left--;
+            while (right < lines.length && lines[right].trim()) right++;
+            while (right < lines.length && !lines[right].trim()) right++;
+            while (right < lines.length && lines[right].trim()) right++;
+            const excerpt = lines.slice(start, stop).join('\n');
+            evidenceWindow = {
+                excerpt, context: lines.slice(left, right).join('\n'),
+                sha256: 'sha256:' + crypto.createHash('sha256').update(excerpt).digest('hex'),
+            };
+        }
+    }
     const totalChars = redacted.content.length;
     const content = redacted.content.slice(offset, offset + limit);
     const nextOffset = offset + content.length;
@@ -1359,7 +1384,36 @@ export async function readProjectSource(
         truncated,
         ...(truncated ? { nextOffset } : {}),
         content,
+        ...(options.verification && { verifiedAbsolutePath: realCandidate }),
+        ...(evidenceWindow && { evidenceWindow }),
     };
+}
+
+/** 只对当前宿主登记在其他项目清单中的文本产物核验，不返回正文。 */
+export async function readExternalProjectArtifact(
+    client: SiYuanClient, ownerProjectId: string, absolutePath: string, authorizeAnchors: (ids: string[]) => Promise<void>,
+) {
+    if (!path.isAbsolute(absolutePath) || path.normalize(absolutePath) !== absolutePath || absolutePath.startsWith('\\\\')) {
+        throw new Error('跨项目产物须提供规范的本机绝对文件路径。');
+    }
+    const hostId = resolveProjectSourceHostId();
+    const { projects } = await readRegistry(client);
+    const candidates = projects.flatMap(record => {
+        const binding = record.bindings[hostId];
+        if (record.projectId === ownerProjectId || !binding || !isWithin(binding.workspaceRoot, absolutePath)) return [];
+        const relativePath = path.relative(binding.workspaceRoot, absolutePath).split(path.sep).join('/');
+        if (!relativePath || !record.manifest?.entries.some(entry => entry.relativePath === relativePath)) return [];
+        return [{ projectId: record.projectId, relativePath }];
+    });
+    for (const candidate of candidates) {
+        try {
+            const result = await readProjectSource(client, { ...candidate, limit: 1 }, { hostId, authorizeAnchors, verification: {} });
+            if (result.contentRead && result.hashSource === 'current') return { ...candidate, hash: result.hash };
+        } catch {
+            // 不泄露不可读绑定，更不绕开既有路径保护。
+        }
+    }
+    throw new Error('跨项目产物不可核验：需在本机其他已登记且可读的项目清单中。');
 }
 
 export async function listProjectSources(

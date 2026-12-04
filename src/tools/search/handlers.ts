@@ -3,7 +3,8 @@ import { retrieveKnowledgeCandidates, attachKnowledgeContext, rerankKnowledgeCan
 import { keywordSearchWithFallback, possibleDuplicateIds, searchCoverage, textDuplicates } from './result-quality';
 import { redactText } from '../../shared/text-security';
 import { normalizeAnchorToken } from '../../core/attribute-governance';
-import { readKnowledgeRelations, readKnowledgeSupersessions } from '../../core/knowledge-relations';
+import { readKnowledgeErrata, readKnowledgeRelations, readKnowledgeSupersessions } from '../../core/knowledge-relations';
+import { findPriorArtAnchorVariants, findPriorArtDuplicateClaims, isPriorArtArchivePending, readPriorArtAnchors, validatePriorArtDescriptor } from '../../core/knowledge-prior-art';
 import { workflowRecommendation } from '../../core/playbooks';
 import { loadToolConfigFromApiFileWithStatus } from '../../core/config';
 import { callOfficialMcpTool } from '../../core/official-mcp-bridge';
@@ -156,11 +157,20 @@ type AnchorTrustMetadata = {
     atomType?: string;
     verificationStatus?: string;
     verificationEvidence?: string;
+    verificationStale?: boolean;
+    priorArtAnchors?: string[];
+    projectId?: string;
+    sourceProjectId?: string;
+    sourceArchiveState?: string;
     sourceMetadata?: Record<string, string>;
 };
 
+const PRIOR_ART_TRUST_ATTRIBUTES = ['custom-verification-evidence', 'custom-atom-type',
+    'custom-prior-art-anchors', 'custom-knowledge-project-id', 'custom-source-project-id', 'custom-source-archive-state'];
+
 const TRUST_ATTRIBUTE_NAMES = new Set([
     'custom-verification-status',
+    'custom-verification-stale',
     'custom-source-url',
     'custom-source-hash',
     'custom-source-checked',
@@ -264,7 +274,7 @@ async function loadAnchorTrustMetadata(
     const rows = await searchApi.querySQL(client, [
         '/* namespace_trust_metadata */ SELECT block_id, name, value FROM attributes',
         `WHERE block_id IN (${sqlStringList(ids)})`,
-        `AND (name = 'custom-verification-status' OR name LIKE 'custom-source-%'${includeEvidence ? " OR name IN ('custom-verification-evidence','custom-atom-type')" : ''}) LIMIT 10000`,
+        `AND (name IN (${sqlStringList([...TRUST_ATTRIBUTE_NAMES])})${includeEvidence ? ` OR name IN (${sqlStringList(PRIOR_ART_TRUST_ATTRIBUTES)})` : ''}) LIMIT 10000`,
     ].join(' '));
     const result = new Map<string, AnchorTrustMetadata>();
     for (const row of rows) {
@@ -273,7 +283,7 @@ async function loadAnchorTrustMetadata(
         const id = readStringField(typed, 'block_id');
         const name = readStringField(typed, 'name');
         const rawValue = readStringField(typed, 'value');
-        if (!id || (!TRUST_ATTRIBUTE_NAMES.has(name) && !(includeEvidence && ['custom-verification-evidence', 'custom-atom-type'].includes(name)))) continue;
+        if (!id || (!TRUST_ATTRIBUTE_NAMES.has(name) && !(includeEvidence && PRIOR_ART_TRUST_ATTRIBUTES.includes(name)))) continue;
         const current = result.get(id) ?? {};
         if (name === 'custom-verification-status') {
             current.verificationStatus = rawValue;
@@ -281,6 +291,16 @@ async function loadAnchorTrustMetadata(
             current.verificationEvidence = redactText(rawValue).content;
         } else if (name === 'custom-atom-type') {
             current.atomType = rawValue;
+        } else if (name === 'custom-verification-stale') {
+            current.verificationStale = rawValue === 'true';
+        } else if (name === 'custom-prior-art-anchors') {
+            current.priorArtAnchors = readPriorArtAnchors(rawValue);
+        } else if (name === 'custom-knowledge-project-id') {
+            current.projectId = rawValue;
+        } else if (name === 'custom-source-project-id') {
+            current.sourceProjectId = rawValue;
+        } else if (name === 'custom-source-archive-state') {
+            current.sourceArchiveState = rawValue;
         } else {
             current.sourceMetadata = { ...current.sourceMetadata, [name]: redactText(rawValue).content };
         }
@@ -337,6 +357,7 @@ function namespaceResultItem(match: AnchorMatch, trust?: AnchorTrustMetadata): R
         updated: match.updated,
         anchorMatch: { token: match.token, kind: match.kind, scopes: match.scopes },
         ...(trust?.verificationStatus ? { verificationStatus: trust.verificationStatus } : {}),
+        ...(trust?.verificationStale && { verificationStale: true }),
         ...(trust?.sourceMetadata ? { sourceMetadata: trust.sourceMetadata } : {}),
     };
 }
@@ -410,6 +431,19 @@ async function checkAnchors(
     permMgr: Parameters<ToolActionHandler>[0]['permMgr'],
     parsed: SearchCheckAnchorArgs,
 ): Promise<ToolResult> {
+    if (parsed.candidateKind === 'prior_art') {
+        if (!parsed.projectId) throw new Error('核对先例锚点须指定 projectId。');
+        const anchors = [...new Set(parsed.candidates.flatMap(candidate => {
+            validatePriorArtDescriptor({ 'custom-prior-art-anchors': candidate });
+            return readPriorArtAnchors(candidate);
+        }))];
+        if (anchors.length > 50) throw new Error('每次最多核对 50 个不同的先例锚点。');
+        await permMgr.reload();
+        return createJsonResult({
+            projectId: parsed.projectId, anchors,
+            priorArtAnchorVariants: await findPriorArtAnchorVariants(client, permMgr, parsed.projectId, anchors),
+        });
+    }
     const candidates = [...new Set(parsed.candidates.flatMap(splitAnchorTokens))];
     if (candidates.length === 0 || candidates.length > 50) throw new Error('候选按逗号拆分、去重后须有 1 至 50 个名称或别名。');
     const candidateSet = new Set(candidates);
@@ -418,7 +452,7 @@ async function checkAnchors(
 
     await permMgr.reload();
     const rawRows = await searchApi.querySQL(client, [
-        'SELECT id, root_id, box, path, hpath, type, name, alias, content',
+        "SELECT id, root_id, box, path, hpath, type, name, alias, content, EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=blocks.id AND a.name='custom-verification-stale' AND a.value='true') AS verificationStale",
         'FROM blocks',
         "WHERE COALESCE(name, '') != '' OR COALESCE(alias, '') != ''",
         'LIMIT 10000',
@@ -462,6 +496,7 @@ async function checkAnchors(
                 matchedFields: [nameMatch ? 'name' : null, aliasMatch ? 'alias' : null].filter(Boolean),
                 scopes: scopesByBlock.get(id) ?? [],
                 preview: typeof row.content === 'string' ? row.content.slice(0, 120) : '',
+                ...(row.verificationStale && { verificationStale: true }),
             }];
         });
         const scopedTargets = activeScopes.size === 0
@@ -522,15 +557,23 @@ async function knowledgeRelationProjection(
     includeRelations: boolean | undefined,
     ids: string[],
 ) {
-    const [supersessions, relations] = await Promise.allSettled([
+    const [supersessions, relations, errata] = await Promise.allSettled([
         readKnowledgeSupersessions(client, permMgr, ids),
         includeRelations ? readKnowledgeRelations(client, permMgr, ids) : Promise.resolve(undefined),
+        readKnowledgeErrata(client, permMgr, ids),
     ]);
+    const errataByBlockId: Record<string, Array<{ erratumId: string; relationBlockId?: string }>> = {};
+    if (errata.status === 'fulfilled') {
+        for (const { targetId, ...entry } of errata.value.entries) (errataByBlockId[targetId] ??= []).push(entry);
+    }
     return {
         ...(supersessions.status === 'fulfilled'
             ? { supersededBy: supersessions.value.byBlockId, supersessionWindow: { hasMore: supersessions.value.hasMore } }
             : { supersessionWindow: { status: 'unavailable' } }),
         ...(includeRelations ? { knowledgeRelations: relations.status === 'fulfilled' ? relations.value : { status: 'unavailable' } } : {}),
+        ...(Object.keys(errataByBlockId).length && { errataByBlockId }),
+        ...(errata.status === 'rejected' ? { errataWindow: { status: 'unavailable' } }
+            : errata.value.hasMore ? { errataWindow: { hasMore: true } } : {}),
     };
 }
 
@@ -562,14 +605,16 @@ async function projectPathsForPriorArt(client: SearchClient, permMgr: SearchPerm
 const priorWarningTypes = new Set(['warning', 'constraint', 'boundary']);
 
 function hasVerifiedPriorEvidence(metadata?: AnchorTrustMetadata): boolean {
-    return Boolean(metadata?.verificationEvidence?.trim() && ['execution-verified', 'evidence-verified'].includes(metadata.verificationStatus ?? ''));
+    return Boolean(metadata?.verificationEvidence?.trim() && !metadata.verificationStale
+        && !isPriorArtArchivePending(metadata.sourceArchiveState)
+        && ['execution-verified', 'evidence-verified'].includes(metadata.verificationStatus ?? ''));
 }
 
 function hasRecordedPriorCheck(metadata?: AnchorTrustMetadata): boolean {
     return metadata?.verificationStatus === 'source-checked' || hasVerifiedPriorEvidence(metadata);
 }
 
-function priorArtSummary(row: AnchorNamespaceRow, viaRelation?: Array<{ fromId: string; relationBlockId: string }>) {
+function priorArtSummary(row: AnchorNamespaceRow & AnchorTrustMetadata, viaRelation?: Array<{ fromId: string; relationBlockId: string }>) {
     return {
         id: readStringField(row, 'id'),
         rootId: readStringField(row, 'rootId', 'root_id'),
@@ -577,6 +622,9 @@ function priorArtSummary(row: AnchorNamespaceRow, viaRelation?: Array<{ fromId: 
         name: readStringField(row, 'name'),
         atomType: row.atomType,
         verificationStatus: row.verificationStatus,
+        ...(row.sourceArchiveState && { sourceArchiveState: row.sourceArchiveState }),
+        ...(isPriorArtArchivePending(row.sourceArchiveState) && { priorArtReview: 'archive_pending' }),
+        ...(row.priorArtAnchors?.length && { priorArtAnchors: row.priorArtAnchors }),
         preview: redactText(readStringField(row, 'content')).content.slice(0, 180),
         ...(viaRelation?.length ? { viaRelation } : {}),
     };
@@ -619,7 +667,7 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
     }
     const isPrecedent = (row: AnchorNamespaceRow) => row.atomType !== 'decision' && !priorWarningTypes.has(String(row.atomType ?? ''));
     const verifiedPrecedents = precedents.filter(isPrecedent);
-    const sourceChecked = recorded.filter(row => row.verificationStatus === 'source-checked');
+    const sourceChecked = recorded.filter(row => row.verificationStatus === 'source-checked' && !isPriorArtArchivePending(row.sourceArchiveState));
     const sourceCheckedPrecedents = sourceChecked.filter(isPrecedent);
     const precedentPage = verifiedPrecedents.slice(0, pageSize);
     const sourceCheckedPage = sourceCheckedPrecedents.slice(0, pageSize);
@@ -634,6 +682,17 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
         const supersededBy = superseded[readStringField(row, 'id')];
         return { ...priorArtSummary(row), ...(supersededBy?.length ? { supersededBy } : {}) };
     };
+    const pendingArchive = matches.flatMap(row => {
+        const metadata = trust.get(readStringField(row, 'id'));
+        return isPriorArtArchivePending(metadata?.sourceArchiveState) ? [priorArtSummary({ ...row, ...metadata })] : [];
+    });
+    const claimCheck = await findPriorArtDuplicateClaims(client, permMgr, matches.flatMap(row => {
+        const id = readStringField(row, 'id');
+        const info = trust.get(id);
+        const projectId = info?.projectId || info?.sourceProjectId;
+        return id && projectId && !(info?.projectId && info.sourceProjectId && info.projectId !== info.sourceProjectId)
+            && info?.priorArtAnchors?.length ? [{ id, projectId, anchors: info.priorArtAnchors }] : [];
+    })).catch(() => ({ complete: false, findings: [] }));
     return {
         precedents: precedentPage.map(summarizePrecedent),
         sourceCheckedPrecedents: sourceCheckedPage.map(summarizePrecedent),
@@ -641,11 +700,15 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
         excludedUnverified: matches.length - recorded.length,
         warnings: warnings.slice(0, pageSize),
         decisions: activeDecisions.slice(0, pageSize),
+        ...(pendingArchive.length && { pendingArchive: pendingArchive.slice(0, pageSize) }),
+        ...(claimCheck.findings.length && { claimDiagnostics: claimCheck.findings.slice(0, pageSize) }),
+        ...(claimCheck.complete === false || claimCheck.findings.length > pageSize ? { claimDiagnosticsPartial: true } : {}),
         groupTruncated: {
             precedents: verifiedPrecedents.length > pageSize,
             sourceCheckedPrecedents: sourceCheckedPrecedents.length > pageSize,
             warnings: warnings.length > pageSize,
             decisions: activeDecisions.length > pageSize,
+            ...(pendingArchive.length > pageSize && { pendingArchive: true }),
         },
         relationWindow,
         supersessionWindow: supersessions ? { status: 'read', hasMore: supersessions.hasMore } : { status: 'unavailable' },
@@ -861,7 +924,8 @@ async function knowledgeSearch(
     const blockRowsRaw = allBlockIds.length ? await searchApi.querySQL(
         client,
         `SELECT id, root_id, box, path, hpath, type, subtype, name, alias, content, markdown,
-            EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=blocks.id AND a.name='custom-verification-status') AS governed
+            EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=blocks.id AND a.name='custom-verification-status') AS governed,
+            EXISTS (SELECT 1 FROM attributes a WHERE a.block_id=blocks.id AND a.name='custom-verification-stale' AND a.value='true') AS verificationStale
             FROM blocks WHERE id IN (${sqlStringList(allBlockIds)})
             ${parsed.projectId ? `AND ${atomProjectCondition(parsed.projectId, 'blocks.id')}` : ''} LIMIT 500`,
     ) : [];
@@ -958,6 +1022,7 @@ async function knowledgeSearch(
             name: readStringField(row, 'name'),
             alias: readStringField(row, 'alias'),
             content: readStringField(row, 'content', 'markdown'),
+            ...(row.verificationStale && { verificationStale: true }),
             ...(hybrid ? { fusionRank: item.semanticRank } : { semanticRank: item.semanticRank }),
             ...(hybrid ? { retrievalSources: [...new Set(semanticBlocks
                 .filter((block) => item.sourceResultIds.includes(readStringField(block, 'id')))
@@ -999,9 +1064,10 @@ async function knowledgeSearch(
     }
     const data = candidates.slice(0, pageSize).map((item, index) => ({ ...item, deduplicatedRank: index + 1 }));
     const priorArtGroups = trust ? await groupPriorArt(client, permMgr, parsed, uniqueCandidates, trust, candidates, pageSize) : undefined;
-    const visiblePriorArt = priorArtGroups ? [
+    const priorArtResults = priorArtGroups ? [
         ...priorArtGroups.precedents, ...priorArtGroups.sourceCheckedPrecedents, ...priorArtGroups.warnings, ...priorArtGroups.decisions,
-    ].map(row => ({ name: row.name, content: row.preview })) : [];
+        ...(priorArtGroups.pendingArchive ?? []),
+    ] : [];
     return createJsonResult({
         query: parsed.query,
         retrievalMode,
@@ -1011,7 +1077,7 @@ async function knowledgeSearch(
         ...(rerankStatus ? { rerank: rerankStatus } : {}),
         namespaceSeeds: namespace.seeds.map((item) => ({ id: item.id, token: item.token, kind: item.kind })),
         data,
-        ...searchCoverage(parsed.query, [...data, ...visiblePriorArt]),
+        ...searchCoverage(parsed.query, [...data, ...priorArtResults.map(row => ({ name: row.name, content: row.preview }))]),
         duplicatesCollapsed,
         ...(priorArt ? { priorArt: {
             reviewedWindow: uniqueCandidates.length,
@@ -1025,7 +1091,8 @@ async function knowledgeSearch(
             noveltyEstablished: false,
             ...priorArtGroups,
         } } : {}),
-        ...await knowledgeRelationProjection(client, permMgr, parsed.includeRelations, data.map((item) => readStringField(item, 'id'))),
+        ...await knowledgeRelationProjection(client, permMgr, parsed.includeRelations,
+            [...data.map(item => readStringField(item, 'id')), ...priorArtResults.map(row => row.id)]),
         semanticCandidateCount: semantic.metadata.channelCandidateCounts.semantic,
         ...(hybrid ? { hybridCandidateCount: semanticBlocks.length } : {}),
         candidateCounts: { recalledBlocks: semanticBlocks.length, namespaceSeeds: seedCandidates.length, resolvedTargets: semanticData.length,

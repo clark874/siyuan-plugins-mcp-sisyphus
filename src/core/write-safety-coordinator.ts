@@ -29,10 +29,9 @@ import {
     USER_RULES_VIRTUAL_PATH,
     type ToolCategory,
 } from './config';
-import { hashWriteState, parseWriteHashCredential, VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from './write-safety-hash';
+import { hashWriteState, VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from './write-safety-hash';
 import {
-    WritePreflightLeasePool,
-    type WritePreflightLease,
+    WritePreflightSigner,
     type WritePreflightLeaseScope,
 } from './write-preflight-lease';
 import {
@@ -69,14 +68,13 @@ const READBACK_DELAYS_MS = [50, 100, 200, 400, 800];
 
 /**
  * 进程级修改协调器。HTTP 模式下所有会话共享同一个运行时，
- * 因而该互斥器、租约池和账本共同构成 Sisyphus 的唯一写入网关。
+ * 因而该互斥器、预检签名和账本共同构成 Sisyphus 的唯一写入网关。
  */
 export class WriteSafetyCoordinator {
     private readonly ledger: WriteSafetyLedger;
-    private readonly preflightLeases = new WritePreflightLeasePool();
     private serial: Promise<void> = Promise.resolve();
 
-    constructor(client: SiYuanClient) {
+    constructor(client: SiYuanClient, private readonly preflightSigner = new WritePreflightSigner()) {
         this.ledger = new WriteSafetyLedger(client);
     }
 
@@ -124,7 +122,7 @@ export class WriteSafetyCoordinator {
         const fragments = markdownWriteFragments(category, action, contentArgs);
         const requestId = typeof args.requestId === 'string' ? args.requestId : '';
         let inspected: Awaited<ReturnType<WriteSafetyLedger['inspect']>> | undefined;
-        let activeLease: WritePreflightLease | undefined;
+        let signedStateHash: string | undefined;
 
         if (!validateOnly) {
             if (!requestId) {
@@ -160,11 +158,10 @@ export class WriteSafetyCoordinator {
         if (policy.precondition !== 'none') {
             const expectedField = PRECONDITION_FIELD[policy.precondition];
             const expected = args[expectedField] ?? (expectedField === 'expectedStateHash' ? args.expectedHash : undefined);
-            const digestPrefix = validateOnly ? undefined : parseWriteHashCredential(expected);
-            if (!validateOnly && !digestPrefix) {
+            if (!validateOnly && (typeof expected !== 'string' || expected.length > 220 || !expected.length)) {
                 return writeSafetyFailure(
                     'precondition_required',
-                    `${expectedField} is required and must be a 4 to 64 character hexadecimal preflight credential, optionally prefixed with sha256:v1:. Run the same action with validateOnly=true to obtain it.`,
+                    `请传入预检原样返回的 ${expectedField} 对应凭据。`,
                     { expectedField },
                 );
             }
@@ -177,24 +174,26 @@ export class WriteSafetyCoordinator {
                 return fromSafetyError(error);
             }
             const leaseStateHash = checkpointScope ? hashWriteState({ target: before.hash, checkpointScope }) : before.hash;
+            const issuedRequestId = validateOnly ? createFreshUuidV7() : requestId;
             const leaseScope: WritePreflightLeaseScope = {
                 tool: category,
                 action,
                 argsHash: inspected?.argsHash ?? hashWriteState(stripSafetyFields(args)),
                 targetIds: before.targetIds,
+                requestId: issuedRequestId,
+                kernelUrl: client.getBaseUrl?.() ?? '',
             };
             if (validateOnly) {
-                const issued = this.preflightLeases.issue(leaseScope, leaseStateHash);
+                const issued = this.preflightSigner.issue(leaseScope, leaseStateHash);
                 return jsonResult({
                     action,
                     validateOnly: true,
                     writeSafetyMode: 'strict',
                     writeAttempted: false,
                     writeExecuted: false,
-                    issuedRequestId: createFreshUuidV7(),
+                    issuedRequestId,
                     preconditionField: expectedField,
                     [hashResultField(policy.precondition)]: issued.credential,
-                    hashPrefixLength: issued.hashPrefixLength,
                     leaseExpiresAt: issued.leaseExpiresAt,
                     targetCount: before.targetIds.length,
                     ...before.summary,
@@ -202,25 +201,17 @@ export class WriteSafetyCoordinator {
                     ...(checkpointScope ? { autoCheckpointRequired: true } : {}),
                 });
             }
-            const resolved = this.preflightLeases.resolve(leaseScope, digestPrefix!);
-            if (resolved.status === 'invalid') {
-                return writeSafetyFailure('preflight_lease_invalid', 'The preflight credential is missing, expired, evicted, or belongs to a previous server process. No write was attempted.', {
-                    expectedField,
-                    revalidateRequired: true,
+            const resolved = this.preflightSigner.resolve(leaseScope, expected as string);
+            if (!resolved.fullHash) {
+                const code = resolved.reason === 'target_modified' ? 'state_changed' : 'preflight_lease_invalid';
+                return writeSafetyFailure(code, '预检凭据已失效，未尝试写入。请重新预检并原样使用签发的凭据和编号。', {
+                    expectedField, reason: resolved.reason, revalidateRequired: true,
                 });
             }
-            if (resolved.status === 'ambiguous') {
-                return writeSafetyFailure('ambiguous_hash_prefix', 'The submitted hash prefix matches multiple active preflight leases in this operation scope. Run validateOnly again to obtain an unambiguous credential.', {
-                    expectedField,
-                    minimumRequiredLength: resolved.minimumRequiredLength,
-                    revalidateRequired: true,
-                });
-            }
-            activeLease = resolved.lease;
-            if (activeLease.fullHash !== leaseStateHash) {
-                this.preflightLeases.consume(activeLease);
-                return writeSafetyFailure('state_changed', 'The target changed after it was read. No write was attempted.', {
-                    expectedHash: expected,
+            signedStateHash = resolved.fullHash;
+            if (signedStateHash !== leaseStateHash) {
+                return writeSafetyFailure('state_changed', '目标在预检后发生变化，未尝试写入。', {
+                    reason: 'target_modified',
                     currentHash: leaseStateHash,
                     revalidateRequired: true,
                     ...(before.summary.currentHead ? { diagnostics: [{ code: 'projection_state_changed', currentHead: before.summary.currentHead }] } : {}),
@@ -295,7 +286,7 @@ export class WriteSafetyCoordinator {
         if (checkpointRequired) {
             let failureCode = 'checkpoint_failed';
             try {
-                if (!before || !checkpointScope || !activeLease) {
+                if (!before || !checkpointScope || !signedStateHash) {
                     throw safetyError('checkpoint_scope_unverified', '缺少已验证的恢复范围或写入租约。');
                 }
                 autoCheckpoint = await createAutoCheckpoint(client, requestId, checkpointScope);
@@ -307,11 +298,11 @@ export class WriteSafetyCoordinator {
                 failureCode = 'state_changed';
                 const scope = await readCheckpointScope(client, permMgr, category, action, contentArgs);
                 const current = await probeCurrentState(client, permMgr, category, action, contentArgs, policy);
-                if (hashWriteState({ target: current.hash, checkpointScope: scope }) !== activeLease.fullHash) {
+                if (hashWriteState({ target: current.hash, checkpointScope: scope }) !== signedStateHash) {
                     throw safetyError('state_changed', '创建恢复点期间，目标状态或范围已变化。');
                 }
             } catch (error) {
-                if (activeLease) this.preflightLeases.consume(activeLease);
+
                 const message = error instanceof Error ? error.message : String(error);
                 try {
                     await this.ledger.record({
@@ -341,7 +332,7 @@ export class WriteSafetyCoordinator {
             result = await withAutomationWriteGuard(client, permMgr, () => execution.execute(executionArgs));
         } catch (error) {
             await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error, recovery);
-            if (activeLease) this.preflightLeases.consume(activeLease);
+
             return writeSafetyFailureAfterAttempt('outcome_unknown', 'The write transport failed after execution began. Do not retry with a new requestId until the target has been inspected.', {
                 requestId,
                 cause: error instanceof Error ? error.message : String(error),
@@ -353,7 +344,7 @@ export class WriteSafetyCoordinator {
             const errorType = readHandlerErrorType(result);
             if (['permission_denied', 'validation_error', 'invalid_arguments', 'action_disabled'].includes(errorType)
                 || (verifiesExecutionPlan && errorType === 'state_changed')) {
-                if (activeLease && errorType === 'state_changed') this.preflightLeases.consume(activeLease);
+
                 try {
                     await this.ledger.record({
                         requestId,
@@ -385,7 +376,7 @@ export class WriteSafetyCoordinator {
                     ...Object.fromEntries(['ids', 'unconfirmedIds', 'bodyUnverifiedIds', 'appendAcknowledged']
                         .filter(key => observation[key] !== undefined).map(key => [key, observation[key]])),
                 } : {});
-            if (activeLease) this.preflightLeases.consume(activeLease);
+
             return addSafetyMetadata(result, {
                 requestId,
                 writeSafetyMode: 'strict',
@@ -431,7 +422,7 @@ export class WriteSafetyCoordinator {
             }
         } catch (error) {
             await this.recordUnknown(requestId, category, action, inspected!.argsHash, targetIds, error, recovery);
-            if (activeLease) this.preflightLeases.consume(activeLease);
+
             if (checksFsAddress && isRecord(error) && error.code === 'outcome_unknown') {
                 return writeSafetyFailureAfterAttempt('outcome_unknown', '思源已返回写入回执，但暂时无法按文档 ID 确认结果。请先核对当前状态。', {
                     requestId, documentId: payload?.id, cause: error instanceof Error ? error.message : String(error), ...recovery,
@@ -455,7 +446,7 @@ export class WriteSafetyCoordinator {
                 new Error('handler reported a mutation but readback state did not change'),
                 recovery,
             );
-            if (activeLease) this.preflightLeases.consume(activeLease);
+
             return writeSafetyFailureAfterAttempt(
                 'readback_mismatch',
                 'The handler reported a mutation, but bounded readback did not observe the requested state change. Inspect the target before retrying.',
@@ -491,14 +482,14 @@ export class WriteSafetyCoordinator {
                     : { ...safetyResult, ...timelineReceipt, ...knowledgeReceipt },
             });
         } catch (error) {
-            if (activeLease) this.preflightLeases.consume(activeLease);
+
             const unsuccessfulLedgerCommit = writeSafetyFailureAfterAttempt('outcome_unknown',
                 '写入已回读，但幂等账本未能关账。请先核对原回执，勿重新提交。', { requestId, resultHash: after.hash, ...recovery });
             if (!knowledgeReceipt) return unsuccessfulLedgerCommit;
             return jsonResult({ ...parseResultObject(unsuccessfulLedgerCommit), ...knowledgeReceipt,
                 writeExecuted: payload?.changed === true, ledgerState: 'commit_unconfirmed' }, true);
         }
-        if (activeLease) this.preflightLeases.consume(activeLease);
+
         return addSafetyMetadata(result, safetyResult);
     }
 
@@ -727,15 +718,9 @@ async function probeCurrentStateWithoutAutomation(
         targetIds = [...new Set([...targetIds, replaceTargetId])];
         await appendBlockRows(client, { ...args, ids: targetIds }, state);
     } else if (category === 'block' && action === 'set_attrs') {
-        const items = Array.isArray(args.items)
-            ? args.items.filter(isRecord).map((item) => ({
-                id: typeof item.id === 'string' ? item.id : '',
-                attrs: isRecord(item.attrs) ? item.attrs as Record<string, string> : {},
-            }))
-            : [{
-                id: typeof args.id === 'string' ? args.id : '',
-                attrs: isRecord(args.attrs) ? args.attrs as Record<string, string> : {},
-            }];
+        const { BlockSetAttrsSchema } = await import('./types');
+        const parsed = BlockSetAttrsSchema.parse(args);
+        const items = parsed.items ?? [{ id: parsed.id!, attrs: parsed.attrs!, verification: parsed.verification }];
         await validateBlockAttributeMutations(client, permMgr, items);
         await appendBlockRows(client, args, state);
     } else if (category === 'search' && (action === 'criteria_save' || action === 'criteria_remove')) {

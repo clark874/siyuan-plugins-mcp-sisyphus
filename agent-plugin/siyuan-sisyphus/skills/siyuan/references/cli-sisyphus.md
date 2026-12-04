@@ -29,7 +29,7 @@ siyuan-sisyphus system bootstrap --json
 siyuan-sisyphus system bootstrap --json
 ```
 
-Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.6。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
+Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.7。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
 
 已知入口时可单独刷新版本和实时权限：
 

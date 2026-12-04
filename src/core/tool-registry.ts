@@ -9,6 +9,7 @@ import type { ToolResult } from '@/tools/internal/shared';
 import type { OfficialMcpRuntime, OfficialMcpDiscoverySnapshot } from './official-mcp-bridge';
 import { ACTION_SCHEMA_BRANCHES_KEY } from '@/tools/internal/shared';
 import { PRECONDITION_FIELD, getActionSafetyPolicy } from './write-safety-policy';
+import { SIGNED_LEASE } from './write-preflight-lease';
 
 import {
     callAvTool,
@@ -253,13 +254,13 @@ function decorateStrictWriteSchema(category: ToolCategory, descriptor: ToolDescr
     for (const field of Object.values(PRECONDITION_FIELD)) {
         properties[field] = {
             type: 'string',
-            pattern: '^(?:sha256:v1:)?[a-fA-F0-9]{4,64}$',
-            description: 'Temporary preflight credential for this exact mutation scope.',
+            pattern: SIGNED_LEASE.source,
+            description: '原样回传本次预检签发的凭据，与 issuedRequestId 配套使用。',
         };
     }
     properties.expectedHash = {
         type: 'string',
-        pattern: '^(?:sha256:v1:)?[a-fA-F0-9]{4,64}$',
+        pattern: SIGNED_LEASE.source,
         description: 'Alias of expectedStateHash for content-oriented strict writes.',
     };
     inputSchema.properties = properties;

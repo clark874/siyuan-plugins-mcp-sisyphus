@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import * as blockApi from '../api/block';
-import type { SiYuanClient } from '../api/client';
+import { WriteOutcomeUnknownError, type SiYuanClient } from '../api/client';
 import * as repoApi from '../api/repo';
 import {
     diffSnapshotBlocks,
@@ -153,16 +154,24 @@ async function writeDocumentNodes(client: SiYuanClient, documentId: string, node
     );
 }
 
-async function createAndLocateSnapshot(client: SiYuanClient, memo: string): Promise<TimelineSnapshot> {
+async function createAndLocateSnapshot(client: SiYuanClient, name: string, batch = false): Promise<TimelineSnapshot> {
+    // 批量创建的备注保留操作编号，避免将并发创建的同名恢复点当成本次结果。
+    const memo = batch ? `${name} [${randomUUID()}]` : name;
     const before = await repoApi.getRepoSnapshots(client, 1);
     const beforeIds = new Set((before.snapshots ?? []).map((snapshot) => snapshot.id));
-    const result = await repoApi.createSnapshot(client, memo);
+    let transportError: WriteOutcomeUnknownError | undefined;
+    const result = await repoApi.createSnapshot(client, memo, batch ? 45_000 : undefined).catch(error => {
+        if (!batch || !(error instanceof WriteOutcomeUnknownError)) throw error;
+        transportError = error;
+        return null;
+    });
     if (typeof result?.id === 'string' && result.id) return { id: result.id, memo };
-    const after = await repoApi.getRepoSnapshots(client, 1);
+    const after = await repoApi.getRepoSnapshots(client, 1).catch(error => { throw transportError ?? error; });
     const ordered = sortSnapshotsNewestFirst(after.snapshots ?? []);
     const matches = ordered.filter((snapshot) => snapshot.id && !beforeIds.has(snapshot.id) && snapshot.memo === memo);
     const [created] = matches;
     if (matches.length !== 1 || !created?.id) {
+        if (transportError) throw transportError;
         throw new Error('内核未返回快照 ID，无法按备注确定新快照。请先在时间线检查，再决定是否重试。');
     }
     return created;
@@ -247,7 +256,11 @@ export async function createTimelineNode(
     try {
         await repoApi.tagSnapshot(client, snapshot.id, tag);
     } catch (error) {
-        throw new Error(`Timeline tag creation failed; untagged snapshot ${snapshot.id} remains: ${errorMessage(error)}`);
+        const reread = error instanceof WriteOutcomeUnknownError
+            ? await repoApi.getRepoTagSnapshots(client).catch(() => undefined) : undefined;
+        if (!reread?.snapshots.some(item => item.tag === tag && item.id === snapshot.id)) {
+            throw new Error(`无法确认快照 ${snapshot.id} 的时间线标签 ${tag}。请先回读时间线：${errorMessage(error)}`);
+        }
     }
 
     const node: TimelineNodeRecord = {
@@ -272,7 +285,7 @@ export async function createDocumentTimelineNodes(
         requireValidNodeIndex(attrs[id][TIMELINE_NODE_ATTR_KEY]);
     }
     const existingTags = (tagged.snapshots ?? []).map(item => item.tag).filter((tag): tag is string => Boolean(tag));
-    const snapshot = await createAndLocateSnapshot(client, name);
+    const snapshot = await createAndLocateSnapshot(client, name, documentIds.length > 1);
     const created = Date.now();
     const candidates = documentIds.map(documentId => {
         const tag = createTimelineTagName(name, documentId, existingTags);

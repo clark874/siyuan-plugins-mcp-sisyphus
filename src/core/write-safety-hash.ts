@@ -5,8 +5,6 @@ export const VERIFIED_WRITE_STATE_HASH = Symbol('verified-write-state-hash');
 export const VERIFIED_BLOCK_REPLACE_TARGET = Symbol('verified-block-replace-target');
 
 export const WRITE_STATE_HASH_VERSION = 'sha256:v1' as const;
-export const WRITE_HASH_PREFIX_MIN_LENGTH = 4;
-export const WRITE_HASH_DIGEST_LENGTH = 64;
 
 /** 使用稳定对象键序列化 JSON，并显式表示 undefined。 */
 export function canonicalizeWriteState(value: unknown): string {
@@ -27,13 +25,6 @@ export function hashWriteBytes(value: Uint8Array): string {
 
 export function isVersionedWriteHash(value: unknown): value is string {
     return typeof value === 'string' && /^sha256:v1:[a-f0-9]{64}$/.test(value);
-}
-
-/** 解析临时预检凭据，不把它误作持久状态哈希。 */
-export function parseWriteHashCredential(value: unknown): string | undefined {
-    if (typeof value !== 'string') return undefined;
-    const match = /^(?:sha256:v1:)?([a-f0-9]{4,64})$/i.exec(value);
-    return match?.[1].toLowerCase();
 }
 
 export function writeHashDigest(value: string): string {

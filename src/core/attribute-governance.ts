@@ -2,10 +2,16 @@ import path from 'node:path';
 import type { SiYuanClient } from '../api/client';
 import * as blockApi from '../api/block';
 import { resolveDocumentContextById } from '../tools/internal/context';
+import { toEditableMarkdownBlock } from '../tools/internal/kramdown-safe';
 import type { PermissionManager } from './permissions';
 import { validateKnowledgeRelationMutation } from './knowledge-relations';
 import { EVIDENCE_DIGESTS_ATTRIBUTE } from './knowledge-write-contract';
+import { checkKnowledgeEvidence, createKnowledgeEvidenceCache, describeKnowledgeProof, EXCERPT_PROOF_ATTRIBUTE,
+    EXTERNAL_DIGESTS_ATTRIBUTE, STALE_VERIFICATION_ATTRIBUTE, VERIFICATION_OVERRIDE_ATTRIBUTE } from './knowledge-evidence';
+import { PRIOR_ART_DESCRIPTOR_ATTRIBUTES, validatePriorArtDescriptor } from './knowledge-prior-art';
+import { validateKnowledgeVerificationDescriptor } from './knowledge-verification';
 import { validateKnowledgeUpdateMutation } from './knowledge-update';
+import type { KnowledgeVerificationProof } from './types';
 
 export function normalizeAnchorToken(value: string): string {
     return value.normalize('NFKC').trim().toLocaleLowerCase('en-US');
@@ -15,12 +21,25 @@ const ALLOWED_VERIFICATION_TRANSITIONS: Record<string, Set<string>> = {
     '': new Set(['draft', 'source-checked', 'execution-verified']),
     draft: new Set(['draft', 'source-checked', 'deprecated']),
     'source-checked': new Set(['source-checked', 'execution-verified', 'evidence-verified', 'deprecated']),
-    'execution-verified': new Set(['execution-verified', 'deprecated']),
+    'execution-verified': new Set(['execution-verified', 'evidence-verified', 'deprecated']),
     'evidence-verified': new Set(['evidence-verified', 'deprecated']),
     deprecated: new Set(['deprecated']),
 };
 
 export const MANAGED_DOCUMENT_KB_TYPES = new Set(['hub', 'project-hub', 'navigation', 'project-root']);
+const DESCRIPTOR_KEYS = ['custom-derivation-mode', 'custom-verification-axes', 'custom-symbol-defs', 'custom-symbol-glossary'];
+const PROTECTED_VERIFICATION_KEYS = [EVIDENCE_DIGESTS_ATTRIBUTE, EXTERNAL_DIGESTS_ATTRIBUTE, EXCERPT_PROOF_ATTRIBUTE,
+    VERIFICATION_OVERRIDE_ATTRIBUTE, STALE_VERIFICATION_ATTRIBUTE];
+
+export async function readCurrentKnowledgeVerificationBody(client: SiYuanClient, id: string): Promise<string> {
+    const actual = await blockApi.getBlockKramdown(client, id);
+    if (!actual?.kramdown) throw new Error('无法读取要重验的当前正文。');
+    const markdown = toEditableMarkdownBlock({ kramdown: actual.kramdown, type: 'p' });
+    if (!markdown.trim() || markdown.length > 16_000 || /[\r\n]/u.test(markdown.trim())) {
+        throw new Error('原位重验只适用于不超过 16000 字符的单段原子。');
+    }
+    return markdown.trim();
+}
 
 export async function validateExecutionVerification(
     client: SiYuanClient, permMgr: PermissionManager, attrs: Record<string, string>, verifiedContexts?: Set<string>,
@@ -95,9 +114,10 @@ export async function validateBlockAttributeMutation(
     permMgr: PermissionManager,
     id: string,
     attrs: Record<string, string>,
+    verification?: KnowledgeVerificationProof,
 ): Promise<Record<string, string>> {
-    if (Object.prototype.hasOwnProperty.call(attrs, EVIDENCE_DIGESTS_ATTRIBUTE)) {
-        throw new Error(`${EVIDENCE_DIGESTS_ATTRIBUTE} 只能由 fs.write_atoms 核验后写入。`);
+    if (PROTECTED_VERIFICATION_KEYS.some(key => Object.prototype.hasOwnProperty.call(attrs, key))) {
+        throw new Error('核验指纹、豁免及过期状态由服务端产生。请使用结构化 verification 提交重验。');
     }
     if (Object.prototype.hasOwnProperty.call(attrs, 'custom-progress-recent-event-id')) {
         throw new Error('未知进度属性 custom-progress-recent-event-id；请使用唯一合法字段 custom-progress-last-event-id。');
@@ -116,8 +136,16 @@ export async function validateBlockAttributeMutation(
     const before = current['custom-verification-status'] || '';
     const after = next['custom-verification-status'];
     const managed = after === 'managed';
-    if (touchesStatus && before === '' && after === 'execution-verified') {
-        await validateExecutionVerification(client, permMgr, attrs);
+    if (DESCRIPTOR_KEYS.some(key => Object.prototype.hasOwnProperty.call(attrs, key)) || verification) validateKnowledgeVerificationDescriptor(next);
+    if (PRIOR_ART_DESCRIPTOR_ATTRIBUTES.some(key => Object.prototype.hasOwnProperty.call(attrs, key))
+        || Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-axes') || touchesStatus) validatePriorArtDescriptor(next);
+    if (after === 'evidence-verified' && !verification && ((touchesStatus && before !== after)
+        || [...DESCRIPTOR_KEYS, ...PRIOR_ART_DESCRIPTOR_ATTRIBUTES.slice(0, 3), 'custom-source-path', 'custom-source-range',
+            'custom-source-hash', 'custom-knowledge-project-id'].some(key => Object.prototype.hasOwnProperty.call(attrs, key) && attrs[key] !== current[key]))) {
+        throw new Error('证据核验及其来源变更须提供 verification，由服务端重新核验正文、来源和产物。');
+    }
+    if (touchesStatus && before !== after && after === 'execution-verified') {
+        await validateExecutionVerification(client, permMgr, next);
     } else if (after === 'execution-verified' && Object.prototype.hasOwnProperty.call(attrs, 'custom-verification-context')) {
         await validateExecutionVerification(client, permMgr, next);
     }
@@ -171,9 +199,11 @@ export async function validateBlockAttributeMutation(
 export async function validateBlockAttributeMutations(
     client: SiYuanClient,
     permMgr: PermissionManager,
-    items: Array<{ id: string; attrs: Record<string, string> }>,
-): Promise<string[]> {
+    items: Array<{ id: string; attrs: Record<string, string>; verification?: KnowledgeVerificationProof }>,
+) {
     const completedProjects: string[] = [];
+    const verifiedItems: Array<{ id: string; attrs: Record<string, string>; verifiedBody?: string }> = [];
+    const evidenceCache = createKnowledgeEvidenceCache();
     const requestedNames = new Map<string, string>();
     const requestedRelations = new Map<string, string>();
     const pendingAttrs = new Map(items.map(item => [item.id, item.attrs]));
@@ -188,7 +218,29 @@ export async function validateBlockAttributeMutations(
         requestedNames.set(normalized, item.id);
     }
     for (const item of items) {
-        const current = await validateBlockAttributeMutation(client, permMgr, item.id, item.attrs);
+        const current = await validateBlockAttributeMutation(client, permMgr, item.id, item.attrs, item.verification);
+        if (item.verification) {
+            const next = { ...current, ...item.attrs };
+            const status = next['custom-verification-status'];
+            if (!['execution-verified', 'evidence-verified'].includes(status)) {
+                throw new Error('结构化 verification 只用于执行核验或证据核验。');
+            }
+            const context = await resolveDocumentContextById(client, item.id);
+            if (!permMgr.canWrite(context.notebook)) throw new Error('没有目标核验原子的写入权限。');
+            const proof = describeKnowledgeProof(next, item.verification);
+            if (status === 'execution-verified') {
+                await validateExecutionVerification(client, permMgr, next);
+                if (!proof.external?.length) throw new Error('原位执行重验须提交可独立哈希核对的跨项目产物。');
+            }
+            const markdown = await readCurrentKnowledgeVerificationBody(client, item.id);
+            await checkKnowledgeEvidence(client, permMgr, markdown, next, proof, evidenceCache);
+            const obsolete = Object.fromEntries(PROTECTED_VERIFICATION_KEYS.filter(key => current[key]
+                && !Object.prototype.hasOwnProperty.call(proof.attributes, key)).map(key => [key, '']));
+            verifiedItems.push({ id: item.id, verifiedBody: markdown,
+                attrs: { ...item.attrs, ...obsolete, ...proof.attributes, [STALE_VERIFICATION_ATTRIBUTE]: '' } });
+        } else {
+            verifiedItems.push({ id: item.id, attrs: item.attrs });
+        }
         const completedProject = await validateKnowledgeUpdateMutation(client, permMgr, item.id, item.attrs, current);
         if (completedProject) completedProjects.push(completedProject);
         const relation = await validateKnowledgeRelationMutation(client, permMgr, item.id, item.attrs, current, pendingAttrs);
@@ -198,5 +250,5 @@ export async function validateBlockAttributeMutations(
         }
         requestedRelations.set(relation, item.id);
     }
-    return completedProjects;
+    return { completedProjects, items: verifiedItems };
 }

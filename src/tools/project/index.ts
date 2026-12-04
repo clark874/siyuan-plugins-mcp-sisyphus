@@ -880,6 +880,7 @@ async function buildSnapshot(
         name: atomAttrs[id]?.name || '',
         alias: atomAttrs[id]?.alias || '',
         verificationStatus: atomAttrs[id]?.['custom-verification-status'] || '',
+        verificationStale: atomAttrs[id]?.['custom-verification-stale'] === 'true',
         verificationEvidence: atomAttrs[id]?.['custom-verification-evidence'] || '',
         atomType: atomAttrs[id]?.['custom-atom-type'] || '',
         ...(sourceIds.includes(id) ? {
