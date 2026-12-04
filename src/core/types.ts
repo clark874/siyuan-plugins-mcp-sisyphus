@@ -1409,6 +1409,7 @@ export const TimelineListNodesSchema = z.object({
     action: z.literal("list_nodes"),
     scope: z.enum(["global", "document", "all"]).optional().describe("未指定时，有 documentId 则按文档列出，否则列出工作区全局节点"),
     documentId: z.string().optional().describe("Required for document or all scope"),
+    reconcileTags: z.boolean().optional().describe("文档范围默认只读本篇已登记索引，设为 true 时扫描仓库标签以补查索引未登记的节点"),
     page: z.number().int().min(1).optional().describe("Page number (default 1)"),
     pageSize: z.number().int().min(1).max(100).optional().describe("Nodes per page (default 50)"),
 }).superRefine((value, ctx) => {

@@ -39,6 +39,8 @@ export interface TimelineNodePage {
     total: number;
     pageCount: number;
     hasMore: boolean;
+    coverage: 'document_index' | 'repo_tags';
+    reconciliation?: 'timed_out';
 }
 
 export interface TimelineNodeCreateResult {
@@ -209,16 +211,22 @@ async function resolveTaggedNode(
 
 export async function listTimelineNodes(
     client: SiYuanClient,
-    options: { scope: TimelineListScope; documentId?: string; page?: number; pageSize?: number },
+    options: { scope: TimelineListScope; documentId?: string; page?: number; pageSize?: number; reconcileTags?: boolean },
 ): Promise<TimelineNodePage> {
-    const tagged = await repoApi.getRepoTagSnapshots(client);
+    const useDocumentIndex = options.scope === 'document' && !options.reconcileTags;
+    let reconciliation: TimelineNodePage['reconciliation'];
+    const tagged = useDocumentIndex ? [] : (await repoApi.getRepoTagSnapshots(client).catch(error => {
+        if (options.scope !== 'document' || !/^Request timeout after \d+ms$/u.test(errorMessage(error))) throw error;
+        reconciliation = 'timed_out';
+        return { snapshots: [] };
+    })).snapshots ?? [];
     let nodes: TimelineNodeRecord[];
     if (options.scope === 'global') {
-        nodes = reconcileDocumentTimelineNodes('', [], tagged.snapshots ?? []).globalNodes;
+        nodes = reconcileDocumentTimelineNodes('', [], tagged).globalNodes;
     } else {
         if (!options.documentId) throw new Error('documentId is required for document or all scope.');
         const attrNodes = await readDocumentNodes(client, options.documentId);
-        const reconciled = reconcileDocumentTimelineNodes(options.documentId, attrNodes, tagged.snapshots ?? []);
+        const reconciled = reconcileDocumentTimelineNodes(options.documentId, attrNodes, tagged);
         nodes = options.scope === 'document'
             ? reconciled.documentNodes
             : [...reconciled.documentNodes, ...reconciled.globalNodes];
@@ -231,6 +239,8 @@ export async function listTimelineNodes(
         total: page.total,
         pageCount: page.pageCount,
         hasMore: page.hasMore,
+        coverage: useDocumentIndex || reconciliation ? 'document_index' : 'repo_tags',
+        ...(reconciliation && { reconciliation }),
     };
 }
 

@@ -25,7 +25,7 @@ import { applyUiRefresh } from '../internal/ui-refresh';
 export const TIMELINE_TOOL_NAME = 'timeline';
 
 export const TIMELINE_VARIANTS: ActionVariant<TimelineAction>[] = [
-    createZodActionVariant('list_nodes', TimelineListNodesSchema, 'List global or document timeline nodes.'),
+    createZodActionVariant('list_nodes', TimelineListNodesSchema, '列出时间线节点。按文档默认读取本篇索引，补查未登记的标签时使用 reconcileTags=true。'),
     createZodActionVariant('create_node', TimelineCreateNodeSchema, '创建命名恢复点。可让多篇文档共用一个快照，并分别返回时间线标签。'),
     createZodActionVariant('compare_node', TimelineCompareNodeSchema, 'Compare one document with a timeline node.'),
     createZodActionVariant('compare_recent', TimelineCompareRecentSchema, 'Compare one document with its newest different native history checkpoint.'),

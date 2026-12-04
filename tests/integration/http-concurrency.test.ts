@@ -1,4 +1,3 @@
-import { createServer } from 'node:net';
 import * as http from 'node:http';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,28 +22,6 @@ const jsonResponse = (payload: unknown): Response => ({
     text: async () => JSON.stringify(payload),
     json: async () => payload,
 } as Response);
-
-async function getAvailablePort(): Promise<number> {
-    return await new Promise((resolve, reject) => {
-        const server = createServer();
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', () => {
-            const address = server.address();
-            if (!address || typeof address === 'string') {
-                server.close(() => reject(new Error('Failed to acquire test port')));
-                return;
-            }
-            const { port } = address;
-            server.close((error) => {
-                if (error) {
-                    reject(error);
-                    return;
-                }
-                resolve(port);
-            });
-        });
-    });
-}
 
 function parseToolResultText(result: Awaited<ReturnType<Client['callTool']>>): unknown {
     const text = (result.content as Array<{ type: string; text?: string }> | undefined)?.find((item) => item.type === 'text')?.text ?? '';
@@ -129,10 +106,9 @@ describe('HTTP MCP concurrency', () => {
     });
 
     it('accepts two concurrent HTTP clients with isolated sessions', async () => {
-        const port = await getAvailablePort();
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
-            port,
+            port: 0,
             token: 'http-test-token',
             path: '/mcp',
             serverFactory: createSiYuanServer,
@@ -184,10 +160,9 @@ describe('HTTP MCP concurrency', () => {
     });
 
     it('accepts five concurrent HTTP clients across repeated read-only requests', async () => {
-        const port = await getAvailablePort();
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
-            port,
+            port: 0,
             token: 'http-test-token',
             path: '/mcp',
             serverFactory: createSiYuanServer,
@@ -244,10 +219,9 @@ describe('HTTP MCP concurrency', () => {
     });
 
     it('negotiates MCP 2026-07-28 without creating a legacy HTTP session', async () => {
-        const port = await getAvailablePort();
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
-            port,
+            port: 0,
             token: 'http-test-token',
             path: '/mcp',
             serverFactory: createSiYuanServer,
@@ -305,7 +279,7 @@ describe('HTTP MCP concurrency', () => {
         const runtime = await createSiYuanServerRuntime();
         try {
             serverHandle = await startHttpMcpServer({
-                host: '127.0.0.1', port: await getAvailablePort(), token: 'http-test-token',
+                host: '127.0.0.1', port: 0, token: 'http-test-token',
                 serverFactory: () => createSiYuanServer({ runtime, transportMode: 'http' }),
             });
             const client = new Client({ name: 'no-form', version: '1' }, { versionNegotiation: { mode: 'auto' } });
@@ -358,11 +332,10 @@ describe('HTTP MCP concurrency', () => {
     });
 
     it('rejects untrusted browser origins before MCP dispatch', async () => {
-        const port = await getAvailablePort();
-        await expect(startHttpMcpServer({ host: '0.0.0.0', port })).rejects.toThrow('只允许监听本机回环地址');
+        await expect(startHttpMcpServer({ host: '0.0.0.0', port: 0 })).rejects.toThrow('只允许监听本机回环地址');
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
-            port,
+            port: 0,
             path: '/mcp',
             serverFactory: createSiYuanServer,
         });
@@ -440,10 +413,9 @@ describe('HTTP MCP concurrency', () => {
     });
 
     it('returns 404 for an unknown legacy session and keeps missing-session requests at 400', async () => {
-        const port = await getAvailablePort();
         serverHandle = await startHttpMcpServer({
             host: '127.0.0.1',
-            port,
+            port: 0,
             token: 'http-test-token',
             path: '/mcp',
             serverFactory: createSiYuanServer,

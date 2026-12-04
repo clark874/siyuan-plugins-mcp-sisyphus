@@ -27,6 +27,7 @@ export function mergePropertySchemas<Action extends string>(
     const mergedProperties: JsonSchema = {};
     const descriptions = new Map<string, Set<string>>();
     const enums = new Map<string, Set<unknown>>();
+    const literals = new Map<string, Set<unknown>>();
     const requiredBy = new Map<string, Set<string>>();
     const optionalIn = new Map<string, Set<string>>();
 
@@ -47,11 +48,15 @@ export function mergePropertySchemas<Action extends string>(
                 descriptions.set(propertyName, values);
             }
 
-            const enumValues = (propertySchema as JsonSchema).enum;
-            if (Array.isArray(enumValues)) {
+            const schema = propertySchema as JsonSchema;
+            if (Array.isArray(schema.enum)) {
                 const values = enums.get(propertyName) ?? new Set<unknown>();
-                for (const value of enumValues) values.add(value);
+                for (const value of schema.enum) values.add(value);
                 enums.set(propertyName, values);
+            } else if (Object.prototype.hasOwnProperty.call(schema, 'const')) {
+                const values = literals.get(propertyName) ?? new Set<unknown>();
+                values.add(schema.const);
+                literals.set(propertyName, values);
             }
 
             const targetMap = variantRequired.has(propertyName) ? requiredBy : optionalIn;
@@ -79,7 +84,7 @@ export function mergePropertySchemas<Action extends string>(
 
         const enumValues = enums.get(propertyName);
         if (enumValues && enumValues.size > 0) {
-            (propertySchema as JsonSchema).enum = [...enumValues];
+            (propertySchema as JsonSchema).enum = [...new Set([...enumValues, ...(literals.get(propertyName) ?? [])])];
         }
     }
 

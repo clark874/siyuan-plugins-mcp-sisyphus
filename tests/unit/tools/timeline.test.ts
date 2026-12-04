@@ -18,6 +18,32 @@ describe('timeline 工具', () => {
         expect(JSON.stringify(tool.inputSchema)).not.toMatch(/rollback|delete_node/);
     });
 
+    it('按文档默认只读索引，显式扫描时补出只存在于仓库的标签', async () => {
+        const snapshotId = 'a'.repeat(40);
+        const tag = `sisyphustimeline_${DOC_ID}_indexed`;
+        const recovered = `sisyphustimeline_${DOC_ID}_recovered`;
+        let repoTimedOut = false;
+        const request = vi.fn(async (endpoint: string) => {
+            if (endpoint === '/api/query/sql') return [{ id: DOC_ID, root_id: DOC_ID, box: 'nb-1', path: `/${DOC_ID}.sy`, type: 'd' }];
+            if (endpoint === '/api/attr/getBlockAttrs') return {
+                'custom-sisyphus-timeline': JSON.stringify([{ name: '已登记', created: 123, scope: 'document', snapshotId, tag }]),
+            };
+            if (endpoint === '/api/repo/getRepoTagSnapshots') {
+                if (repoTimedOut) throw new Error('Request timeout after 15000ms');
+                return { snapshots: [{ id: snapshotId, tag: recovered, created: 456 }] };
+            }
+            throw new Error(`未预期的调用 ${endpoint}`);
+        });
+        const list = async (reconcileTags?: boolean) => parseResult(await callTimelineTool(createMockClient({ request }),
+            { action: 'list_nodes', documentId: DOC_ID, ...(reconcileTags && { reconcileTags }) },
+            buildDefaultToolConfig().timeline, createMockPermissionManager()));
+        expect(await list()).toMatchObject({ coverage: 'document_index', total: 1, nodes: [{ tag }] });
+        expect(request.mock.calls.some(([endpoint]) => endpoint === '/api/repo/getRepoTagSnapshots')).toBe(false);
+        expect(await list(true)).toMatchObject({ coverage: 'repo_tags', total: 2, nodes: [{ tag: recovered }, { tag }] });
+        repoTimedOut = true;
+        expect(await list(true)).toMatchObject({ coverage: 'document_index', reconciliation: 'timed_out', total: 1, nodes: [{ tag }] });
+    });
+
     it('比较最新且不同的文档历史', async () => {
         const client = createMockClient({ request: vi.fn(async (endpoint: string) => {
             if (endpoint === '/api/query/sql') return [{ id: DOC_ID, root_id: DOC_ID, box: 'nb-1', path: `/${DOC_ID}.sy`, type: 'd' }];

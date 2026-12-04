@@ -4,7 +4,7 @@ Use `timeline` to list or create named snapshot nodes and compare one document w
 
 | Action | Required fields | Notes |
 | --- | --- | --- |
-| `list_nodes` | `scope` | `document` and `all` also require `documentId`. |
+| `list_nodes` | 文档范围需 `documentId` | 默认回读本篇登记索引，返回 `coverage=document_index`。用 `reconcileTags=true` 补查仓库标签。超时返回本篇索引并标明 `reconciliation=timed_out`。全局和 `all` 范围继续扫描仓库标签。 |
 | `create_node` | `name`, `scope` | 文档范围传入 `documentId` 或最多 20 个 `documentIds`。 |
 | `compare_node` | `documentId`, `tag` | 只读比较标签文档和当前正文（思源 3.8.6 起支持文件清单），返回分页块级差异。 |
 | `compare_recent` | `documentId` | Reads the newest different native history checkpoint. |

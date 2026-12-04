@@ -168,7 +168,7 @@ export const TAG_ACTION_HINTS: Partial<Record<TagAction, string>> = {
     remove: 'Removes one global tag label after strict validation.',
 };
 export const TIMELINE_ACTION_HINTS: Partial<Record<TimelineAction, string>> = {
-    list_nodes: 'Use global scope without documentId or document/all scope with documentId.',
+    list_nodes: '传 documentId 默认按文档列出已登记节点（coverage=document_index）。用 reconcileTags=true 补查仓库标签；全局及 all 范围扫描仓库标签。',
     create_node: '创建命名恢复点。用 documentIds 为多篇文档共享一次底层快照。若回执部分完成，先按标签或快照 ID 核对结果，勿重建整批。',
     compare_node: '只读比较指定标签中的文档和当前正文。需要内核支持按快照 ID 读取文件清单，涉及历史笔记本时检查读取权限。',
     compare_recent: 'Reads the newest different native document-history checkpoint.',

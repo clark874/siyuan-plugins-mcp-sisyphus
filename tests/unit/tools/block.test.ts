@@ -8,6 +8,11 @@ import { createMockClient } from '../../helpers/mock-client';
 import { parseResult } from '../../helpers/parse-result';
 
 describe('block tool', () => {
+    it('聚合 schema 同时公开批量读取模式与原始替换模式', () => {
+        const [tool] = listBlockTools(buildDefaultToolConfig().block);
+        expect(tool.inputSchema.properties.mode.enum).toEqual(expect.arrayContaining(['md', 'textmark', 'kramdown_raw']));
+    });
+
     const permMgr = {
         reload: async () => undefined,
         canWrite: () => true,
