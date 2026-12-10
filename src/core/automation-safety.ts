@@ -23,37 +23,49 @@ async function supportsAutomation(client: SiYuanClient): Promise<boolean> {
     return major > 3 || major === 3 && (minor > 8 || minor === 8 && patch >= 7);
 }
 
-/** 完整枚举普通及已解锁加密笔记本的定义，不按插件权限过滤内部安全元数据。 */
-async function readViews(client: SiYuanClient): Promise<Map<string, View>> {
-    const result = new Map<string, View>();
-    if (!await supportsAutomation(client)) return result;
+async function readViews(client: SiYuanClient) {
+    const views = new Map<string, View>();
+    const encrypted = new Map<string, boolean>();
+    if (!await supportsAutomation(client)) return { views, encrypted };
     const { notebooks } = await client.requestRead<{ notebooks: RecordValue[] }>('/api/notebook/lsNotebooks');
     if (!Array.isArray(notebooks)) deny('无法完整枚举自动化所属笔记本，已停止写入。');
-    const directories = ['/data/storage/av', ...notebooks.filter(n => n.encrypted && n.unlocked && !n.closed).map(n => `/data/${n.id}/storage/av`)];
-    for (const path of directories) {
-        const entries = await client.requestRead<Array<{ name: string; isDir: boolean }>>('/api/file/readDir', { path }).catch(error => {
-            if (error instanceof Error && error.message === 'SiYuan API error: 404 - path does not exist') return [];
-            throw error;
-        });
-        if (!Array.isArray(entries)) deny('无法完整读取自动化索引，已停止写入。');
-        for (const entry of entries) {
-            if (entry.isDir || !entry.name.endsWith('.json') || !nodeID.test(entry.name.slice(0, -5))) continue;
-            const id = entry.name.slice(0, -5);
-            if (result.has(id)) deny('数据库定义存在跨加密边界标识冲突，已停止写入。');
-            const av: View = path === '/data/storage/av'
-                ? JSON.parse(await client.readFile(`${path}/${entry.name}`))
-                : (await client.requestRead<{ av: View }>('/api/av/getAttributeView', { id })).av;
-            if (!av || av.id !== id) deny('数据库索引在检查期间变化，请重新预检。');
-            result.set(id, av);
-        }
+    for (const notebook of notebooks) {
+        if (notebook.encrypted === true) encrypted.set(notebook.id, notebook.unlocked === true && !notebook.closed);
     }
-    return result;
+    // 内核按加密边界选择收集规则索引，并拒绝跨边界规则。这里只枚举普通规则。
+    const path = '/data/storage/av';
+    const entries = await client.requestRead<Array<{ name: string; isDir: boolean }>>('/api/file/readDir', { path }).catch(error => {
+        if (error instanceof Error && error.message === 'SiYuan API error: 404 - path does not exist') return [];
+        throw error;
+    });
+    if (!Array.isArray(entries)) deny('无法完整读取普通笔记本的自动化索引，已停止写入。');
+    for (const entry of entries) {
+        if (entry.isDir || !entry.name.endsWith('.json') || !nodeID.test(entry.name.slice(0, -5))) continue;
+        const id = entry.name.slice(0, -5);
+        const view: View = JSON.parse(await client.readFile(`${path}/${entry.name}`));
+        if (!view || view.id !== id) deny('数据库索引在检查期间变化，请重新预检。');
+        views.set(id, view);
+    }
+    return { views, encrypted };
 }
 
-export async function readAutomationStateHash(client: SiYuanClient): Promise<string | undefined> {
+function requireOrdinaryWrite(notebook: string, encrypted: ReadonlyMap<string, boolean>): void {
+    if (!encrypted.has(notebook)) return;
+    throw createSemanticError('permission_denied', encrypted.get(notebook)
+        ? '无法完整核验该加密笔记本的数据库自动化范围，请在思源内操作。'
+        : '目标加密笔记本已锁定。', encrypted.get(notebook) ? 'encrypted_automation_unverified' : 'encrypted_notebook_locked');
+}
+
+export async function readAutomationStateHash(client: SiYuanClient, targetIds: string[] = []): Promise<string | undefined> {
     // 旧客户端模拟对象没有执行期拦截能力；真实客户端始终经过同一检查。
     if (typeof client.withWriteGuard !== 'function') return undefined;
-    const views = await readViews(client);
+    const { views, encrypted } = await readViews(client);
+    if (encrypted.size) for (const id of targetIds) {
+        if (!nodeID.test(id)) continue;
+        requireOrdinaryWrite(id, encrypted);
+        const context = await resolveDocumentContextById(client, id).catch(() => null);
+        if (context) requireOrdinaryWrite(context.notebook, encrypted);
+    }
     return hashWriteState([...views].map(([id, view]) => ({ id, config: view.automations ?? null })).sort((a, b) => a.id.localeCompare(b.id)));
 }
 
@@ -163,33 +175,37 @@ export async function withAutomationWriteGuard<T>(client: SiYuanClient, permMgr:
     let attempted = false;
     let rejected: Error | undefined;
     const result = await client.withWriteGuard(async (endpoint, body) => {
-        if (!isContentWrite(endpoint)) return;
+        const content = body as RecordValue;
+        const createsView = endpoint === '/api/av/renderAttributeView' && content.createIfNotExist === true;
+        if (!createsView && !isContentWrite(endpoint)) return;
         try {
-            const views = await readViews(client);
-            const content = body as RecordValue;
+            const { views, encrypted } = await readViews(client);
             const operations: RecordValue[] = endpoint === '/api/transactions'
                 ? (content.transactions ?? []).flatMap((batch: RecordValue) => batch.doOperations ?? []) : [content];
-            // 保存规则本身不执行旧规则；允许通过同一入口停用不再获授权的规则。
-            if (operations.length && operations.every(operation => operation.action === 'setAttrViewAutomations')) {
-                for (const operation of operations) {
-                    await requireView(client, permMgr, operation.avID);
-                    await validateConfig(client, permMgr, operation.avID, operation.data, views);
-                }
-                attempted = true;
-                return;
-            }
             const selected = new Set<string>();
             const contexts: ResolvedDocumentContext[] = [];
             // 收集真实请求中的定位符，排除正文/属性中偶然出现的标识。
             const visit = async (value: unknown, key = ''): Promise<void> => {
                 if (Array.isArray(value)) { for (const item of value) await visit(item, key); return; }
                 if (typeof value === 'string') {
-                    if (/^(avID|targetAvID)$/.test(key) && views.has(value)) selected.add(value);
-                    else if (/^(id|blockID|parentID|previousID|nextID|fromID|toID|srcIDs|blockIDs|ids|toPath|paths|fromPaths)$/.test(key)) {
+                    if (/^(avID|targetAvID)$/.test(key)) {
+                        if (views.has(value)) selected.add(value);
+                        else if (encrypted.size && nodeID.test(value)) deny('无法确认目标属于普通数据库。');
+                    } else if (/^(notebook|toNotebook)$/.test(key)) {
+                        requireOrdinaryWrite(value, encrypted);
+                        if (value) contexts.push({ notebook: value, documentId: '', path: '/' });
+                    } else if (/^(id|blockID|parentID|previousID|nextID|fromID|fromIDs|toID|srcIDs|refIDs|blockIDs|ids|toPath|paths|fromPaths)$/.test(key)) {
                         const ids = value.match(/\d{14}-[a-z0-9]{7}/g) ?? [];
                         for (const id of ids) {
-                            try { contexts.push(await resolveDocumentContextById(client, id)); }
-                            catch { /* 新插入节点尚不存在；已有父级或目标笔记本继续限定范围。 */ }
+                            requireOrdinaryWrite(id, encrypted);
+                            // 新插入节点尚未建立索引，已有父级或目标笔记本继续限定范围。
+                            const context = await resolveDocumentContextById(client, id).catch(() => null);
+                            if (context) {
+                                requireOrdinaryWrite(context.notebook, encrypted);
+                                contexts.push(context);
+                            } else if (encrypted.size && key === 'refIDs') {
+                                deny('无法确认将改写的实际引用块属于普通笔记本。');
+                            }
                         }
                     }
                     return;
@@ -201,12 +217,23 @@ export async function withAutomationWriteGuard<T>(client: SiYuanClient, permMgr:
                 }
             };
             await visit(content);
+            // 保存规则本身不执行旧规则；确认载体后仍允许停用不再获授权的普通规则。
+            if (operations.length && operations.every(operation => operation.action === 'setAttrViewAutomations')) {
+                for (const operation of operations) {
+                    await requireView(client, permMgr, operation.avID);
+                    await validateConfig(client, permMgr, operation.avID, operation.data, views);
+                }
+                attempted = true;
+                return;
+            }
             if (endpoint === '/api/filetree/duplicateDoc') {
                 // 内核生成同笔记本副本，派生节点尚未有可查的标识。
                 const notebooks = new Set(contexts.map(context => context.notebook));
                 for (const notebook of notebooks) contexts.push({ notebook, documentId: '', path: '/' });
             }
-            for (const key of ['notebook', 'toNotebook']) if (typeof content[key] === 'string') contexts.push({ notebook: content[key], documentId: '', path: '/' });
+            if (encrypted.size && !contexts.length && !selected.size && !endpoint.startsWith('/api/tag/')) {
+                deny('无法确认本次写入限定在普通笔记本，已停止写入。');
+            }
             const globalChange = endpoint.includes('/tag/') || endpoint.includes('/search/')
                 || endpoint.endsWith('/transferBlockRef') || operations.some(operation => operation.action === 'swapBlockRef') || !contexts.length;
             for (const [id, view] of views) {

@@ -632,7 +632,7 @@ async function probeCurrentState(
 ): Promise<StateProbe> {
     const probe = await probeCurrentStateWithoutAutomation(client, permMgr, category, action, args, policy);
     if (['av', 'block', 'document', 'fs', 'project', 'tag', 'search'].includes(category)) {
-        const automations = await readAutomationStateHash(client);
+        const automations = await readAutomationStateHash(client, probe.targetIds);
         if (automations !== undefined) {
             probe.targetHash = probe.hash;
             probe.hash = hashWriteState({ target: probe.hash, automations });

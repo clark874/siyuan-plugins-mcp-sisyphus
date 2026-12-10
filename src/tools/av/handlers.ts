@@ -742,7 +742,8 @@ async function ensurePermissionForRender(
 
         try {
             const { denied } = await ensurePermissionForAvId(client, permMgr, effectiveAvID, 'read');
-            return { denied, shouldMaterialize: false };
+            const carrier = denied ? null : await ensurePermissionForDocumentId(client, permMgr, parsed.blockID, 'read');
+            return { denied: denied ?? carrier?.denied ?? null, shouldMaterialize: false };
         } catch (error) {
             const canFallBackToBlockContext = isUnresolvedAvPermissionScopeError(error) || isMissingAttributeViewError(error);
             if (!canFallBackToBlockContext) {
@@ -757,12 +758,9 @@ async function ensurePermissionForRender(
         throw createSemanticError('invalid_arguments', 'av(action="render") requires id unless createIfNotExist=true is provided.');
     }
 
-    try {
-        const { denied } = await ensurePermissionForAvId(client, permMgr, effectiveAvID, 'read');
-        return { denied, shouldMaterialize: false };
-    } catch (error) {
-        throw error;
-    }
+    const { denied } = await ensurePermissionForAvId(client, permMgr, effectiveAvID, 'read');
+    const carrier = !denied && parsed.blockID ? await ensurePermissionForDocumentId(client, permMgr, parsed.blockID, 'read') : null;
+    return { denied: denied ?? carrier?.denied ?? null, shouldMaterialize: false };
 }
 
 async function resolveAvOwningBlockId(
@@ -1422,7 +1420,7 @@ async function handleRender({ client, permMgr, rawArgs }: ToolHandlerContext): P
         query: parsed.query,
         groupPaging: parsed.groupPaging,
         ...(parsed.nested ? { nested: parsed.nested } : {}),
-        createIfNotExist: parsed.createIfNotExist,
+        createIfNotExist: parsed.createIfNotExist === true,
         ignoreRows: parsed.ignoreRows,
         ...(parsed.temporarySort ? { temporarySort: parsed.temporarySort } : {}),
     });

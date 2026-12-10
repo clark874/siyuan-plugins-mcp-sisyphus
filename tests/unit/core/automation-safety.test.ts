@@ -41,6 +41,30 @@ it('空工作区尚无 AV 索引目录时允许严格写入检查', async () => 
     await expect(readAutomationStateHash(client)).resolves.toEqual(expect.any(String));
 });
 
+it('同一工作区的加密库解锁后，普通库仍核验并写入，加密库的写入被拒', async () => {
+    const { client, fetch, permissions } = fixture('3.9.0');
+    const encrypted = '20261021140000-ddddddd';
+    const secret = '20261021140000-eeeeeee';
+    const read = vi.mocked(client.requestRead);
+    const regular = read.getMockImplementation()!;
+    read.mockImplementation(async (endpoint, data) => {
+        if (endpoint === '/api/notebook/lsNotebooks') return { notebooks: [{ id: encrypted, encrypted: true, unlocked: true }] } as never;
+        if (endpoint === '/api/file/readDir' && (data as { path: string }).path !== '/data/storage/av') throw new Error('SiYuan API error: -3');
+        if (endpoint === '/api/query/sql' && (data as { stmt: string }).stmt.includes(secret)) {
+            return [{ id: secret, root_id: secret, box: encrypted, path: `/${secret}.sy` }] as never;
+        }
+        return regular(endpoint, data);
+    });
+    await expect(readAutomationStateHash(client, [source])).resolves.toEqual(expect.any(String));
+    const write = (id: string) => withAutomationWriteGuard(client, permissions(true), () =>
+        client.requestWrite('/api/attr/setBlockAttrs', { id, attrs: { 'custom-topic': '项目' } }));
+    await write(source);
+    const rejection = { code: 'permission_denied', detailCode: 'encrypted_automation_unverified' };
+    await expect(readAutomationStateHash(client, [secret])).rejects.toMatchObject(rejection);
+    await expect(write(secret)).rejects.toMatchObject(rejection);
+    expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it('来源普通块更新与原生文档复制受全局收集规则约束，拒绝只读目标', async () => {
     const { client, fetch, permissions } = fixture('3.8.8-dev1');
     await expect(withAutomationWriteGuard(client, permissions(false), () => client.requestWrite('/api/attr/setBlockAttrs', { id: source, attrs: { 'custom-topic': '项目' } })))
