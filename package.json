@@ -1,6 +1,6 @@
 {
   "name": "siyuan-plugins-mcp-sisyphus",
-  "version": "0.27.3",
+  "version": "0.27.4",
   "type": "module",
   "description": "Let AI control text knowledge in SiYuan and read local Zotero literature through 14 aggregated tools and 122 maintained actions.",
   "repository": "https://github.com/clark874/siyuan-plugins-mcp-sisyphus",
@@ -34,7 +34,7 @@
     "eval:retrieval": "node scripts/retrieval-eval/runner.cjs",
     "skills:generate": "node scripts/generate-skills.mjs",
     "skills:check": "node scripts/generate-skills.mjs --check",
-    "agent-kit:build": "npm run build:agent-doctor && node scripts/build-agent-kit.mjs",
+    "agent-kit:build": "npm run build:agent-doctor && npm run build:cli && npm pack ./cli --ignore-scripts --pack-destination agent-kit/bin && node scripts/build-agent-kit.mjs",
     "make-link": "node --no-warnings ./scripts/make_dev_link.js",
     "make-link-win": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/elevate.ps1 -scriptPath ./scripts/make_dev_link.js",
     "update-version": "node --no-warnings ./scripts/update_version.js",

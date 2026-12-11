@@ -16,6 +16,7 @@ import {
     createGlobalTimelineTagName,
     createTimelineTagName,
     extractTimelineDocumentId,
+    getDocumentTimelineTagNonce,
     isGlobalTimelineTag,
     isTimelineNodeRecordPayloadValid,
     parseTimelineNodeRecords,
@@ -156,14 +157,14 @@ async function writeDocumentNodes(client: SiYuanClient, documentId: string, node
     );
 }
 
-async function createAndLocateSnapshot(client: SiYuanClient, name: string, batch = false): Promise<TimelineSnapshot> {
-    // 批量创建的备注保留操作编号，避免将并发创建的同名恢复点当成本次结果。
-    const memo = batch ? `${name} [${randomUUID()}]` : name;
-    const before = await repoApi.getRepoSnapshots(client, 1);
-    const beforeIds = new Set((before.snapshots ?? []).map((snapshot) => snapshot.id));
+async function createAndLocateSnapshot(client: SiYuanClient, name: string, documentNonce?: string): Promise<TimelineSnapshot> {
+    // 文档恢复点按唯一备注回读，成功时不必枚举仓库历史。
+    const memo = documentNonce ? `${name} [${documentNonce}]` : name;
+    const before = documentNonce ? undefined : await repoApi.getRepoSnapshots(client, 1);
+    const beforeIds = new Set((before?.snapshots ?? []).map((snapshot) => snapshot.id));
     let transportError: WriteOutcomeUnknownError | undefined;
-    const result = await repoApi.createSnapshot(client, memo, batch ? 45_000 : undefined).catch(error => {
-        if (!batch || !(error instanceof WriteOutcomeUnknownError)) throw error;
+    const result = await repoApi.createSnapshot(client, memo, documentNonce ? 45_000 : undefined).catch(error => {
+        if (!documentNonce || !(error instanceof WriteOutcomeUnknownError)) throw error;
         transportError = error;
         return null;
     });
@@ -199,8 +200,11 @@ async function resolveTaggedNode(
     if (!global && (!documentId || documentId !== tagDocumentId)) {
         throw new Error(`Document timeline tag belongs to ${tagDocumentId}; pass that documentId explicitly.`);
     }
+    const nonce = global ? undefined : getDocumentTimelineTagNonce(tag);
+    const suffix = nonce ? ` [${nonce}]` : undefined;
+    const memo = suffix && snapshot.memo?.endsWith(suffix) ? snapshot.memo.slice(0, -suffix.length) : snapshot.memo;
     const node: TimelineNodeRecord = {
-        name: snapshot.memo || tag,
+        name: memo || tag,
         created: typeof snapshot.created === 'number' ? snapshot.created : Date.now(),
         snapshotId: snapshot.id,
         tag,
@@ -289,16 +293,16 @@ export async function createDocumentTimelineNodes(
     documentIds: string[],
 ): Promise<DocumentTimelineCreateResult> {
     const readAttrs = () => client.requestRead<Record<string, Record<string, string>>>('/api/attr/batchGetBlockAttrs', { ids: documentIds }, { timeoutMs: 15_000 });
-    const [attrs, tagged] = await Promise.all([readAttrs(), repoApi.getRepoTagSnapshots(client)]);
+    const attrs = await readAttrs();
     for (const id of documentIds) {
         if (!attrs?.[id]) throw new Error(`无法核对文档 ${id} 的时间线属性。`);
         requireValidNodeIndex(attrs[id][TIMELINE_NODE_ATTR_KEY]);
     }
-    const existingTags = (tagged.snapshots ?? []).map(item => item.tag).filter((tag): tag is string => Boolean(tag));
-    const snapshot = await createAndLocateSnapshot(client, name, documentIds.length > 1);
+    const nonce = randomUUID();
+    const snapshot = await createAndLocateSnapshot(client, name, nonce);
     const created = Date.now();
     const candidates = documentIds.map(documentId => {
-        const tag = createTimelineTagName(name, documentId, existingTags);
+        const tag = `${createTimelineTagName(name, documentId)}--${nonce}`;
         const node: TimelineNodeRecord = { name, created, snapshotId: snapshot.id, tag, scope: 'document' };
         return { documentId, node };
     });

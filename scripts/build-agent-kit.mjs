@@ -11,6 +11,7 @@ const output = path.join(root, 'siyuan-agent-kit.zip');
 const fixedDate = new Date('2026-08-12T00:00:00.000Z');
 
 const packageManifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+const cliManifest = JSON.parse(await readFile(path.join(root, 'cli/package.json'), 'utf8'));
 const delivery = JSON.parse(await readFile(path.join(source, 'delivery.json'), 'utf8'));
 const kimiManifest = JSON.parse(await readFile(path.join(source, 'kimi.plugin.json'), 'utf8'));
 const codexManifestPath = path.join(root, 'agent-plugin/siyuan-sisyphus/.codex-plugin/plugin.json');
@@ -64,6 +65,7 @@ if (!files.some((file) => file.relative === 'START-HERE.md')
     || !files.some((file) => file.relative === 'delivery.json')
     || !files.some((file) => file.relative === 'scripts/install-agent-kit.mjs')
     || !files.some((file) => file.relative === 'bin/check-sisyphus.cjs')
+    || !files.some((file) => file.relative === `bin/${cliManifest.name}-${cliManifest.version}.tgz`)
     || !files.some((file) => file.relative === 'scripts/capture-agent-session.cjs')) {
     throw new Error('agent-kit 缺少便携安装入口、机器契约或安装器。');
 }

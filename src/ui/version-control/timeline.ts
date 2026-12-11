@@ -182,6 +182,11 @@ export async function migrateLegacyTimelineSnapshotToGlobal(
  * 因此分隔符不能用冒号；使用 `_`（合法文件名字符），docId 为思源固定 22 位 ID（\d{14}-[0-9a-z]{7}）。
  */
 const TIMELINE_TAG_DOCUMENT_PATTERN = /^_(\d{14}-[0-9a-z]{7})_(.*)$/;
+const TIMELINE_TAG_NONCE_PATTERN = /--([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u;
+
+export function getDocumentTimelineTagNonce(tag: string): string | undefined {
+    return TIMELINE_TAG_NONCE_PATTERN.exec(tag)?.[1];
+}
 
 /**
  * 从时间线 tag 中提取文档 ID。
@@ -205,7 +210,7 @@ export function extractTimelineTagLabel(tag: string): string {
     const rest = tag.slice(TIMELINE_TAG_PREFIX.length);
     if (!rest.startsWith('_')) return rest;
     const match = rest.match(TIMELINE_TAG_DOCUMENT_PATTERN);
-    return match ? match[2] : rest;
+    return match ? match[2].replace(TIMELINE_TAG_NONCE_PATTERN, '') : rest;
 }
 
 export function parseTimelineNodeRecords(raw: unknown): TimelineNodeRecord[] {

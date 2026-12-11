@@ -89,3 +89,34 @@ it('中断后显示目录待办，只有资料位置与目录均回读后才能�
         status: 'ready', coveredCount: 1, archivedVoidedOperationCount: 1,
     });
 });
+
+it('关账核验超过内核默认返回上限的事件引用，并拒绝真正缺失的目标', async () => {
+    const event = '20261121131600-aaac128';
+    const targets = Array.from({ length: 65 }, (_, index) => `20261121131600-${String(index).padStart(7, '0')}`);
+    const source = { key: '附件', revision: '核定版本', disposition: 'compiled' };
+    const closed = { version: 1, projectId: 'audit', covered: [source] };
+    const previous = { ...closed, covered: [], pending: { batchId: 'batch', workstream: '主线', phase: 'projection',
+        sources: [source], atomIds: targets, relationIds: [], eventBlockId: event, nextStep: '关账' } };
+    const stored = { [KNOWLEDGE_UPDATE_ATTR]: JSON.stringify(previous) };
+    const eventAttrs = {
+        'custom-provenance-kind': 'event', 'custom-provenance-schema': '1',
+        'custom-progress-kind': 'knowledge', 'custom-progress-schema': '1',
+        'custom-provenance-project-id': 'audit', 'custom-provenance-event-id': 'batch',
+        'custom-progress-workstream': '主线', 'custom-provenance-target-atom-ids': JSON.stringify(targets),
+    };
+    let indexed = targets;
+    vi.mocked(verifyProjectKnowledgeCatalogBindings).mockResolvedValue(undefined);
+    const client = createMockClient({ request: vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+        if (endpoint === '/api/attr/getBlockAttrs') return data?.id === event ? eventAttrs : stored;
+        if (endpoint !== '/api/query/sql') throw new Error(endpoint);
+        const stmt = String(data?.stmt);
+        if (!stmt.includes('refs')) return [{ id: event, box: notebook }];
+        const limit = Number(stmt.match(/LIMIT (\d+)$/)?.[1] ?? 64);
+        return indexed.slice(0, limit).map(def_block_id => ({ block_id: event, def_block_id }));
+    }) });
+    const close = () => validateKnowledgeUpdateMutation(client, createMockPermissionManager(), hub,
+        { [KNOWLEDGE_UPDATE_ATTR]: JSON.stringify(closed) }, stored);
+    await expect(close()).resolves.toBe('audit');
+    indexed = targets.slice(0, -1);
+    await expect(close()).rejects.toThrow('知识事件反查引用尚未完整');
+});

@@ -7,6 +7,7 @@ import { readProjectSourceState } from './project-sources';
 import { ensurePermissionForDocumentId } from '../tools/internal/context';
 import { resolveFsScopePath } from '../tools/internal/helpers/fs-path';
 import { validateKnowledgeRelationMutation } from './knowledge-relations';
+import { readProvenanceEventReferences } from './provenance';
 
 export const KNOWLEDGE_UPDATE_ATTR = 'custom-knowledge-update-ledger';
 export const KNOWLEDGE_PROTOCOL = {
@@ -346,9 +347,8 @@ export async function validateKnowledgeUpdateMutation(
             || !Array.isArray(recorded) || recorded.length !== targets.length || targets.some(target => !recorded.includes(target))) {
             throw new Error('知识事件与批次、工作线或对象清单不一致。');
         }
-        const refs = await querySQL(client, `SELECT DISTINCT def_block_id FROM refs WHERE block_id='${eventId}'`) as { def_block_id: string }[];
-        const linked = new Set(refs.map(row => row.def_block_id));
-        if (targets.some(target => !linked.has(target))) throw new Error('知识事件反查引用尚未完整，保留批次待续接。');
+        const linked = (await readProvenanceEventReferences(client, new Map([[eventId, targets]]))).get(eventId);
+        if (targets.some(target => !linked?.has(target))) throw new Error('知识事件反查引用尚未完整，保留批次待续接。');
     }
     const sourceRows = pending.sources.flatMap(source => {
         if (source.disposition === 'excluded') return [];

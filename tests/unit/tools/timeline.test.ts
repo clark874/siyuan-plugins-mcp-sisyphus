@@ -116,7 +116,7 @@ describe('timeline 工具', () => {
                 return ids.filter(id => String(data?.stmt).includes(id))
                     .map(id => ({ id, root_id: id, box: 'nb-1', path: `/${id}.sy`, type: 'd' }));
             }
-            if (endpoint === '/api/repo/getRepoTagSnapshots' || endpoint === '/api/repo/getRepoSnapshots') return { snapshots: [] };
+            if (endpoint === '/api/repo/getRepoTagSnapshots' || endpoint === '/api/repo/getRepoSnapshots') throw new Error('Request timeout after 15000ms');
             if (endpoint === '/api/repo/createSnapshot') return { id: snapshotId, created: true };
             if (endpoint === '/api/repo/tagSnapshot') return null;
             if (endpoint === '/api/attr/batchGetBlockAttrs') return attrs;
@@ -146,7 +146,7 @@ describe('timeline 工具', () => {
         expect(JSON.parse(attrs[OTHER_DOC_ID][attrKey])[0].snapshotId).toBe(snapshotId);
         expect(parseResult(await coordinator.run(submit))).toMatchObject({ replayed: true, nodes: result.nodes, writeExecuted: false });
         expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toHaveLength(1);
-        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/getRepoTagSnapshots')).toHaveLength(1);
+        expect(request.mock.calls.some(([endpoint]) => endpoint === '/api/repo/getRepoTagSnapshots' || endpoint === '/api/repo/getRepoSnapshots')).toBe(false);
     });
 
     it('任一批量目标不可写时拒绝预检，不签发编号和建立快照', async () => {
