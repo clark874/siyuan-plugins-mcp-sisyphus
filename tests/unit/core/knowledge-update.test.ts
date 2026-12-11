@@ -8,6 +8,7 @@ const hub = '20261121131600-aaac123';
 const target = '20261121131600-aaac124';
 const notebook = '20261121131600-aaac125';
 const reuse = '20261121131600-aaac126';
+const wrong = '20261121131600-aaac127';
 vi.mock('@/core/project-sources', () => ({
     readProjectSourceState: async () => ({ record: { hubBlockId: '20261121131600-aaac123' } }),
 }));
@@ -31,17 +32,19 @@ it('中断后显示目录待办，只有资料位置与目录均回读后才能�
     const docAttrs = { 'custom-source-project-id': ledger.projectId, 'custom-source-role': 'source-document', 'custom-source-revision': source.revision };
     const encode = (value: unknown) => ({ [KNOWLEDGE_UPDATE_ATTR]: JSON.stringify(value) });
     let saved: Record<string, string> = {};
+    const wrongAttrs: Record<string, string> = { 'custom-source-role': 'source-document' };
     const client = createMockClient({ request: vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
         switch (endpoint) {
-            case '/api/attr/getBlockAttrs': return data?.id === target ? docAttrs : data?.id === reuse
+            case '/api/attr/getBlockAttrs': return data?.id === wrong ? wrongAttrs : data?.id === target ? docAttrs : data?.id === reuse
                 ? { 'custom-knowledge-project-id': 'audit', 'custom-atom-type': 'evidence', 'custom-source-revision': source.revision }
                 : saved;
-            case '/api/query/sql': return [{ id: String(data?.stmt).includes(reuse) ? reuse : target,
+            case '/api/query/sql': return [{ id: String(data?.stmt).includes(reuse) ? reuse
+                : String(data?.stmt).includes("hpath = '/范围'") ? wrong : target,
                 root_id: target, box: notebook, path: '/' + target + '.sy' }];
             case '/api/notebook/lsNotebooks': return { notebooks: [{ id: notebook, name: '资料' }] };
-            case '/api/filetree/getIDsByHPath': return [target];
-            case '/api/filetree/getPathByID': return { notebook, path: '/' + target + '.sy' };
-            case '/api/filetree/getHPathByID': return '/正文';
+            case '/api/filetree/getIDsByHPath': return [data?.path === '/范围' ? wrong : target];
+            case '/api/filetree/getPathByID': return { notebook, path: '/' + data?.id + '.sy' };
+            case '/api/filetree/getHPathByID': return data?.id === wrong ? '/范围' : '/正文';
             default: throw new Error(endpoint);
         }
     }) });
@@ -71,6 +74,18 @@ it('中断后显示目录待办，只有资料位置与目录均回读后才能�
     expect(await readKnowledgeUpdateLedger(client, hub, 'audit')).toMatchObject({ pendingOperations: [{ key: '目录', kind: 'catalog' }] });
     catalog.mockResolvedValue(undefined);
     await apply(current);
-    await apply({ version: 1, projectId: 'audit', covered: [source] });
-    expect(await readKnowledgeUpdateLedger(client, hub, 'audit')).toMatchObject({ status: 'ready', coveredCount: 1 });
+    const invalid = { key: '范围', kind: 'document', state: 'pending', sourceKey: source.key, path: '/资料/范围' };
+    current.pending.operations.push(invalid);
+    await apply(current);
+    const voided = { ...invalid, state: 'voided', voidReason: '范围页误挂到已核验的正文来源。' };
+    current.pending.operations[2] = voided;
+    await expect(apply(current)).rejects.toThrow('待核路径已有资料文档属性');
+    delete wrongAttrs['custom-source-role'];
+    await apply(current);
+    const finished = { version: 1, projectId: 'audit', covered: [source] };
+    await expect(apply(finished)).rejects.toThrow('作废操作原样追加');
+    await apply({ ...finished, voidedOperations: [{ batchId: 'batch', operation: voided }] });
+    expect(await readKnowledgeUpdateLedger(client, hub, 'audit')).toMatchObject({
+        status: 'ready', coveredCount: 1, archivedVoidedOperationCount: 1,
+    });
 });

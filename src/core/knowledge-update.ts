@@ -34,12 +34,15 @@ const OperationBase = z.object({
     targetId: BlockId.optional(),
 });
 const SourceKey = SourceVersion.shape.key;
+const DocumentOperation = OperationBase.extend({
+    kind: z.literal('document'),
+    state: z.enum(['pending', 'verified', 'voided']),
+    sourceKey: SourceKey,
+    path: z.string().startsWith('/').max(1000),
+    voidReason: z.string().trim().min(1).max(500).optional(),
+}).strict();
 const Operation = z.discriminatedUnion('kind', [
-    OperationBase.extend({
-        kind: z.literal('document'),
-        sourceKey: SourceKey,
-        path: z.string().startsWith('/').max(1000),
-    }).strict(),
+    DocumentOperation,
     OperationBase.extend({ kind: z.literal('catalog'), sourceKey: SourceKey }).strict(),
     OperationBase.extend({
         kind: z.literal('relation'),
@@ -48,11 +51,19 @@ const Operation = z.discriminatedUnion('kind', [
         relationKind: z.string().trim().min(1).max(64),
     }).strict(),
 ]);
+const VoidedDocument = DocumentOperation.omit({ targetId: true }).extend({
+    state: z.literal('voided'),
+    voidReason: z.string().trim().min(1).max(500),
+});
 
 const LedgerSchema = z.object({
     version: z.literal(1),
     projectId: z.string().trim().min(1).max(256),
     covered: z.array(PendingSource.refine(source => source.disposition !== 'pending', '已覆盖来源必须有处理结果。')),
+    voidedOperations: z.array(z.object({
+        batchId: z.string().trim().min(1).max(128),
+        operation: VoidedDocument,
+    }).strict()).optional(),
     pending: z.object({
         batchId: z.string().trim().min(1).max(128),
         workstream: z.string().trim().min(1).max(128),
@@ -78,9 +89,11 @@ const LedgerSchema = z.object({
     const sourceKeys = new Set(ledger.pending?.sources.map(source => source.key));
     if (new Set(operations.map(operation => operation.key)).size !== operations.length
         || operations.some(operation => operation.state === 'verified' && !operation.targetId
+            || operation.kind === 'document' && (operation.state === 'voided'
+                ? !operation.voidReason || Boolean(operation.targetId) : operation.voidReason !== undefined)
             || 'sourceKey' in operation && !sourceKeys.has(operation.sourceKey)
             || operation.kind === 'relation' && operation.fromId === operation.toId)) {
-        ctx.addIssue({ code: 'custom', message: '待办键必须唯一，资料来源和关系端点须有效，已回读操作须有目标标识。' });
+        ctx.addIssue({ code: 'custom', message: '待办键、来源和关系端点须有效。已核验操作须有目标，作废文档操作须有理由且无目标。' });
     }
 });
 
@@ -111,6 +124,12 @@ export async function readKnowledgeUpdateLedger(client: SiYuanClient, hubBlockId
             status: ledger.pending ? 'pending' as const : 'ready' as const,
             hubBlockId,
             coveredCount: ledger.covered.length,
+            ...((ledger.voidedOperations?.length || ledger.pending?.operations?.some(operation => operation.state === 'voided'))
+                ? {
+                    archivedVoidedOperationCount: ledger.voidedOperations?.length ?? 0,
+                    voidedOperations: ledger.pending?.operations?.flatMap(item => item.state === 'voided'
+                        ? [{ key: item.key, kind: item.kind, voidReason: item.voidReason }] : []) ?? [],
+                } : {}),
             ...(ledger.pending ? {
                 batchId: ledger.pending.batchId,
                 phase: ledger.pending.phase,
@@ -125,7 +144,9 @@ export async function readKnowledgeUpdateLedger(client: SiYuanClient, hubBlockId
     }
 }
 
-function operationDefinition({ state: _state, targetId: _id, ...definition }: PendingOperation) {
+function operationDefinition(operation: PendingOperation) {
+    const { state: _state, targetId: _id, ...definition } = operation;
+    if ('voidReason' in definition) delete definition.voidReason;
     return JSON.stringify(definition);
 }
 
@@ -139,7 +160,8 @@ function operationsToVerify(previous: Pending | undefined, next: Pending): Pendi
             || old.targetId && item.targetId !== old.targetId
             || old.state === 'verified' && 'sourceKey' in old
                 && next.sources.find(source => source.key === old.sourceKey)?.sourceBlockId !== old.targetId
-            || old.state === 'verified' && item.state !== 'verified') {
+            || old.state === 'verified' && item.state !== 'verified'
+            || old.state === 'voided' && (item.state !== 'voided' || item.voidReason !== old.voidReason)) {
             throw new Error('续接时须保留待办定义、既有目标和回读状态。');
         }
     }
@@ -147,6 +169,29 @@ function operationsToVerify(previous: Pending | undefined, next: Pending): Pendi
         throw new Error('先记录待核操作，再提交并回读目标。');
     }
     return operations.filter(operation => operation.state === 'verified' && before.get(operation.key)?.state !== 'verified');
+}
+
+async function verifyNewVoids(client: SiYuanClient, permMgr: PermissionManager, projectId: string,
+    previous: Pending, next: Pending, covered: KnowledgeUpdateLedger['covered']) {
+    for (const item of next.operations ?? []) {
+        if (item.kind !== 'document' || item.state !== 'voided') continue;
+        const prior = previous.operations?.find(operation => operation.key === item.key);
+        if (prior?.state !== 'pending') continue;
+        const sourceId = next.sources.find(source => source.key === item.sourceKey)?.sourceBlockId;
+        const correct = previous.operations?.find(operation => operation.kind === 'document'
+            && operation.state === 'verified' && operation.sourceKey === item.sourceKey && operation.targetId === sourceId);
+        if (!correct || prior.targetId) throw new Error('只能作废无目标的误登记文档操作，同一来源须已有通过核验的正文操作。');
+        await verifyOperations(client, permMgr, projectId, next, [correct]);
+        const located = await resolveFsScopePath(client, permMgr, item.path, 'read');
+        if (located.type !== 'document' || !permMgr.canRead(located.notebook) || located.id === sourceId
+            || [...covered, ...previous.sources, ...next.sources].some(source => source.sourceBlockId === located.id || source.key === located.id)) {
+            throw new Error('待核路径须实际指向未登记为来源的另一份文档。');
+        }
+        const attrs = await getBlockAttrs(client, located.id);
+        if (['source-document', 'source-entry'].includes(attrs['custom-source-role'])) {
+            throw new Error('待核路径已有资料文档属性，请核对真实写入和来源登记后再处理。');
+        }
+    }
 }
 
 async function verifyOperations(client: SiYuanClient, permMgr: PermissionManager, projectId: string,
@@ -234,6 +279,12 @@ export async function validateKnowledgeUpdateMutation(
         throw new Error('不能清空既有知识覆盖记录。');
     }
     const closing = pending && !next.pending;
+    const archived = prior?.voidedOperations ?? [];
+    const closedVoids = closing ? pending.operations?.flatMap(operation => operation.state === 'voided'
+        ? [{ batchId: pending.batchId, operation: VoidedDocument.parse(operation) }] : []) ?? [] : [];
+    if (JSON.stringify(next.voidedOperations ?? []) !== JSON.stringify([...archived, ...closedVoids])) {
+        throw new Error('关账须把本批作废操作原样追加到 voidedOperations，并保留此前作废记录。');
+    }
     if (!closing) {
         if (next.covered.some(source => priorCovered.get(source.key) !== nextCovered.get(source.key))) {
             throw new Error('完成批次回读后才能更新来源覆盖版本。');
@@ -241,16 +292,18 @@ export async function validateKnowledgeUpdateMutation(
         if (next.pending) {
             const toVerify = operationsToVerify(pending, next.pending);
             if (toVerify.length) await verifyOperations(client, permMgr, next.projectId, next.pending, toVerify);
+            if (pending) await verifyNewVoids(client, permMgr, next.projectId, pending, next.pending, prior?.covered ?? []);
         }
         return;
     }
     if (pending.phase !== 'projection' || pending.sources.some(source => source.disposition === 'pending')) {
         throw new Error('知识批次仍有未验收的来源或步骤。');
     }
-    if (pending.operations?.some(operation => operation.state !== 'verified')) {
+    if (pending.operations?.some(operation => operation.state === 'pending')) {
         throw new Error('仍有待核文档、目录或关系操作，保留批次待续接。');
     }
-    if (pending.operations?.length) await verifyOperations(client, permMgr, next.projectId, pending, pending.operations);
+    if (pending.operations?.length) await verifyOperations(client, permMgr, next.projectId, pending,
+        pending.operations.filter(operation => operation.state === 'verified'));
     const finished = new Map(pending.sources.map(source => [source.key, JSON.stringify(source)]));
     if (pending.sources.some(source => nextCovered.get(source.key) !== finished.get(source.key))
         || next.covered.some(source => priorCovered.get(source.key) !== nextCovered.get(source.key) && finished.get(source.key) !== nextCovered.get(source.key))) {
