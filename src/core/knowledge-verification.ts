@@ -2,7 +2,8 @@ import type { SiYuanClient } from '../api/client';
 import type { PermissionManager } from './permissions';
 
 const DERIVATION_MODES = ['verbatim', 'excerpted', 'paraphrased', 'synthesized'];
-const VERIFICATION_AXES = ['numeric', 'symbolic', 'prior_art', 'source_quote'];
+export const VERIFICATION_AXES = ['numeric', 'symbolic', 'prior_art', 'source_quote', 'program_rerun',
+    'counterexample_search', 'proof_review', 'independent_replication', 'peer_review'];
 const PRIORITY_CLAIM = /首次|首创|全球第一|普遍定律|从未被研究|彻底解决|first[- ]ever|never been studied/iu;
 const SYMBOL = '(?:\\\\[A-Za-z]+|[A-Za-z])(?:_\\{(?:[A-Za-z0-9]+|\\\\[A-Za-z]+(?:\\{[A-Za-z0-9-]+\\})?)\\}|_[A-Za-z0-9])';
 const DEFINITION = new RegExp('(' + SYMBOL + ')\\s*(?:\\\\equiv\\b|:=)\\s*([^=$;；。]+)', 'gu');
@@ -50,7 +51,7 @@ export function validateKnowledgeVerificationDescriptor(attrs: Record<string, st
     if (mode && !DERIVATION_MODES.includes(mode)) throw new Error('custom-derivation-mode 须为 verbatim、excerpted、paraphrased 或 synthesized。');
     if (attrs['custom-verification-axes'] && (!axes.length || new Set(axes).size !== axes.length
         || axes.some(axis => !VERIFICATION_AXES.includes(axis)))) {
-        throw new Error('custom-verification-axes 须用分号连接不同的核验轴：numeric、symbolic、prior_art、source_quote。');
+        throw new Error(`custom-verification-axes 须用分号连接不同的核验轴：${VERIFICATION_AXES.join('、')}。`);
     }
     if (attrs['custom-symbol-glossary'] && !['true', 'false'].includes(attrs['custom-symbol-glossary'])) {
         throw new Error('custom-symbol-glossary 须为 true 或 false。');

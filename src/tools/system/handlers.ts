@@ -2,6 +2,8 @@ import * as notebookApi from '../../api/notebook';
 import * as packagesApi from '../../api/packages';
 import * as systemApi from '../../api/system';
 import path from 'node:path';
+import { WriteSafetyLedger } from '../../core/write-safety-ledger';
+import { querySQL } from '../../api/search';
 import type { SiYuanClient } from '../../api/client';
 import { REQUIRED_PLUGIN_MANIFEST_PATH } from '../../cli/plugin-check';
 import { buildChangelogResponse, getBundledPluginVersion } from '../../core/changelog';
@@ -28,6 +30,7 @@ import {
     SystemChangelogSchema,
     SystemGetCurrentTimeSchema,
     SystemGetVersionSchema,
+    SystemGetWriteReceiptSchema,
     SystemValidateSourceAuditSchema,
 } from '../../core/types';
 import { validateSourceAuditBundle } from '../../shared/source-audit-contract';
@@ -336,9 +339,44 @@ const handleBootstrap: ToolActionHandler = async ({ client, permMgr, rawArgs }) 
     });
 };
 
+const handleGetWriteReceipt: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
+    const { requestId } = SystemGetWriteReceiptSchema.parse(rawArgs);
+    const entry = await new WriteSafetyLedger(client).lookup(requestId);
+    if (!entry) return createJsonResult({ requestId, found: false, transactionState: 'unknown', retriable: false,
+        hint: '账本没有可用记录，不能据此判定未写入。请先核对目标，不要重复提交。' });
+
+    // 账本还包含路径、参数哈希、错误和原回执。仅读取授权范围内的块标识，永不透传原始条目。
+    const ids = entry.targetIds.filter(id => /^\d{14}-[a-z0-9]{7}$/u.test(id));
+    await permMgr.reload();
+    const rows = ids.length ? await querySQL(client, `SELECT id, box FROM blocks WHERE id IN ('${ids.join("','")}')`) : [];
+    const visible = new Set((rows as { id: string; box: string }[]).filter(row => row.box && permMgr.canRead(row.box)).map(row => row.id));
+    const targetIds = ids.filter(id => visible.has(id));
+    const state = entry.state === 'committed' ? entry.result?.transactionState ?? 'committed'
+        : entry.state === 'failed_before_execute' ? 'rejected' : entry.state === 'executing' ? 'executing' : 'unknown';
+    const progress = entry.progress;
+    const completeScope = targetIds.length === entry.targetIds.length;
+    const compile = entry.tool === 'project' && entry.action === 'compile_milestone' ? entry.result : undefined;
+    const stages = Array.isArray(compile?.stages)
+        ? compile.stages.map(({ stage, status, requestId }) => ({ stage, status, requestId })) : undefined;
+    const resumable = compile?.resumable === true || Boolean(progress && completeScope && state !== 'committed' && state !== 'rejected');
+    return createJsonResult({
+        requestId, found: true, operation: `${entry.tool}.${entry.action}`, transactionState: state,
+        targetIds, targetsRedacted: !completeScope, updatedAt: entry.updatedAt,
+        lastConfirmedStage: progress?.lastConfirmedStage ?? compile?.lastConfirmedStage ?? entry.state,
+        ...(stages && { stages }),
+        ...(progress && completeScope && {
+            snapshotId: progress.snapshotId, taggedIds: progress.taggedIds, verifiedIds: progress.verifiedIds,
+            pendingIds: targetIds.filter(id => !progress.verifiedIds.includes(id)),
+        }),
+        retriable: false, resumable,
+        ...(resumable && !compile && { hint: '先等待执行结束。若已中断，仅以原参数和原 requestId 续接，绝不重建快照。' }),
+    });
+};
+
 export const SYSTEM_ACTION_HANDLERS: Record<SystemAction, ToolActionHandler> = {
     changelog: handleChangelog,
     get_version: handleGetVersion,
+    get_write_receipt: handleGetWriteReceipt,
     get_current_time: handleGetCurrentTime,
     bootstrap: handleBootstrap,
     audit_environment: handleAuditEnvironment,

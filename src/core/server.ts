@@ -432,6 +432,9 @@ export async function createSiYuanServer(options: CreateSiYuanServerOptions = {}
                         args ?? {},
                     );
                 }
+                if (category === 'project' && action === 'compile_milestone' && actionEnabled && config.writeSafety.strictMode) {
+                    return writeSafetyCoordinator.compile(client, permMgr, args ?? {}, config);
+                }
                 return writeSafetyCoordinator.run({
                     client,
                     permMgr,

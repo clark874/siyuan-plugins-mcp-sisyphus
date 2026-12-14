@@ -11,7 +11,7 @@
 1. **MCP Server 插件**：作为 SiYuan 插件运行，对外暴露 MCP（Model Context Protocol）服务。AI 客户端（Claude Desktop、Cursor、Cherry Studio 等）通过 HTTP 或 stdio 连接。
 2. **独立 CLI `siyuan-sisyphus`**：发布到 npm 的包名 `siyuan-sisyphus`，安装后提供 `siyuan-sisyphus` / `siyuan` 命令。直接通过思源 HTTP API 执行单次操作后退出，无需 MCP 客户端。
 
-两种接口共享同一套底层能力（14 个聚合工具、122 个注册 action，不含各工具的 `help` 与动态 `extension` action；`extension` 另桥接经过固定白名单筛选的官方原生 MCP 工具）。
+两种接口共享同一套底层能力（14 个聚合工具、126 个注册 action，不含各工具的 `help` 与动态 `extension` action；`extension` 另桥接经过固定白名单筛选的官方原生 MCP 工具）。
 
 ### LLM Wiki 分支产品边界
 
@@ -250,22 +250,22 @@ pnpm update-version     # 同步版本号到 plugin.json 与 cli/package.json
 
 ### 聚合工具模型（Aggregated Tools）
 
-当前维护能力被收敛为 **14 个聚合工具、122 个 action**（`TOOL_CATEGORIES`，权威清单定义于 `src/core/config.ts` 的 `*_ACTIONS` 常量），每个工具通过 `action` 字段路由到具体 operation：
+当前维护能力被收敛为 **14 个聚合工具、126 个 action**（`TOOL_CATEGORIES`，权威清单定义于 `src/core/config.ts` 的 `*_ACTIONS` 常量），每个工具通过 `action` 字段路由到具体 operation：
 
 ```
-fs          → 9  actions（ls, tree, read, write, replace, rm, mv, reorder, search）
+fs          → 11 actions（ls, tree, read, write, write_atoms, link_knowledge, replace, rm, mv, reorder, search）
 notebook    → 4  actions（list, get_conf, get_permissions, get_child_docs）
 document    → 15 actions（create, lookup, rename, move, reorder, get_child_blocks, get_child_docs, set_attr, list_tree, search_docs, get_doc, get_outline, get_insertion_points, duplicate, export_markdown）
-block       → 16 actions（insert, prepend, append, update, replace, move, get_kramdown, batch_kramdown, get_children, transfer_references, set_attrs, get_attrs, info, breadcrumb, dom, docs_info）
-av          → 13 actions（get, render, get_attribute_view_keys, add_rows, set_cells, ...）
+block       → 17 actions（insert, prepend, append, update, replace, patch_table, move, get_kramdown, batch_kramdown, get_children, transfer_references, set_attrs, get_attrs, info, breadcrumb, dom, docs_info）
+av          → 20 actions（get, render, view_get, view_configure, get_attribute_view_keys, get_attribute_view_filter_sort, search, rename, add_rows, remove_rows, add_column, remove_column, set_cells, duplicate, get_primary_key_values, get_automations, set_automations, preview_collection, collect_blocks, preview_template）
 file        → 6  actions（register_project_source, identify_project, scan_project_manifest, resolve_project_source, read_project_source, list_project_sources）
-project     → 2  actions（snapshot, sync_mindmap）
-search      → 12 actions（fulltext, semantic, knowledge, check_anchor, query_sql, get_backlinks, search_refs, find_replace, list_invalid_refs, criteria_list, criteria_save, criteria_remove）
-literature  → 8  actions（status, list_collections, list_collection_items, search_papers, get_paper, get_citations, locate_quote, get_annotations）
+project     → 6  actions（snapshot, audit_integrity, compile_milestone, sync_mindmap, advance_projection, archive_progress）
+search      → 16 actions（fulltext, semantic, knowledge, impact, list_atoms, lint, check_anchor, query_sql, sql_schema, get_backlinks, search_refs, find_replace, list_invalid_refs, criteria_list, criteria_save, criteria_remove）
+literature  → 9  actions（find_evidence, status, list_collections, list_collection_items, search_papers, get_paper, get_citations, locate_quote, get_annotations）
 provenance  → 7  actions（register_session, record_event, discover_session, list_project_sessions, list_atom_events, resolve_session_link, validate_session）
 tag         → 3  actions（list, rename, remove）
 timeline    → 4  actions（list_nodes, create_node, compare_node, compare_recent）
-system      → 6  actions（changelog, get_version, get_current_time, bootstrap, audit_environment, validate_source_audit）
+system      → 7  actions（changelog, get_write_receipt, get_version, get_current_time, bootstrap, audit_environment, validate_source_audit）
 extension   → 1 个聚合入口；只转发 search.semantic、ref.backlinks/forwardlinks、outline.get、web_fetch、web_search
 ```
 

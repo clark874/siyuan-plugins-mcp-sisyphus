@@ -2,7 +2,21 @@
 
 `project` 提供有界的项目记忆读取，以及受严格预检保护的进度和导图更新。
 
+## 阶段归档与一致性审计
+
+先用 `audit_integrity` 和 `projectId` 查重。默认比对已登记清单中的核心文件，`sourcePaths` 可指定清单相对路径。检查资料身份、目录绑定、原子来源、关系端点、中枢直接引用和事件投影。分别看 `coverage`、`confirmedIssues`、`unverified` 和 `repairPlan`。未找到直接引用的成果可能经其他页面可达。审计不会改动笔记或自动补边。
+
+用 `compile_milestone` 将一批成果归档到已登记的项目。必填 `projectId`、稳定批次名 `milestone`、既有知识页路径 `path` 和 `atoms`。原子沿用 `fs.write_atoms` 的条目格式。
+
+- `sources` 在中枢下新建资料，需唯一可写的知识目录。每篇传入 `title`、`markdown`、`sourcePath`，按需附 SHA-256 和目录单元格 `cells`。登记来源请使用绝对路径。
+- `relations` 使用 `fromId`、`toId`、`kind` 和 `evidence`。例如 `$lemma` 指向本批 `itemKey=lemma`，外部端点用可读块 ID。先用 `search.knowledge(intent="relation_matrix")` 核对方向。
+- `entryUpdates` 按块 ID、`expectedType` 和 `data` 更新已有段落、标题或表格。提供 `progress` 时使用已登记会话和固定事件时间，`workstreams` 指定推进的状态块。默认只推进游标，`projections` 可按工作线提供正文字段。
+
+先传 `validateOnly=true`，仅在 `preflightState=ready` 时移除该参数并合入 `credentials`。服务先确认恢复点，再逐步提交。实际目录行、引用与事件须在产生后回读。中断后用 `system.get_write_receipt(requestId)` 查询，执行中先等待，已中断且 `resumable=true` 时按原编号及原参数续接。未确认恢复点前停止后续写入。已完成阶段保留，不提供跨文档原子回滚。
+
 ## `snapshot`
+
+默认摘要按 `pagination.knowledgeProducts.nextOffset` 传入 `productOffset` 续读。核对 `complete` 和 `totalExact` 后再报告完整数量。
 
 写后核对状态、事件头或绑定用 `view="compact"`。它返回 `current`、`projectHead`、`workstreamHeads` 和有界投影诊断，按 `omissions` 查看省略数量及范围。完整诊断、会话和知识产物仍用 `summary` 或 `full`，完整状态字段与产物入口用 `working_set`。
 

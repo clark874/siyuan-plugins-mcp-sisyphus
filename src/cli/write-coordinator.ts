@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 
 import type { ToolResult } from '../tools/internal/shared';
 import type { CliWriteCoordinatorSettings } from './runtime';
+import { receiptQuery } from '../core/write-safety-ledger';
 import { isGatewayTimeout } from './mcp-probe';
 
 export async function callCliWriteCoordinator(
@@ -9,10 +10,11 @@ export async function callCliWriteCoordinator(
     name: string,
     args: Record<string, unknown>,
 ): Promise<ToolResult> {
+    const requestId = typeof args.requestId === 'string' ? args.requestId : undefined;
     if (!settings) {
         return failure(
             'write_coordinator_unavailable',
-            'Strict safe writes require the plugin-hosted MCP HTTP server. Enable it in plugin settings and retry.',
+            '严格写入需要运行中的插件网关。请先检查本机网关设置。', false, requestId,
         );
     }
 
@@ -30,7 +32,9 @@ export async function callCliWriteCoordinator(
     try {
         await client.connect(transport);
         dispatched = true;
-        const result = await client.callTool({ name, arguments: args });
+        const longWrite = (name === 'timeline' && args.action === 'create_node')
+            || (name === 'project' && args.action === 'compile_milestone');
+        const result = await client.callTool({ name, arguments: args }, longWrite ? { timeout: 120_000 } : undefined);
         const content = result.content
             .filter((item): item is Extract<typeof item, { type: 'text' }> => item.type === 'text')
             .map((item) => ({ type: 'text' as const, text: item.text }));
@@ -48,23 +52,25 @@ export async function callCliWriteCoordinator(
         if (dispatched && args.validateOnly !== true) {
             return failure('outcome_unknown', timedOut
                 ? '提交写入后等待响应超时。先按 requestId 核对目标与回执，再判断是否需要续接。'
-                : '提交写入后未取得结果。先按 requestId 核对目标与回执。', true);
+                : '提交写入后未取得结果。先按 requestId 核对目标与回执。', true, requestId);
         }
         return failure(timedOut ? 'write_coordinator_timeout' : 'write_coordinator_unavailable', timedOut
             ? '插件网关未在期限内响应。检查网关状态后可重新预检。'
-            : '未能连接插件写入协调器。请检查插件网关、权限与配置。');
+            : '未能连接插件写入协调器。请检查插件网关、权限与配置。', false, requestId);
     } finally {
         await client.close().catch(() => {});
     }
 }
-function failure(code: string, message: string, unknown = false): ToolResult {
+function failure(code: string, message: string, unknown = false, requestId?: string): ToolResult {
+    const receipt = requestId ? { requestId, receiptQuery: receiptQuery(requestId) } : {};
     const payload = {
         success: false,
         writeSafetyMode: 'strict',
         writeAttempted: unknown ? null : false,
         writeExecuted: unknown ? null : false,
         ...(unknown ? { transactionState: 'unknown' } : {}),
-        error: { code, message },
+        ...receipt,
+        error: { code, message, ...receipt },
     };
     return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],

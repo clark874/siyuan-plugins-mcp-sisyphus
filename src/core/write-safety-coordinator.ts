@@ -41,6 +41,9 @@ import {
 } from './write-safety-policy';
 import {
     createFreshUuidV7,
+    receiptQuery,
+    TIMELINE_JOURNAL,
+    type TimelineJournal,
     WriteSafetyLedger,
     safetyError,
     stripSafetyFields,
@@ -111,12 +114,46 @@ export class WriteSafetyCoordinator {
         return this.exclusive(() => this.runStrict(execution, policy));
     }
 
+    async compile(client: SiYuanClient, permMgr: PermissionManager, args: Record<string, unknown>, config: import('./config').ToolConfig) {
+        const { compileMilestone } = await import('../tools/project/milestone');
+        const { TOOL_REGISTRY } = await import('./tool-registry');
+        return this.exclusive(() => compileMilestone(client, permMgr, config, args, this.ledger, this.preflightSigner, async (category, input) => {
+            const action = String(input.action);
+            const policy = getActionSafetyPolicy(category, action, input);
+            if (policy.mode !== 'mutation') throw new Error('只能编排已登记的写入动作。');
+            const result = await this.runStrict({ client, permMgr, category, action, args: input, strictMode: true,
+                execute: safe => TOOL_REGISTRY[category].callTool(client, safe, config[category], permMgr),
+            }, policy);
+            const data = parseResultObject(result);
+            return { ...data, ...(data?.safety as Record<string, unknown>), isError: !!result.isError };
+        }));
+    }
+
     private async runStrict(
+        execution: WriteSafetyExecution,
+        policy: Extract<ActionSafetyPolicy, { mode: 'mutation' }>,
+    ): Promise<ToolResult> {
+        const result = await this.performStrict(execution, policy);
+        const { args } = execution;
+        if (args.validateOnly === true && result.isError) {
+            return jsonResult({ ...parseResultObject(result), validateOnly: true, ready: false, preflightState: 'blocked' }, true);
+        }
+        if (result.isError && typeof args.requestId === 'string') {
+            const payload = parseResultObject(result);
+            const receipt = { requestId: args.requestId, receiptQuery: receiptQuery(args.requestId) };
+            return jsonResult({ ...payload, ...receipt,
+                ...(isRecord(payload?.error) && { error: { ...payload.error, ...receipt } }) }, true);
+        }
+        return result;
+    }
+
+    private async performStrict(
         execution: WriteSafetyExecution,
         policy: Extract<ActionSafetyPolicy, { mode: 'mutation' }>,
     ): Promise<ToolResult> {
         const { category, action, args, client, permMgr } = execution;
         const validateOnly = args.validateOnly === true;
+        const documentRecoveryPoint = category === 'timeline' && action === 'create_node' && args.scope === 'document';
         const checkpointRequired = requiresAutoCheckpoint(category, action);
         const contentArgs = category === 'fs' && action === 'replace' ? normalizeToolArguments(category, args) : args;
         const fragments = markdownWriteFragments(category, action, contentArgs);
@@ -139,7 +176,12 @@ export class WriteSafetyCoordinator {
             } catch (error) {
                 return fromSafetyError(error);
             }
-            if (inspected.entry) return replayLedgerEntry(inspected.entry);
+            if (inspected.entry) {
+                const { state, result, progress } = inspected.entry;
+                const resume = documentRecoveryPoint && progress && (state === 'unknown' || state === 'executing'
+                    || (state === 'committed' && result?.transactionState === 'partial'));
+                if (!resume) return replayLedgerEntry(inspected.entry);
+            }
         }
 
         let markdownWarnings: Array<ReturnType<typeof assertMarkdownInput>[number] & { blockIndex: number }>;
@@ -184,6 +226,14 @@ export class WriteSafetyCoordinator {
                 kernelUrl: client.getBaseUrl?.() ?? '',
             };
             if (validateOnly) {
+                if (before.summary.ready === false) {
+                    const blocked = Array.isArray(before.summary.failed) && before.summary.failed.length > 0;
+                    return jsonResult({
+                        action, validateOnly: true, writeSafetyMode: 'strict', writeAttempted: false, writeExecuted: false,
+                        targetCount: before.targetIds.length, ...before.summary, ...await diagnostics(),
+                        preflightState: blocked ? 'blocked' : 'no_change',
+                    });
+                }
                 const issued = this.preflightSigner.issue(leaseScope, leaseStateHash);
                 return jsonResult({
                     action,
@@ -191,6 +241,8 @@ export class WriteSafetyCoordinator {
                     writeSafetyMode: 'strict',
                     writeAttempted: false,
                     writeExecuted: false,
+                    ready: true, preflightState: 'ready',
+                    credentials: { requestId: issuedRequestId, [expectedField]: issued.credential },
                     issuedRequestId,
                     preconditionField: expectedField,
                     [hashResultField(policy.precondition)]: issued.credential,
@@ -251,17 +303,19 @@ export class WriteSafetyCoordinator {
                     return fromSafetyError(error);
                 }
             }
+            const issuedRequestId = createFreshUuidV7();
             return jsonResult({
                 action,
                 validateOnly: true,
                 writeSafetyMode: 'strict',
                 writeAttempted: false,
                 writeExecuted: false,
+                ready: true, preflightState: 'ready', credentials: { requestId: issuedRequestId },
                 mutationProtocol: 'request-id-only',
                 preflightRequired: false,
                 preconditionRequired: false,
                 requestIdRequired: true,
-                issuedRequestId: createFreshUuidV7(),
+                issuedRequestId,
                 ...await diagnostics(),
                 nextStep: '追加类动作无哈希凭据，首次可直接提交自行生成并保存的新鲜 UUIDv7。已做本次预检可用 issuedRequestId 执行一次，无需填写 expectedHash。',
             });
@@ -323,6 +377,16 @@ export class WriteSafetyCoordinator {
             || category === 'file' && (action === 'scan_project_manifest' || action === 'register_project_source')
             || category === 'block' && (action === 'replace' || action === 'patch_table') || isKnowledgeWrite;
         const safeArgs = stripSafetyFields(args);
+        if (documentRecoveryPoint) {
+            const journal: TimelineJournal = {
+                resume: inspected?.entry?.progress,
+                save: async progress => {
+                    await this.ledger.record({ requestId, tool: category, action, argsHash: inspected!.argsHash,
+                        targetIds, state: 'executing', progress });
+                },
+            };
+            Object.assign(safeArgs, { [TIMELINE_JOURNAL]: journal });
+        }
         const executionArgs = verifiesExecutionPlan && before
             ? { ...safeArgs, [VERIFIED_WRITE_STATE_HASH]: before.targetHash ?? before.hash,
                 ...(before.summary.replaceTargetId ? { [VERIFIED_BLOCK_REPLACE_TARGET]: before.summary.replaceTargetId } : {}) }
@@ -397,7 +461,6 @@ export class WriteSafetyCoordinator {
                 ...(Array.isArray(payload.bodyUnverifiedIds) && { bodyUnverifiedIds: payload.bodyUnverifiedIds }),
                 ...(Array.isArray(payload.indexLagIds) && { indexLagIds: payload.indexLagIds }) } : undefined;
         const checksFsAddress = category === 'fs' && (action === 'rm' || action === 'mv') && payload?.virtual !== true;
-        const documentRecoveryPoint = category === 'timeline' && action === 'create_node' && args.scope === 'document';
         const timelineReceipt = documentRecoveryPoint && payload ? {
             ...(Array.isArray(payload.nodes) ? { nodes: payload.nodes, snapshotId: payload.snapshotId } : {
                 node: payload.node, documentId: payload.documentId, ...(payload.snapshotId ? { snapshotId: payload.snapshotId } : {}),
@@ -458,6 +521,8 @@ export class WriteSafetyCoordinator {
             requestId,
             writeSafetyMode: 'strict',
             writeSafetyGuaranteed: true,
+            receiptQuery: receiptQuery(requestId),
+            ...(timelineReceipt && { resumable: Boolean(timelineReceipt.partialFailure) }),
             writeAttempted: true,
             writeExecuted: true,
             replayed: false,
@@ -479,7 +544,11 @@ export class WriteSafetyCoordinator {
                 state: 'committed',
                 result: category === 'document' && action === 'duplicate'
                     ? { ...safetyResult, copyId: after.targetIds.find(id => id !== args.id) }
-                    : { ...safetyResult, ...timelineReceipt, ...knowledgeReceipt },
+                    : { ...safetyResult, ...timelineReceipt, ...knowledgeReceipt,
+                        ...(category === 'document' && action === 'create' && typeof payload?.id === 'string' && { id: payload.id }),
+                        ...(category === 'provenance' && action === 'record_event' && isRecord(payload?.event) && isRecord(payload.event.verification)
+                            && { event: { blockId: payload.event.blockId, verification: { status: payload.event.verification.status,
+                                referencedSessionBlockIds: payload.event.verification.referencedSessionBlockIds } } }) },
             });
         } catch (error) {
 
@@ -763,7 +832,7 @@ async function probeCurrentStateWithoutAutomation(
             }
         } else if (action === 'replace' && original?.rootID) {
             const { previewFsReplace } = await import('../tools/fs/handlers');
-            preview = await previewFsReplace(client, permMgr, original.rootID, args.edit);
+            preview = await previewFsReplace(client, permMgr, original.rootID, args.edit, args.referenceMode as 'preserve' | 'dynamic' | 'static' | undefined);
         }
     }
     if (args.validateOnly === true && category === 'block' && action === 'update') {

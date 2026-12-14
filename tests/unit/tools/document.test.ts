@@ -277,7 +277,7 @@ describe('document.get_doc markdown', () => {
         );
         const parsed = parseResult(result);
 
-        expect(parsed.content).toBe("See ((20240601010101-abcdefg '目标文档'))");
+        expect(parsed.content).toBe('See ((20240601010101-abcdefg "目标文档"))');
         expect(parsed.hPath).toBe('/Doc 1');
         expect(parsed).toMatchObject({
             blockStart: 0,

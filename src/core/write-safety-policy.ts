@@ -63,11 +63,11 @@ export const ACTION_SAFETY_POLICIES: {
         register_project_source: mutation('state'), scan_project_manifest: mutation('state'),
     },
     project: {
-        snapshot: read(), sync_mindmap: mutation('state'),
+        snapshot: read(), audit_integrity: read(), compile_milestone: mutation('state'), sync_mindmap: mutation('state'),
         advance_projection: mutation('state'), archive_progress: mutation('state'),
     },
     search: {
-        fulltext: read(), semantic: read(), knowledge: read(), list_atoms: read(), check_anchor: read(), query_sql: read(), sql_schema: read(), get_backlinks: read(), search_refs: read(),
+        fulltext: read(), semantic: read(), knowledge: read(), impact: read(), list_atoms: read(), check_anchor: read(), query_sql: read(), sql_schema: read(), get_backlinks: read(), search_refs: read(),
         list_invalid_refs: read(), lint: read(), find_replace: mutation('manifest'),
         criteria_list: read(), criteria_save: mutation('state'), criteria_remove: mutation('state'),
     },
@@ -80,7 +80,7 @@ export const ACTION_SAFETY_POLICIES: {
         list_nodes: read(), compare_node: read(), compare_recent: read(), create_node: mutation(),
     },
     system: {
-        changelog: read(), get_version: read(), get_current_time: read(), bootstrap: read(),
+        get_write_receipt: read(), changelog: read(), get_version: read(), get_current_time: read(), bootstrap: read(),
         audit_environment: read(), validate_source_audit: read(),
     },
     extension: { list: read() },

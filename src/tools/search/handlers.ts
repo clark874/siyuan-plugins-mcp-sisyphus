@@ -31,6 +31,7 @@ import {
     SearchListAtomsSchema,
     SearchLintSchema,
     SearchKnowledgeSchema,
+    SearchImpactSchema,
     SearchSemanticSchema,
     SearchQuerySqlSchema,
     SearchSqlSchemaSchema,
@@ -49,6 +50,7 @@ import {
     isPermissionRelatedApiError,
 } from './permission-filter';
 import { assertReadOnlySql, getBacklinksWithDiagnostics, sqlSearchHint } from './sql-builder';
+import { researchImpact, researchKnowledge } from './research';
 import { lintKnowledgeScope } from './lint';
 import { atomProjectCondition, excludedNotebookCondition, listAtoms } from './atom-metadata';
 
@@ -56,7 +58,7 @@ const SEARCH_TOOL_NAME = 'search';
 
 type SearchFulltextArgs = ReturnType<(typeof SearchFulltextSchema)['parse']>;
 type SearchFindReplaceArgs = ReturnType<(typeof SearchFindReplaceSchema)['parse']>;
-type SearchKnowledgeArgs = ReturnType<(typeof SearchKnowledgeSchema)['parse']>;
+type SearchKnowledgeArgs = ReturnType<(typeof SearchKnowledgeSchema)['parse']> & { query: string };
 type SearchSemanticArgs = ReturnType<(typeof SearchSemanticSchema)['parse']>;
 type SearchCheckAnchorArgs = ReturnType<(typeof SearchCheckAnchorSchema)['parse']>;
 type SearchMethodArgs = {
@@ -1366,8 +1368,10 @@ export const SEARCH_ACTION_HANDLERS: Record<SearchAction, ToolActionHandler> = {
     },
     knowledge: async ({ client, permMgr, rawArgs }) => {
         const parsed = SearchKnowledgeSchema.parse(rawArgs);
-        return knowledgeSearch(client, permMgr, parsed);
+        if (parsed.intent) return researchKnowledge(client, permMgr, parsed);
+        return knowledgeSearch(client, permMgr, { ...parsed, query: parsed.query! });
     },
+    impact: async ({ client, permMgr, rawArgs }) => researchImpact(client, permMgr, SearchImpactSchema.parse(rawArgs)),
     check_anchor: async ({ client, permMgr, rawArgs }) => {
         const parsed = SearchCheckAnchorSchema.parse(rawArgs);
         return checkAnchors(client, permMgr, parsed);

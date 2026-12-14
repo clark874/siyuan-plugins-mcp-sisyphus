@@ -3,14 +3,10 @@ import type { SiYuanClient } from '../../api/client';
 import type { PermissionManager } from '../../core/permissions';
 import { ensurePermissionForDocumentId } from './context';
 import { lintMarkdown } from '../../../agent-kit/scripts/markdown-lint.mjs';
-import { assertSafeBlockReferenceMarkdown, extractKramdownContentForEditing, normalizeBlockRefQuoteStyle } from './kramdown-safe';
+import { assertSafeBlockReferenceMarkdown, extractKramdownContentForEditing, formatBlockRef, normalizeBlockRefQuoteStyle, type ReferenceMode } from './kramdown-safe';
 import { createSemanticError } from './validation';
 
 const NAKED_BLOCK_REF_PATTERN = /\(\(([0-9]{14}-[a-z0-9]{7})\)\)/g;
-
-function escapeBlockRefAnchor(value: string): string {
-    return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
 
 function stripInlineMarkdown(value: string): string {
     return value
@@ -19,7 +15,7 @@ function stripInlineMarkdown(value: string): string {
         .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
         .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
         .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-        .replace(/\(\(([0-9]{14}-[a-z0-9]{7})\s+'([^']+)'\)\)/g, '$2')
+        .replace(/\(\(([0-9]{14}-[a-z0-9]{7})\s+(['"])(.*?)\2\)\)/g, '$3')
         .replace(/[*_~`=]/g, '')
         .replace(/\s+/g, ' ')
         .trim();
@@ -73,10 +69,10 @@ export async function normalizeMarkdownInputRefs(
     permMgr: PermissionManager,
     markdown: string,
     actionName: string,
-    options: { matchingExisting?: boolean; preserveQuotedRefs?: boolean } = {},
+    options: { matchingExisting?: boolean; referenceMode?: ReferenceMode } = {},
 ): Promise<string> {
     if (!options.matchingExisting) assertMarkdownInput(markdown, actionName);
-    const quoteNormalizedMarkdown = options.preserveQuotedRefs ? markdown : normalizeBlockRefQuoteStyle(markdown);
+    const quoteNormalizedMarkdown = normalizeBlockRefQuoteStyle(markdown, options.referenceMode);
     assertSafeBlockReferenceMarkdown(quoteNormalizedMarkdown, actionName, { allowNakedBlockRefs: true });
 
     const ids = [...new Set([...quoteNormalizedMarkdown.matchAll(NAKED_BLOCK_REF_PATTERN)].map((match) => match[1]))];
@@ -88,8 +84,7 @@ export async function normalizeMarkdownInputRefs(
     }));
 
     const normalized = quoteNormalizedMarkdown.replace(NAKED_BLOCK_REF_PATTERN, (_raw, id: string) => {
-        const anchor = anchors.get(id);
-        return `((${id} '${escapeBlockRefAnchor(anchor ?? id)}'))`;
+        return formatBlockRef(id, anchors.get(id) ?? id, options.referenceMode);
     });
     assertSafeBlockReferenceMarkdown(normalized, actionName);
     return normalized;
@@ -113,10 +108,11 @@ export async function normalizeReplaceEditsRefs<T extends { old: string; new: st
     permMgr: PermissionManager,
     edits: T[],
     actionName: string,
+    referenceMode?: ReferenceMode,
 ): Promise<T[]> {
     return Promise.all(edits.map(async (edit) => ({
         ...edit,
         old: await normalizeMarkdownInputRefs(client, permMgr, edit.old, actionName, { matchingExisting: true }),
-        new: await normalizeMarkdownInputRefs(client, permMgr, edit.new, actionName),
+        new: await normalizeMarkdownInputRefs(client, permMgr, edit.new, actionName, { referenceMode }),
     })));
 }

@@ -35,7 +35,7 @@ const SINGLE_TAG_SPAN_PATTERN = /^<span\b(?=[^>]*\bdata-type=(?:"[^"]*\btag\b[^"
 const DATA_ID_ATTR_PATTERN = /\sdata-id=(?:"([^"]+)"|'([^']+)')/i;
 const BLOCK_REF_WITH_ANCHOR_PATTERN = /\(\(([0-9]{14}-[a-z0-9]{7})\s+(['"])(.*?)\2\)\)/g;
 const BLOCK_REF_WITH_ANCHOR_DETECT_PATTERN = /\(\(([0-9]{14}-[a-z0-9]{7})\s+(['"])(.*?)\2\)\)/;
-const SINGLE_BLOCK_REF_WITH_ANCHOR_PATTERN = /^\(\(([0-9]{14}-[a-z0-9]{7})\s+(['"])(.*?)\2\)$/;
+const SINGLE_BLOCK_REF_WITH_ANCHOR_PATTERN = /^\(\(([0-9]{14}-[a-z0-9]{7})\s+(['"])(.*?)\2\)\)$/;
 const NAKED_BLOCK_REF_PATTERN = /\(\(([0-9]{14}-[a-z0-9]{7})\)\)/;
 const SIYUAN_BLOCK_LINK_PATTERN = /\[[^\]]+\]\(siyuan:\/\/blocks\/[0-9]{14}-[a-z0-9]{7}\)/i;
 const FOOTNOTE_PATTERN = /\[\^\d+\]|^\[\^\d+\]:/m;
@@ -129,37 +129,45 @@ function parseKramdownBlock(kramdown: string): ParsedKramdownBlock {
     const match = kramdown.match(IAL_PATTERN);
     if (!match) {
         return {
-            content: normalizeBlockRefQuoteStyle(kramdown.trimEnd()),
+            content: kramdown.trimEnd(),
             ial: '',
         };
     }
 
     return {
-        content: normalizeBlockRefQuoteStyle(kramdown.slice(0, match.index).trimEnd()),
+        content: kramdown.slice(0, match.index).trimEnd(),
         ial: match[0].trim(),
     };
 }
 
-function escapeBlockRefAnchor(value: string): string {
-    return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+export type ReferenceMode = 'preserve' | 'dynamic' | 'static';
+
+export function formatBlockRef(id: string, anchor: string, mode: ReferenceMode = 'dynamic'): string {
+    const quote = mode === 'static' ? '"' : "'";
+    const escaped = anchor.replace(/\\/g, '\\\\').split(quote).join('\\' + quote);
+    return '((' + id + ' ' + quote + escaped + quote + '))';
 }
 
-export function normalizeBlockRefQuoteStyle(kramdown: string): string {
-    return kramdown.replace(BLOCK_REF_WITH_ANCHOR_PATTERN, (_raw, id: string, _quote: string, anchor: string) => {
-        return `((${id} '${escapeBlockRefAnchor(anchor)}'))`;
-    });
+function decodeAnchor(anchor: string, quote: string) {
+    return anchor.replace(/\\([\\'"])/g, (raw, char) => char === quote || char === '\\' ? char : raw);
+}
+
+export function normalizeBlockRefQuoteStyle(kramdown: string, mode: ReferenceMode = 'preserve'): string {
+    if (mode === 'preserve') return kramdown;
+    return kramdown.replace(BLOCK_REF_WITH_ANCHOR_PATTERN, (raw, id: string, quote: string, anchor: string) =>
+        (quote === '"') === (mode === 'static') ? raw : formatBlockRef(id, decodeAnchor(anchor, quote), mode));
+}
+
+function domRefMode(attrs: string): ReferenceMode {
+    return /\sdata-subtype=["']s["']/i.test(attrs) ? 'static' : 'dynamic';
 }
 
 function normalizeMarkdownBlockRefsFromHtml(kramdown: string): string {
     return kramdown.replace(INLINE_BLOCK_REF_SPAN_PATTERN, (raw, attrs: string, inner: string) => {
         const id = attrs.match(DATA_ID_ATTR_PATTERN)?.[1] ?? attrs.match(DATA_ID_ATTR_PATTERN)?.[2];
         if (!id) return raw;
-        const anchor = decodeHtml(inner.replace(/<[^>]+>/g, ''))
-            .replace(/\s+/g, ' ')
-            .trim()
-            .replace(/\\/g, '\\\\')
-            .replace(/'/g, "\\'");
-        return anchor ? `((${id} '${anchor}'))` : raw;
+        const anchor = decodeHtml(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+        return anchor ? formatBlockRef(id, anchor, domRefMode(attrs)) : raw;
     });
 }
 
@@ -376,13 +384,13 @@ function replaceDomBlockRefToken(
     if (!match) return null;
 
     const oldId = match[1];
-    const oldAnchor = match[3];
+    const oldAnchor = decodeAnchor(match[3], match[2]);
     let replaced = 0;
     const nextDom = dom.replace(INLINE_BLOCK_REF_SPAN_PATTERN, (raw, attrs: string, inner: string) => {
         if (replaced >= maxReplacements) return raw;
         const id = attrs.match(DATA_ID_ATTR_PATTERN)?.[1] ?? attrs.match(DATA_ID_ATTR_PATTERN)?.[2];
         const anchor = decodeHtml(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
-        if (id !== oldId || anchor !== oldAnchor) return raw;
+        if (id !== oldId || anchor !== oldAnchor || (domRefMode(attrs) === 'static') !== (match[2] === '"')) return raw;
         replaced += 1;
         return renderInlineKramdown(edit.new);
     });
@@ -461,7 +469,7 @@ function logicalTokenFromProtectedSpan(rawSpan: string): string | null {
         const inner = blockRefMatch[2] ?? '';
         const id = attrs.match(DATA_ID_ATTR_PATTERN)?.[1] ?? attrs.match(DATA_ID_ATTR_PATTERN)?.[2];
         const anchor = decodeHtml(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
-        return id && anchor ? `((${id} '${anchor}'))` : null;
+        return id && anchor ? formatBlockRef(id, anchor, domRefMode(attrs)) : null;
     }
 
     const tagMatch = rawSpan.match(SINGLE_TAG_SPAN_PATTERN);
@@ -908,8 +916,9 @@ function renderInlineKramdown(value: string): string {
     for (const match of value.matchAll(BLOCK_REF_WITH_ANCHOR_PATTERN)) {
         output += renderTagsInPlainText(value.slice(lastIndex, match.index));
         const id = match[1];
-        const anchor = match[3];
-        output += `<span data-type="block-ref" data-subtype="s" data-id="${escapeHtml(id)}">${escapeHtml(anchor)}</span>`;
+        const anchor = decodeAnchor(match[3], match[2]);
+        const subtype = match[2] === '"' ? 's' : 'd';
+        output += `<span data-type="block-ref" data-subtype="${subtype}" data-id="${escapeHtml(id)}">${escapeHtml(anchor)}</span>`;
         lastIndex = (match.index ?? 0) + match[0].length;
     }
     output += renderTagsInPlainText(value.slice(lastIndex));

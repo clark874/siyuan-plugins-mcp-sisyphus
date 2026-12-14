@@ -33,6 +33,7 @@ import { filterItemsByPermission } from '../search';
 import { createJsonResult, createPaginatedResult, createWriteSuccessResult, paginate, type ToolResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
 import { createFootnoteReferenceHint, createSiyuanBlockLinkHint, createUnresolvedBlockRefHint, extractKramdownContentForEditing, hasBlockRefIdFallbackAnchors, hasFootnoteReferences, hasSiyuanBlockLinks, normalizeDomInlineRefsAndTags, replaceEditTouchesIndexedInline, replaceRawKramdownBlock, replaceSingleKramdownBlockContentInDom } from '../internal/kramdown-safe';
+import type { ReferenceMode } from '../internal/kramdown-safe';
 import { normalizeMarkdownInputRefs, normalizeReplaceEditsRefs } from '../internal/markdown-input';
 import { summarizeMarkdownDiff } from '../../core/write-diagnostics';
 import { VERIFIED_BLOCK_REPLACE_TARGET, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
@@ -293,6 +294,7 @@ async function normalizeBatchInsertBlocks(
         parentID?: string;
     }>,
     defaults: {
+        referenceMode?: ReferenceMode;
         nextID?: string;
         previousID?: string;
         parentID?: string;
@@ -306,38 +308,20 @@ async function normalizeBatchInsertBlocks(
 }>> {
     return Promise.all(blocks.map(async (block) => ({
         ...block,
-        data: await normalizeWriteData(client, permMgr, block.dataType, block.data, 'block.insert'),
+        data: await normalizeWriteData(client, permMgr, block.dataType, block.data, 'block.insert', defaults.referenceMode),
         nextID: block.nextID ?? defaults.nextID,
         previousID: block.previousID ?? defaults.previousID,
         parentID: block.parentID ?? defaults.parentID,
     })));
 }
 
-async function normalizeWriteData(client: SiYuanClient, permMgr: PermissionManager, dataType: 'markdown' | 'dom', data: string, actionName: string): Promise<string> {
+async function normalizeWriteData(client: SiYuanClient, permMgr: PermissionManager, dataType: 'markdown' | 'dom', data: string, actionName: string, referenceMode?: ReferenceMode): Promise<string> {
     if (dataType === 'dom') {
+        if (referenceMode && referenceMode !== 'preserve') throw createSemanticError('invalid_arguments', '显式切换引用类型仅适用于 Markdown。');
         return normalizeDomInlineRefsAndTags(data, actionName);
     }
 
-    return normalizeMarkdownInputRefs(client, permMgr, data, actionName);
-}
-
-async function normalizeBatchUpdateItems(
-    client: SiYuanClient,
-    permMgr: PermissionManager,
-    items: Array<{
-        id: string;
-        dataType: 'markdown' | 'dom';
-        data: string;
-    }>,
-): Promise<Array<{
-    id: string;
-    dataType: 'markdown' | 'dom';
-    data: string;
-}>> {
-    return Promise.all(items.map(async (item) => ({
-        ...item,
-        data: await normalizeWriteData(client, permMgr, item.dataType, item.data, 'block.update'),
-    })));
+    return normalizeMarkdownInputRefs(client, permMgr, data, actionName, { referenceMode });
 }
 
 const NON_RESTORABLE_UPDATE_ATTRS = new Set(['id', 'updated']);
@@ -462,6 +446,7 @@ const handleInsert: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
     const parsed = BlockInsertSchema.parse(rawArgs);
     if (parsed.blocks) {
         const normalizedBlocks = await normalizeBatchInsertBlocks(client, permMgr, parsed.blocks, {
+            referenceMode: parsed.referenceMode,
             parentID: parsed.parentID,
             previousID: parsed.previousID,
             nextID: parsed.nextID,
@@ -495,7 +480,7 @@ const handleInsert: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
         if (denied) return denied;
         targetDocumentId = context.documentId;
     }
-    const data = await normalizeWriteData(client, permMgr, parsed.dataType!, parsed.data!, 'block.insert');
+    const data = await normalizeWriteData(client, permMgr, parsed.dataType!, parsed.data!, 'block.insert', parsed.referenceMode);
     const result = await blockApi.insertBlock(client, parsed.dataType!, data, parsed.nextID, parsed.previousID, parsed.parentID);
     return applyUiRefresh(client, createSlimWriteResult(result, withReferenceSemanticsHints({
         action: 'insert',
@@ -510,7 +495,7 @@ const handlePrepend: BlockActionHandler = async ({ client, permMgr, rawArgs }) =
     const parsed = BlockPrependSchema.parse(rawArgs);
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.parentID, 'write');
     if (denied) return denied;
-    const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.prepend');
+    const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.prepend', parsed.referenceMode);
     const result = await blockApi.prependBlock(client, parsed.dataType, data, parsed.parentID);
     return applyUiRefresh(client, createSlimWriteResult(result, withReferenceSemanticsHints({
         action: 'prepend',
@@ -538,7 +523,7 @@ export async function prepareBlockAppend(client: SiYuanClient, permMgr: Permissi
 const handleAppend: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const { parsed, context, rejected } = await prepareBlockAppend(client, permMgr, rawArgs);
     if (rejected) return rejected;
-    const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.append');
+    const data = await normalizeWriteData(client, permMgr, parsed.dataType, parsed.data, 'block.append', parsed.referenceMode);
     const result = await blockApi.appendBlock(client, parsed.dataType, data, parsed.parentID);
     if (extractBatchInsertCreatedBlockIds(result).length === 0) {
         return { ...createJsonResult({ error: {
@@ -569,42 +554,59 @@ async function syncMindmapsForBlocks(client: SiYuanClient, permMgr: PermissionMa
 async function checkUpdateMarkdown(client: SiYuanClient, blockType: string | undefined, dataType: string, markdown: string, force = false) {
     if (dataType !== 'markdown' || (!force && !/[\r\n]/.test(markdown.trim()))) return;
     if (!blockType) throw createSemanticError('state_changed', '暂时无法核对目标块类型，未执行多行更新。');
-    if (blockType !== 'p' && blockType !== 't') return;
+    if (blockType !== 'p' && blockType !== 't' && !(force && blockType === 'h')) return;
     const { html } = await client.requestRead<{ html?: string }>('/api/lute/md2html', { markdown, mode: '' });
-    const single = blockType === 'p' ? /^<p(?:\s[^>]*)?>[\s\S]*?<\/p>$/u : /^<table(?:\s[^>]*)?>[\s\S]*?<\/table>$/u;
-    const closing = blockType === 'p' ? /<\/p>/giu : /<\/table>/giu;
+    const single = blockType === 'p' ? /^<p(?:\s[^>]*)?>[\s\S]*?<\/p>$/u
+        : blockType === 'h' ? /^<h([1-6])(?:\s[^>]*)?>[\s\S]*?<\/h\1>$/u
+        : /^<table(?:\s[^>]*)?>[\s\S]*?<\/table>$/u;
+    const closing = blockType === 'p' ? /<\/p>/giu : blockType === 'h' ? /<\/h[1-6]>/giu : /<\/table>/giu;
     if (typeof html !== 'string' || !single.test(html.trim()) || [...html.matchAll(closing)].length !== 1) {
         throw createSemanticError('invalid_arguments',
-            '更新内容必须解析为一张表格或一个与目标同类型的段落。新增多个块请用 block.insert。',
+            '更新内容必须解析为一个与目标同类型的段落、标题或普通表格。新增多个块请用 block.insert。',
             'block_update_multiple_blocks');
     }
 }
 
+async function prepareBatchUpdate(client: SiYuanClient, permMgr: PermissionManager, parsed: ReturnType<typeof BlockUpdateSchema.parse>) {
+    const reloadIds = new Set<string>();
+    const databaseBlockIds: string[] = [];
+    const items = [];
+    for (const { id, dataType, data, expectedType } of parsed.items!) {
+        const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, id, 'write');
+        if (denied) throw createSemanticError('permission_denied', '无权更新指定块。');
+        const blockType = await getBlockType(client, id);
+        if (expectedType && blockType !== expectedType) {
+            throw createSemanticError('state_changed', '目标块 ' + id + ' 类型与声明不符，整批未执行。', 'block_type_mismatch');
+        }
+        if (expectedType && (dataType !== 'markdown' || /(?:^|\n)\s*\{:/u.test(data))) {
+            throw createSemanticError('invalid_arguments', '稳定块仅接受不含块属性的 Markdown。');
+        }
+        const markdown = await normalizeWriteData(client, permMgr, dataType, data, 'block.update', parsed.referenceMode);
+        await checkUpdateMarkdown(client, blockType, dataType, markdown, Boolean(expectedType));
+        if (blockType === 'av') databaseBlockIds.push(id);
+        reloadIds.add(context.documentId);
+        items.push({ id, dataType, data: markdown });
+    }
+    return { items, reloadIds, databaseBlockIds };
+}
+
 export async function checkBlockUpdatePreflight(client: SiYuanClient, permissions: PermissionManager, args: Record<string, unknown>) {
     const parsed = BlockUpdateSchema.parse(args);
-    for (const item of parsed.items ?? [{ id: parsed.id!, dataType: parsed.dataType!, data: parsed.data! }]) {
-        if (item.dataType !== 'markdown' || !/[\r\n]/.test(item.data.trim())) continue;
-        if ((await ensurePermissionForDocumentId(client, permissions, item.id, 'write')).denied) {
-            throw createSemanticError('permission_denied', '无权预检该块的更新。');
-        }
-        await checkUpdateMarkdown(client, await getBlockType(client, item.id), item.dataType, item.data);
+    if (parsed.items) {
+        await prepareBatchUpdate(client, permissions, parsed);
+        return;
     }
+    if (parsed.dataType !== 'markdown' || !/[\r\n]/.test(parsed.data!.trim())) return;
+    if ((await ensurePermissionForDocumentId(client, permissions, parsed.id!, 'write')).denied) {
+        throw createSemanticError('permission_denied', '无权预检该块的更新。');
+    }
+    await checkUpdateMarkdown(client, await getBlockType(client, parsed.id!), parsed.dataType, parsed.data!);
 }
 
 const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = BlockUpdateSchema.parse(rawArgs);
     if (parsed.items) {
-        const items = await normalizeBatchUpdateItems(client, permMgr, parsed.items);
-        const reloadIds = new Set<string>();
-        const databaseBlockIds: string[] = [];
-        for (const block of items) {
-            const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, block.id, 'write');
-            if (denied) return denied;
-            const blockType = await getBlockType(client, block.id);
-            await checkUpdateMarkdown(client, blockType, block.dataType, block.data);
-            if (blockType === 'av') databaseBlockIds.push(block.id);
-            reloadIds.add(context.documentId);
-        }
+        const { items, reloadIds, databaseBlockIds } = await prepareBatchUpdate(client, permMgr, parsed);
         const { result, preservedAttributeCount } = await batchUpdateBlocksPreservingAttrs(client, items, parsed.editKind);
         const mindmapSync = await syncMindmapsForBlocks(client, permMgr, items.map((item) => item.id));
         return applyUiRefresh(client, createJsonResult({
@@ -625,7 +627,7 @@ const handleUpdate: BlockActionHandler = async ({ client, permMgr, rawArgs }) =>
     const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, parsed.id!, 'write');
     if (denied) return denied;
     const blockType = await getBlockType(client, parsed.id!);
-    const data = await normalizeWriteData(client, permMgr, parsed.dataType!, parsed.data!, 'block.update');
+    const data = await normalizeWriteData(client, permMgr, parsed.dataType!, parsed.data!, 'block.update', parsed.referenceMode);
     await checkUpdateMarkdown(client, blockType, parsed.dataType!, data);
     const { result, preservedAttributeCount } = await updateBlockPreservingAttrs(client, {
         id: parsed.id!,
@@ -671,13 +673,14 @@ async function planBlockReplace(client: SiYuanClient, permMgr: PermissionManager
         const type = nodeType === 'NodeParagraph' ? 'p' : nodeType === 'NodeTable' ? 't' : undefined;
         if (type !== 'p' && type !== 't') throw createSemanticError('invalid_arguments', '原始替换仅支持指定的段落或表格块。列表请指定段落 ID。');
         const { kramdown: originalContent } = normalizeKramdownResult(await blockApi.getBlockKramdown(client, parsed.id));
-        const result = replaceRawKramdownBlock(originalContent, editsInput);
-        const markdown = await normalizeMarkdownInputRefs(client, permMgr, result.markdown, 'block.replace', { preserveQuotedRefs: true });
+        const edits = await normalizeReplaceEditsRefs(client, permMgr, editsInput, 'block.replace', parsed.referenceMode);
+        const result = replaceRawKramdownBlock(originalContent, edits);
+        const markdown = await normalizeMarkdownInputRefs(client, permMgr, result.markdown, 'block.replace');
         await checkUpdateMarkdown(client, type, 'markdown', markdown, true);
         return { targetId: parsed.id, originalContent, edits: editsInput, ...result, markdown,
             kramdown: markdown + result.kramdown.slice(result.markdown.length) };
     }
-    const edits = await normalizeReplaceEditsRefs(client, permMgr, editsInput, 'block.replace');
+    const edits = await normalizeReplaceEditsRefs(client, permMgr, editsInput, 'block.replace', parsed.referenceMode);
     const requestedDom = await blockApi.getBlockDOM(client, parsed.id);
     const isList = /^\s*<[^>]+\sdata-type=["'](?:NodeList|NodeListItem)["']/u.test(requestedDom?.dom ?? '');
     const targetId = isList ? await findReplaceParagraph(client, parsed.id, edits[0].old) : parsed.id;

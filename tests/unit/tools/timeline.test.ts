@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { TIMELINE_ACTIONS, buildDefaultToolConfig } from '@/core/config';
 import { WriteSafetyCoordinator } from '@/core/write-safety-coordinator';
 import { createTimelineNode } from '@/shared/timeline-service';
+import { callSystemTool } from '@/tools/system';
 import { callTimelineTool, listTimelineTools } from '@/tools/timeline';
 import { createMockClient } from '../../helpers/mock-client';
 import { createMockPermissionManager } from '../../helpers/mock-permissions';
@@ -147,6 +148,46 @@ describe('timeline 工具', () => {
         expect(parseResult(await coordinator.run(submit))).toMatchObject({ replayed: true, nodes: result.nodes, writeExecuted: false });
         expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toHaveLength(1);
         expect(request.mock.calls.some(([endpoint]) => endpoint === '/api/repo/getRepoTagSnapshots' || endpoint === '/api/repo/getRepoSnapshots')).toBe(false);
+    });
+
+    it('跨进程按原编号续接缺失标签，既不重建快照，也不重复写入已有文档索引', async () => {
+        const ids = [DOC_ID, OTHER_DOC_ID], snapshotId = 'a'.repeat(40);
+        const attrs = Object.fromEntries(ids.map(id => [id, {}]));
+        const snapshots: Array<{ tag: string; id: string }> = [];
+        let ledger = '', interrupted = true;
+        const request = vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+            if (endpoint === '/api/query/sql') return ids.filter(id => String(data?.stmt).includes(id))
+                .map(id => ({ id, root_id: id, box: 'nb-1', path: `/${id}.sy`, type: 'd' }));
+            if (endpoint === '/api/repo/createSnapshot') return { id: snapshotId };
+            if (endpoint === '/api/repo/tagSnapshot') {
+                if (snapshots.length && interrupted) throw new Error('超时');
+                snapshots.push({ tag: String(data?.name), id: snapshotId });
+            }
+            if (endpoint === '/api/repo/getRepoTagSnapshots') return { snapshots };
+            if (endpoint === '/api/attr/batchGetBlockAttrs') return attrs;
+            if (endpoint === '/api/attr/batchSetBlockAttrs') {
+                const [{ id, attrs: record }] = data!.blockAttrs as { id: string; attrs: object }[];
+                attrs[id] = record;
+            }
+        });
+        const client = createMockClient({ request, readFile: async () => ledger || '{"code":404,"msg":"缺失"}',
+            writeFile: async (_path: string, value: string) => { ledger = value; } });
+        const permMgr = createMockPermissionManager(), config = buildDefaultToolConfig();
+        const execution = { client, permMgr, category: 'timeline' as const, action: 'create_node', strictMode: true,
+            execute: (args: Record<string, unknown>) => callTimelineTool(client, args, config.timeline, permMgr) };
+        const args = { action: 'create_node', scope: 'document', name: '续接', documentIds: ids };
+        const coordinator = new WriteSafetyCoordinator(client);
+        const preflight = parseResult(await coordinator.run({ ...execution, args: { ...args, validateOnly: true } }));
+        const submit = { ...execution, args: { ...args, ...preflight.credentials } };
+        expect(parseResult(await coordinator.run(submit)).safety.transactionState).toBe('partial');
+        const query = { action: 'get_write_receipt', requestId: submit.args.requestId };
+        expect(parseResult(await callSystemTool(client, query, config.system, permMgr))).toMatchObject({
+            snapshotId, verifiedIds: [DOC_ID], pendingIds: [OTHER_DOC_ID], resumable: true,
+        });
+        interrupted = false;
+        expect(parseResult(await new WriteSafetyCoordinator(client).run(submit)).safety.transactionState).toBe('committed');
+        expect(request.mock.calls.filter(([endpoint]) => endpoint === '/api/repo/createSnapshot')).toHaveLength(1);
+        expect(snapshots).toHaveLength(2);
     });
 
     it('任一批量目标不可写时拒绝预检，不签发编号和建立快照', async () => {

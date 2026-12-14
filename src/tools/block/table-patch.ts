@@ -85,7 +85,7 @@ export async function loadTablePatch(client: SiYuanClient, permMgr: PermissionMa
 
 async function renderValue(client: SiYuanClient, permMgr: PermissionManager, value: string): Promise<string> {
     if (/<\/?[a-z!][^>]*>/iu.test(value) || /!\[[^\]]*\]\(/u.test(value)) reject('单元格只接受纯文本和行内 Markdown。');
-    return escapeHtml(await normalizeMarkdownInputRefs(client, permMgr, value, 'block.patch_table', { preserveQuotedRefs: true }));
+    return escapeHtml(await normalizeMarkdownInputRefs(client, permMgr, value, 'block.patch_table'));
 }
 
 export async function planTablePatch(client: SiYuanClient, permMgr: PermissionManager, loaded: Awaited<ReturnType<typeof loadTablePatch>>) {

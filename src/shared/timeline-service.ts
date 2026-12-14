@@ -1,3 +1,4 @@
+import type { TimelineJournal, TimelineProgress } from '../core/write-safety-ledger';
 import { randomUUID } from 'node:crypto';
 import * as blockApi from '../api/block';
 import { WriteOutcomeUnknownError, type SiYuanClient } from '../api/client';
@@ -157,13 +158,13 @@ async function writeDocumentNodes(client: SiYuanClient, documentId: string, node
     );
 }
 
-async function createAndLocateSnapshot(client: SiYuanClient, name: string, documentNonce?: string): Promise<TimelineSnapshot> {
+async function createAndLocateSnapshot(client: SiYuanClient, name: string, documentNonce?: string, locateOnly = false): Promise<TimelineSnapshot> {
     // 文档恢复点按唯一备注回读，成功时不必枚举仓库历史。
     const memo = documentNonce ? `${name} [${documentNonce}]` : name;
     const before = documentNonce ? undefined : await repoApi.getRepoSnapshots(client, 1);
     const beforeIds = new Set((before?.snapshots ?? []).map((snapshot) => snapshot.id));
     let transportError: WriteOutcomeUnknownError | undefined;
-    const result = await repoApi.createSnapshot(client, memo, documentNonce ? 45_000 : undefined).catch(error => {
+    const result = locateOnly ? null : await repoApi.createSnapshot(client, memo, documentNonce ? 45_000 : undefined).catch(error => {
         if (!documentNonce || !(error instanceof WriteOutcomeUnknownError)) throw error;
         transportError = error;
         return null;
@@ -251,12 +252,13 @@ export async function listTimelineNodes(
 export async function createTimelineNode(
     client: SiYuanClient,
     options: { name: string; scope: TimelineNodeScope; documentId?: string },
+    journal?: TimelineJournal,
 ): Promise<TimelineNodeCreateResult> {
     const name = options.name.trim();
     if (!name) throw new Error('Timeline node name must not be empty.');
     if (options.scope === 'document') {
         if (!options.documentId) throw new Error('documentId is required for document scope.');
-        const result = await createDocumentTimelineNodes(client, name, [options.documentId]);
+        const result = await createDocumentTimelineNodes(client, name, [options.documentId], journal);
         const verified = result.nodes[0];
         const failure = result.partialFailure?.[0];
         return { node: verified?.node ?? null, documentId: options.documentId,
@@ -291,6 +293,7 @@ export async function createDocumentTimelineNodes(
     client: SiYuanClient,
     name: string,
     documentIds: string[],
+    journal?: TimelineJournal,
 ): Promise<DocumentTimelineCreateResult> {
     const readAttrs = () => client.requestRead<Record<string, Record<string, string>>>('/api/attr/batchGetBlockAttrs', { ids: documentIds }, { timeoutMs: 15_000 });
     const attrs = await readAttrs();
@@ -298,21 +301,48 @@ export async function createDocumentTimelineNodes(
         if (!attrs?.[id]) throw new Error(`无法核对文档 ${id} 的时间线属性。`);
         requireValidNodeIndex(attrs[id][TIMELINE_NODE_ATTR_KEY]);
     }
-    const nonce = randomUUID();
-    const snapshot = await createAndLocateSnapshot(client, name, nonce);
-    const created = Date.now();
+    // 快照调用前先保存唯一备注。若响应丢失，续接只按备注找回，绝不补发创建请求。
+    const progress: TimelineProgress = journal?.resume ? { ...journal.resume } : {
+        nonce: randomUUID(), created: Date.now(), taggedIds: [], verifiedIds: [], lastConfirmedStage: 'documents_checked',
+    };
+    async function save(stage: TimelineProgress['lastConfirmedStage']) {
+        progress.lastConfirmedStage = stage;
+        await journal?.save({ ...progress });
+    }
+    const { nonce, created } = progress;
+    if (!journal?.resume) await save('documents_checked');
+    const snapshot = progress.snapshotId ? { id: progress.snapshotId }
+        : await createAndLocateSnapshot(client, name, nonce, Boolean(journal?.resume));
+    if (!progress.snapshotId) {
+        progress.snapshotId = snapshot.id;
+        await save('snapshot_created');
+    }
     const candidates = documentIds.map(documentId => {
         const tag = `${createTimelineTagName(name, documentId)}--${nonce}`;
         const node: TimelineNodeRecord = { name, created, snapshotId: snapshot.id, tag, scope: 'document' };
         return { documentId, node };
     });
     const tagFailures = new Map<string, string>();
+    if (journal?.resume && progress.taggedIds.length < candidates.length) {
+        // 先核清上一次中断时可能已写入的标签，避免重打或覆盖其他快照。
+        const tagged = await repoApi.getRepoTagSnapshots(client);
+        const existing = new Map(tagged.snapshots.map(item => [item.tag, item.id]));
+        for (const { documentId, node } of candidates) {
+            const id = existing.get(node.tag);
+            if (id && id !== snapshot.id) throw new Error('恢复标签已指向其他快照，停止续接。');
+            if (id && !progress.taggedIds.includes(documentId)) progress.taggedIds = [...progress.taggedIds, documentId];
+        }
+    }
     for (const { documentId, node } of candidates) {
+        if (progress.taggedIds.includes(documentId)) continue;
         try {
             await repoApi.tagSnapshot(client, snapshot.id, node.tag);
         } catch (error) {
             tagFailures.set(documentId, errorMessage(error));
+            continue;
         }
+        progress.taggedIds = [...progress.taggedIds, documentId];
+        await save('tagging');
     }
     if (tagFailures.size) {
         // 标签响应若超时，先查实际状态，避免把已存在的标签当作失败。
@@ -323,23 +353,30 @@ export async function createDocumentTimelineNodes(
         }
     }
     const nodes = candidates.filter(({ documentId }) => !tagFailures.has(documentId));
+    progress.taggedIds = nodes.map(item => item.documentId);
+    await save(tagFailures.size ? 'tagging' : 'tags_written');
     const partialFailure: TimelineNodeCreateFailure[] = candidates.flatMap(({ documentId, node }) => {
         const message = tagFailures.get(documentId);
         return message ? [{ documentId, tag: node.tag, stage: 'tag', message, recoverableFromTag: false }] : [];
     });
     if (nodes.length) {
         let indexError = '文档时间线索引回读未发现本次节点。';
+        let indicesWritten = false;
         try {
             const latestAttrs = await readAttrs();
-            const blockAttrs = nodes.map(({ documentId, node }) => {
+            const blockAttrs = nodes.flatMap(({ documentId, node }) => {
                 if (!latestAttrs?.[documentId]) throw new Error(`无法核对文档 ${documentId} 的时间线属性。`);
                 const current = requireValidNodeIndex(latestAttrs[documentId][TIMELINE_NODE_ATTR_KEY]);
-                return { id: documentId, attrs: { [TIMELINE_NODE_ATTR_KEY]: serializeTimelineNodeRecords([...current, node]) } };
+                const existing = current.find(item => item.tag === node.tag);
+                if (existing && existing.snapshotId !== node.snapshotId) throw new Error('时间线索引已有同名异源标签，停止写入。');
+                return existing ? [] : [{ id: documentId, attrs: { [TIMELINE_NODE_ATTR_KEY]: serializeTimelineNodeRecords([...current, node]) } }];
             });
-            await client.requestWrite('/api/attr/batchSetBlockAttrs', { blockAttrs }, { timeoutMs: 15_000 });
+            if (blockAttrs.length) await client.requestWrite('/api/attr/batchSetBlockAttrs', { blockAttrs }, { timeoutMs: 15_000 });
+            indicesWritten = true;
         } catch (error) {
             indexError = errorMessage(error);
         }
+        if (indicesWritten) await save('indices_written');
         const attrs = await readAttrs().catch(error => { indexError = errorMessage(error); return undefined; });
 
         for (const { documentId, node } of nodes) {
@@ -349,6 +386,8 @@ export async function createDocumentTimelineNodes(
             }
         }
     }
+    progress.verifiedIds = progress.taggedIds.filter(id => !partialFailure.some(failure => failure.documentId === id));
+    await save(partialFailure.length ? 'readback_partial' : 'readback');
     return { snapshotId: snapshot.id, nodes, ...(partialFailure.length ? { partialFailure } : {}) };
 }
 

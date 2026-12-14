@@ -92,6 +92,7 @@ export const ProjectSnapshotSchema = z.object({
     cwd: z.string().min(1).optional().describe("Absolute current working directory supplied by the Agent host"),
     projectId: z.string().min(1).max(256).optional().describe("Exact registered project ID"),
     projectName: z.string().min(1).max(256).optional().describe("Exact normalized project display name"),
+    productOffset: z.number().int().min(0).optional().describe('按 pagination.knowledgeProducts.nextOffset 续读资料及原子，使用 summary 视图。'),
     eventLimit: z.number().int().min(1).max(100).optional().describe("Recent event limit, default 10"),
     sessionLimit: z.number().int().min(1).max(100).optional().describe("Registered session limit, default 20"),
     validateSessions: z.boolean().optional().describe("Validate local session records, default true"),
@@ -301,7 +302,11 @@ export const FsReadSchema = z.object({
     }
 });
 
+const ReferenceModeSchema = z.enum(['preserve', 'dynamic', 'static']).optional()
+    .describe('Markdown 引用默认保持单引号动态、双引号固定，裸引用补动态锚。显式转换只作用于写入的新文本。');
+
 export const FsWriteSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("write"),
     path: z.string().describe("Human-readable document path"),
     markdown: z.string().describe("Markdown content to create or write. Do not include a leading # Title; a matching create-time H1 is stripped automatically."),
@@ -332,6 +337,7 @@ const KnowledgeVerificationProofSchema = z.object({
 export type KnowledgeVerificationProof = z.infer<typeof KnowledgeVerificationProofSchema>;
 
 export const FsWriteAtomsSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal('write_atoms'),
     path: z.string().min(1).describe('已存在的目标文档路径'),
     batchId: z.string().min(1).max(128).describe('本批稳定标识，重试时使用同一批次。'),
@@ -368,6 +374,7 @@ export const FsReplaceEditSchema = z.object({
 }).strict();
 
 export const FsReplaceSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("replace"),
     path: z.string().describe("Human-readable document path to modify"),
     edit: z.union([
@@ -426,6 +433,7 @@ export const NotebookGetChildDocsSchema = z.object({
 });
 
 export const DocumentCreateSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("create"),
     notebook: z.string().describe("Notebook ID"),
     path: z.string().optional().describe("Human-readable target path, must start with / (e.g., /foo/bar). Parent paths must already exist."),
@@ -599,6 +607,7 @@ export const DocumentGetInsertionPointsSchema = z.object({
 });
 
 export const BlockInsertSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("insert"),
     dataType: z.enum(["markdown", "dom"]).optional().describe("Data format"),
     data: z.string().optional().describe("Block content"),
@@ -629,6 +638,7 @@ export const BlockInsertSchema = z.object({
 });
 
 export const BlockPrependSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("prepend"),
     dataType: z.enum(["markdown", "dom"]).describe("Data format"),
     data: z.string().describe("Block content"),
@@ -636,6 +646,7 @@ export const BlockPrependSchema = z.object({
 });
 
 export const BlockAppendSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("append"),
     dataType: z.enum(["markdown", "dom"]).describe("Data format"),
     data: z.string().describe("Block content"),
@@ -643,6 +654,7 @@ export const BlockAppendSchema = z.object({
 });
 
 export const BlockUpdateSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("update"),
     editKind: z.enum(["editorial", "substantive"]).optional().describe("仅标点或排版调整可声明 editorial，服务端独立核对"),
     dataType: z.enum(["markdown", "dom"]).optional().describe("Data format"),
@@ -652,9 +664,13 @@ export const BlockUpdateSchema = z.object({
         id: z.string().describe("Block ID"),
         dataType: z.enum(["markdown", "dom"]).describe("Data format"),
         data: z.string().describe("Replacement block content"),
-    })).min(1).optional().describe("Blocks to update"),
+        expectedType: z.enum(['p', 'h', 't']).optional().describe('稳定块更新须指明原有类型；逐项核对段落、标题或普通表格与新 Markdown 类型一致。'),
+    }).strict()).min(1).optional().describe("Blocks to update"),
 }).superRefine((value, ctx) => {
     if (Array.isArray(value.items)) {
+        if (new Set(value.items.map(item => item.id)).size !== value.items.length) {
+            ctx.addIssue({ code: 'custom', path: ['items'], message: '同一批次不能重复更新同一块。' });
+        }
         if (value.id || value.dataType || value.data !== undefined) {
             ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Provide either items or single update fields, not both.", path: ["items"] });
         }
@@ -666,6 +682,7 @@ export const BlockUpdateSchema = z.object({
 });
 
 export const BlockReplaceSchema = z.object({
+    referenceMode: ReferenceModeSchema,
     action: z.literal("replace"),
     id: z.string().describe("Block ID"),
     mode: z.literal("kramdown_raw").optional().describe("在指定段落或表格中精确替换 Markdown，可跨行内公式、代码和块引用"),
@@ -859,7 +876,7 @@ const AvSetCellValueFieldsSchema = AvSetCellValueFieldsBaseSchema.superRefine((v
     }
 });
 
-const AvCellUpdateItemSchema = z.object({
+export const AvCellUpdateItemSchema = z.object({
     rowID: z.string().describe("Row item ID"),
     columnID: z.string().describe("Column key ID"),
 }).and(AvSetCellValueFieldsSchema);
@@ -1254,10 +1271,21 @@ export const SearchSemanticSchema = z.object({
     pageSize: z.number().int().min(1).max(128).optional().describe("Results per page, default 32, maximum 128"),
 });
 
+export const SearchImpactSchema = z.object({
+    action: z.literal('impact'),
+    id: z.string().regex(/^\d{14}-[a-z0-9]{7}$/).describe('可读知识块 ID，沿依赖反查受影响的研究。'),
+    depth: z.number().int().min(1).max(4).optional().describe('依赖层数，默认 2。'),
+    limit: z.number().int().min(1).max(50).optional().describe('除根节点外最多返回的关联节点数，默认 30。'),
+}).strict();
+
 export const SearchKnowledgeSchema = z.object({
     action: z.literal("knowledge"),
-    query: z.string().min(1).describe("Knowledge query. Exact readable name/alias matches are resolved locally before the configured embedding provider is considered."),
-    projectId: z.string().trim().min(1).max(256).optional().describe('仅用于 prior_art。限定已标记项目归属的召回候选，联查可读的一跳约束。'),
+    query: z.string().min(1).optional().describe('常规知识查询和 prior_art 必填。'),
+    intent: z.enum(['reuse_opportunity', 'asset_links', 'relation_matrix']).optional().describe('跨项目复用候选、按登记文件路径反查原子或预查关系矩阵。均仅使用本地索引。'),
+    problem: z.string().trim().min(1).max(2048).optional().describe('复用候选的研究问题。'),
+    include: z.array(z.enum(['theorem','proof','algorithm','counterexample','dataset','simulation'])).min(1).max(6).optional().describe('复用候选的成果类别。'),
+    assetPath: z.string().trim().min(1).max(4096).optional().describe('精确匹配已登记的来源路径或核验产物路径。'),
+    projectId: z.string().trim().min(1).max(256).optional().describe('复用检索时指定当前项目并排除它。prior_art 和资产反查时限定来源项目。'),
     catalog: z.object({
         catalogBlockId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/),
         projectId: z.string().min(1).max(256).optional(),
@@ -1285,6 +1313,18 @@ export const SearchKnowledgeSchema = z.object({
     activeScopes: z.array(z.string().min(1)).max(50).optional().describe("Optional custom-anchor-scope values for deterministic resolution when an exact alias maps to multiple readable blocks."),
     namespaceMode: z.enum(["auto", "off"]).optional().describe("Namespace resolution mode. auto (default) probes readable name/alias anchors before semantic search; off is a diagnostic baseline for retrieval evaluation."),
     lexicalFirst: z.boolean().optional().describe("Set false to skip the local lexical pre-check and always use the embedding index; intended for retrieval-evaluation baselines. Default true: when a local keyword full-text block contains every query token, it is returned without data egress."),
+}).superRefine((v, ctx) => {
+    const fields = !v.intent ? ['query'] : v.intent === 'reuse_opportunity' ? ['problem', 'projectId']
+        : v.intent === 'asset_links' ? ['assetPath'] : [];
+    for (const field of fields) if (!v[field as keyof typeof v]) {
+        ctx.addIssue({ code: 'custom', path: [field], message: `当前检索须提供 ${field}。` });
+    }
+    const allowed = new Set(['action', 'intent', ...fields,
+        ...(v.intent === 'reuse_opportunity' ? ['include'] : []),
+        ...(v.intent !== 'relation_matrix' ? ['projectId', 'pageSize', 'paths', 'notebooks'] : [])]);
+    for (const key of Object.keys(v)) if (v.intent ? !allowed.has(key) : ['problem','include','assetPath'].includes(key)) {
+        ctx.addIssue({ code: 'custom', path: [key], message: `当前检索不适用 ${key}。` });
+    }
 });
 
 export const SearchCheckAnchorSchema = z.object({
@@ -1458,6 +1498,11 @@ export const SystemChangelogSchema = z.object({
     fromVersion: z.string().optional().describe("Previous plugin version; returns entries newer than this version"),
     limit: z.number().int().min(1).max(50).optional().describe("Maximum number of entries to return when version is omitted"),
     includeRaw: z.boolean().optional().describe("Include raw Markdown for each returned changelog entry"),
+});
+
+export const SystemGetWriteReceiptSchema = z.object({
+    action: z.literal("get_write_receipt"),
+    requestId: z.string().trim().min(1).describe('原写入的 UUIDv7，仅查询账本，不执行任何写入。'),
 });
 
 export const SystemGetVersionSchema = z.object({

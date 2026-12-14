@@ -425,7 +425,7 @@ describe('block tool', () => {
         expect(client.request).toHaveBeenCalledWith('/api/block/updateBlock', {
             id: 'block-1',
             dataType: 'dom',
-            data: '<div data-node-id="block-1" data-type="NodeParagraph">See <span data-type="block-ref" data-subtype="s" data-id="20260508123456-abcdefg">完整标题</span> and <span data-type="tag">测试标签</span></div>',
+            data: '<div data-node-id="block-1" data-type="NodeParagraph">See <span data-type="block-ref" data-subtype="d" data-id="20260508123456-abcdefg">完整标题</span> and <span data-type="tag">测试标签</span></div>',
         });
     });
 

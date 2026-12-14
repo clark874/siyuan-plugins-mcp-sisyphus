@@ -17,7 +17,7 @@ export function readResponseBudget(value: unknown): number | undefined {
 }
 
 const RECEIPT_FIELDS = [
-    'issuedRequestId', 'requestId', 'transactionState', 'preconditionField', 'stateHash', 'structureHash',
+    'preflightState', 'ready', 'lastConfirmedStage', 'resumable', 'snapshotId', 'issuedRequestId', 'requestId', 'transactionState', 'preconditionField', 'stateHash', 'structureHash',
     'valueHash', 'manifestHash', 'sourceHash', 'hashPrefixLength', 'leaseExpiresAt', 'previousHash', 'resultHash',
     'expectedField', 'ledgerState', 'revalidateRequired', 'type', 'code', 'detailCode',
     'action', 'success', 'validateOnly', 'writeSafetyMode', 'writeSafetyGuaranteed', 'writeAttempted', 'writeExecuted',
@@ -33,7 +33,7 @@ function pickReceipt(value: unknown, includeMessage = false): Record<string, unk
     return Object.fromEntries((includeMessage ? [...RECEIPT_FIELDS, 'message'] : RECEIPT_FIELDS)
         .filter((key) => typeof object[key] === 'boolean' || typeof object[key] === 'number'
             || key === 'writeExecuted' && object[key] === null
-            || typeof object[key] === 'string' && Buffer.byteLength(object[key] as string) <= (key === 'message' ? 320 : 160))
+            || typeof object[key] === 'string' && Buffer.byteLength(object[key] as string) <= (key === 'message' ? 320 : 220))
         .map((key) => [key, object[key]]));
 }
 
@@ -70,6 +70,8 @@ export function applyResponseBudget<T extends {
             documentCount: Array.isArray(checkpoint.documentIds) ? checkpoint.documentIds.length : undefined }
         : undefined;
     const reduced = {
+        ...(payload?.credentials ? { credentials: payload.credentials } : {}),
+        ...(payload?.receiptQuery ? { receiptQuery: payload.receiptQuery } : {}),
         ...(autoCheckpoint ? { autoCheckpoint } : {}),
         ...(payload?.error ? { error: pickReceipt(payload.error, true) } : {}),
         ...(payload?.safety ? { safety: pickReceipt(payload.safety) } : {}),

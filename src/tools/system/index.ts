@@ -10,6 +10,7 @@ import {
     SystemChangelogSchema,
     SystemGetCurrentTimeSchema,
     SystemGetVersionSchema,
+    SystemGetWriteReceiptSchema,
 } from '../../core/types';
 import { defineTool } from '../internal/define-tool';
 import { createZodActionVariant, type ActionVariant, type ToolResult } from '../internal/shared';
@@ -19,6 +20,7 @@ export const SYSTEM_TOOL_NAME = 'system';
 
 export const SYSTEM_VARIANTS: ActionVariant<SystemAction>[] = [
     createZodActionVariant('changelog', SystemChangelogSchema, 'Read the bundled plugin changelog with structured personalization-impact hints.'),
+    createZodActionVariant('get_write_receipt', SystemGetWriteReceiptSchema, '按原请求编号核对写入结果、恢复点阶段和待补文档。未找到回执不能证明写入未发生。'),
     createZodActionVariant('get_version', SystemGetVersionSchema, '返回思源内核版本与运行中的 Sisyphus 版本；直连 CLI 返回已安装清单版本。'),
     createZodActionVariant('get_current_time', SystemGetCurrentTimeSchema, 'Get the current system time.'),
     createZodActionVariant('bootstrap', SystemBootstrapSchema, '刷新思源连接、权限和能力。已知任务入口时可用 brief=true，只取版本、权限、笔记本和写安全信息。调用本身只读。'),

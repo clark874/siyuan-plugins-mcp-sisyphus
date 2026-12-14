@@ -651,8 +651,8 @@ async function replaceDocumentBlocksSafely(
     };
 }
 
-export async function previewFsReplace(client: Parameters<FsActionHandler>[0]['client'], permMgr: Parameters<FsActionHandler>[0]['permMgr'], documentId: string, edit: unknown) {
-    const edits = await normalizeReplaceEditsRefs(client, permMgr, (Array.isArray(edit) ? edit : [edit]) as Array<{ old: string; new: string; replace_all?: boolean }>, 'fs.replace');
+export async function previewFsReplace(client: Parameters<FsActionHandler>[0]['client'], permMgr: Parameters<FsActionHandler>[0]['permMgr'], documentId: string, edit: unknown, referenceMode?: 'dynamic' | 'static' | 'preserve') {
+    const edits = await normalizeReplaceEditsRefs(client, permMgr, (Array.isArray(edit) ? edit : [edit]) as Array<{ old: string; new: string; replace_all?: boolean }>, 'fs.replace', referenceMode);
     return (await replaceDocumentBlocksSafely(client, documentId, edits, true)).diffPreview;
 }
 
@@ -1035,7 +1035,7 @@ export async function prepareFsWrite(
     }
 
     if (!existing) {
-        const markdown = stripRedundantTitleHeading(await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown, 'fs.write'), target.title);
+        const markdown = stripRedundantTitleHeading(await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown, 'fs.write', { referenceMode: parsed.referenceMode }), target.title);
         encodeKernelJson('/api/filetree/createDocWithMd', { notebook: target.notebook, path: target.hPath, markdown });
         return { type: 'create', target, markdown } as const;
     }
@@ -1044,7 +1044,7 @@ export async function prepareFsWrite(
         throw new Error(`Document already exists at "${existing.canonicalPath}". Pass overwrite=true to replace its body.`);
     }
 
-    const markdown = await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown, 'fs.write');
+    const markdown = await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown, 'fs.write', { referenceMode: parsed.referenceMode });
     if (markdown.trim().length > 0) {
         // 覆盖先删除旧块，因此必须提前核对追加正文的实际请求体。
         encodeKernelJson('/api/block/appendBlock', { dataType: 'markdown', data: markdown, parentID: existing.id });
@@ -1143,7 +1143,7 @@ const handleReplace: FsActionHandler = async ({ client, permMgr, rawArgs }) => {
     const denied = await ensurePermissionForNotebook(permMgr, scope.notebook, 'write');
     if (denied) return denied;
 
-    const edits = await normalizeReplaceEditsRefs(client, permMgr, Array.isArray(parsed.edit) ? parsed.edit : [parsed.edit], 'fs.replace');
+    const edits = await normalizeReplaceEditsRefs(client, permMgr, Array.isArray(parsed.edit) ? parsed.edit : [parsed.edit], 'fs.replace', parsed.referenceMode);
     const replaceResult = await replaceDocumentBlocksSafely(client, scope.id, edits);
     const { summary, changedBlockCount, changedMarkdown, skippedComplexBlocks } = replaceResult;
     const changed = changedBlockCount > 0;

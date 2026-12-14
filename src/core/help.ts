@@ -136,6 +136,8 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
+    audit_integrity: '按 projectId 交叉核查资料身份、知识目录、原子、关系、入口及投影。未覆盖项见 unverified。默认查登记的核心文件，可传 sourcePaths 指定清单相对路径。',
+    compile_milestone: '已有知识页传 path、milestone、projectId、atoms。relations 端点可用 $条目键。严格预检后提交，相同参数及请求号续接。恢复点未确认停止。',
     snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
     advance_projection: '按严格预检推进权威状态块。旧段落仅推进游标时传 cursorOnly=true。versions 只写状态块。跨线引用用 sourceWorkstream，cursorAction=unchanged_cross_workstream 表示目标本线游标和时间保持原值。',
@@ -145,6 +147,7 @@ export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
     fulltext: '别名 search_index。查思源全文索引。多词关键词首窗为空时尝试词元 OR，并说明实际词元覆盖。指定文档的 Markdown 原行匹配用 fs.search。',
     semantic: 'Returns candidates from the configured embedding index; verify source attributes before reuse.',
     knowledge: '自然语言探索用 hybrid，向量超时保留本地命中。立项前用 prior_art 与 projectId 核对已有成果、关联警告及裁决，回读原块和凭据，空结果不足以判定新颖性。',
+    impact: '按 id 追踪直接和间接依赖、普通提及与更正处理。knowledge 可按 intent 查询 reuse_opportunity、asset_links、relation_matrix。',
     list_atoms: '按 projectId、rootIds、atomTypes、workstream、verificationStatus 分页读取可读原子的元数据和短预览。查重和选择关系端点均可用。',
     check_anchor: '写入前用 candidates=["词元"] 和 candidateKind="name"|"alias" 检查命名碰撞。用 candidateKind="prior_art" 和 projectId 核对同项目的先例锚点变体，如 breusch1999:moment-redundancy。拆分后最多 50 项。',
     query_sql: '仅接受只读 SELECT，支持以 SELECT 结束的 WITH。请用 LIMIT、maxRows 或 maxBytes 限制输出。显式列清单原样返回；通配查询精简时会列出 omittedColumns。原子清单优先用 search.list_atoms，断链检查用 search.list_invalid_refs。',
@@ -176,6 +179,7 @@ export const TIMELINE_ACTION_HINTS: Partial<Record<TimelineAction, string>> = {
 export const SYSTEM_ACTION_HINTS: Partial<Record<SystemAction, string>> = {
     changelog: 'Read one version or changes since a known previous plugin version.',
     bootstrap: '刷新实时权限。已知场景时用 brief=true，取版本、笔记本和写安全摘要；首次发现能力时用完整启动。',
+    get_write_receipt: '超时后按原 requestId 查询最后确认阶段。未查到不代表未执行，禁止换号盲重试。',
     audit_environment: '报告脱敏配置键和扩展包数量。本机排障可显式传 includeWorkspacePath=true，路径不可用时返回 null。',
     validate_source_audit: 'Validates a frozen external source-audit handoff.',
 };

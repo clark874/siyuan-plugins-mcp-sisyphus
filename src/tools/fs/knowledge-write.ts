@@ -11,8 +11,8 @@ import { VERIFIED_WRITE_STATE_HASH, hashWriteState, writeHashDigest } from '../.
 import { safetyError } from '../../core/write-safety-ledger';
 import type { ToolActionHandler } from '../internal/define-tool';
 import { resolveFsScopePath } from '../internal/helpers/fs-path';
-import { normalizeBlockRefQuoteStyle, assertSafeBlockReferenceMarkdown, toEditableMarkdownBlock } from '../internal/kramdown-safe';
-import { assertMarkdownInput } from '../internal/markdown-input';
+import { assertSafeBlockReferenceMarkdown, toEditableMarkdownBlock } from '../internal/kramdown-safe';
+import { assertMarkdownInput, normalizeMarkdownInputRefs } from '../internal/markdown-input';
 import { createJsonResult } from '../internal/shared';
 import { applyUiRefresh } from '../internal/ui-refresh';
 
@@ -79,12 +79,11 @@ function singleParagraph(markdown: string, action: string) {
     if (/[\x00-\x1f\x7f]|\{:[\s\w]|!\[|<\/?[A-Za-z][^>]*>|<!--|\{\{/u.test(markdown)) {
         throw new Error('每条知识记录须是单段 Markdown，属性只能通过 attrs 设置。');
     }
-    const normalized = normalizeBlockRefQuoteStyle(markdown);
-    assertSafeBlockReferenceMarkdown(normalized, action);
-    return normalized;
+    assertSafeBlockReferenceMarkdown(markdown, action);
+    return markdown;
 }
 
-function atomId(documentId: string, batchId: string, index: number, itemKey?: string): string {
+export function atomId(documentId: string, batchId: string, index: number, itemKey?: string): string {
     return stableId(documentId, ['atom', batchId, itemKey === undefined ? index : ['itemKey', itemKey]]);
 }
 
@@ -138,9 +137,10 @@ function normalizeRelationAnchors(markdown: string, attrs: Record<string, string
 
 async function sameMarkdown(client: SiYuanClient, existing: string, proposed: string): Promise<boolean> {
     if (existing === proposed) return true;
-    // HTML 预览保留了引用显示文本，但不保证保留目标 ID，必须独立比较引用目标。
-    const refIds = (text: string) => [...text.matchAll(/\(\((\d{14}-[a-z0-9]{7})(?=\s|\)\))/gu)].map(match => match[1]);
-    if (JSON.stringify(refIds(existing)) !== JSON.stringify(refIds(proposed))) return false;
+    // HTML 预览可能丢掉引用目标和引号类型，不能用它证明静态与动态引用相同。
+    const refs = (text: string) => [...text.matchAll(/\(\((\d{14}-[a-z0-9]{7})(?:\s+(['"])(.*?)\2)?\)\)/gu)]
+        .map(([, id, quote, anchor]) => [id, quote, quote === '"' ? anchor : null]);
+    if (JSON.stringify(refs(existing)) !== JSON.stringify(refs(proposed))) return false;
     const paragraphs = await Promise.all([markup(client, existing), markup(client, proposed)]);
     const normalized = paragraphs.map(html => {
         const body = html.match(/^<p(?:\s+id="\d{14}-[a-z0-9]{7}"\s+updated="\d{14}")?>((?:(?!<\/?p\b)[\s\S])*)<\/p>$/u)?.[1];
@@ -202,7 +202,8 @@ async function prepare(
         const verifiedContexts = new Set<string>();
         for (const [index, atom] of atoms.entries()) {
             try {
-                const item = makeAtom(scope.id, batch!.batchId, index, atom);
+                const markdown = await normalizeMarkdownInputRefs(client, permMgr, atom.markdown, 'fs.write_atoms', { referenceMode: batch!.referenceMode });
+                const item = makeAtom(scope.id, batch!.batchId, index, { ...atom, markdown });
                 if (item.attrs['custom-verification-status'] === 'execution-verified') {
                     await validateExecutionVerification(client, permMgr, item.attrs, verifiedContexts);
                 }
@@ -235,7 +236,7 @@ async function prepare(
             continue;
         }
         const saved = attrs?.[item.id];
-        const savedMarkdown = child.markdown ? normalizeBlockRefQuoteStyle(child.markdown.trim()) : '';
+        const savedMarkdown = child.markdown?.trim() ?? '';
         const existing = relation ? normalizeRelationAnchors(savedMarkdown, item.attrs) : savedMarkdown;
         const contentsMatch = existing && await sameMarkdown(client, existing, item.markdown);
         if (child.type !== 'p' || !contentsMatch || !saved || Object.entries(item.attrs).some(([key, value]) => saved[key] !== value)) {
@@ -371,15 +372,15 @@ async function observeAtomWrite(client: SiYuanClient, plan: Awaited<ReturnType<t
 
     const bodyUnverifiedIds: string[] = [];
     let normalizedByLute = false;
-    const changedBodies = items.filter(item => normalizeBlockRefQuoteStyle(observed.get(item.id)?.trim() ?? '') !== item.markdown);
+    const changedBodies = items.filter(item => (observed.get(item.id)?.trim() ?? '') !== item.markdown);
     const savedBodies = changedBodies.length
         ? await blocks.getBlockKramdowns(client, changedBodies.map(item => item.id)).catch(() => undefined)
         : undefined;
     for (const item of changedBodies) {
         const kramdown = savedBodies?.[item.id];
-        const saved = normalizeBlockRefQuoteStyle((typeof kramdown === 'string'
+        const saved = (typeof kramdown === 'string'
             ? toEditableMarkdownBlock({ kramdown, type: 'p' })
-            : observed.get(item.id) ?? '').trim());
+            : observed.get(item.id) ?? '').trim();
         if (saved === item.markdown) continue;
         // 正文核对与落盘确认分开。有稳定身份和属性的块不能回到待写列表。
         if (saved && await sameMarkdown(client, saved, item.markdown).catch(() => false)) normalizedByLute = true;
@@ -427,7 +428,8 @@ export const handleKnowledgeFsWrite: ToolActionHandler = async ({ client, permMg
 
     let observed = plan;
     let lastError: unknown = appendError;
-    // 关系索引可能晚于文档树落盘数秒，不能拿即时索引空表当作写入失败。
+    // 同一次追加的关系共用一次索引同步。同步请求失败时仍按原有方式核对两端引用。
+    await client.requestWrite('/api/sqlite/flushTransaction', {}).catch(() => undefined);
     const delays = [0, 100, 200, 400, 800];
     for (const delay of delays) {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));

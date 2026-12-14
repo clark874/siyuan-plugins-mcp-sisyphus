@@ -1,3 +1,4 @@
+import { TIMELINE_JOURNAL, type TimelineJournal } from '../../core/write-safety-ledger';
 import type { TimelineAction } from '../../core/config';
 import { checkBlockExist } from '../../api/block';
 import { isAutoCheckpointLabel, isAutoCheckpointTag } from '../../core/auto-checkpoint';
@@ -74,11 +75,12 @@ const timelineTool = defineTool<TimelineAction>({
             const { parsed, documentIds, denied } = await prepareTimelineCreate({ client, permMgr, rawArgs });
             if (denied) return denied;
             if (parsed.scope === 'document') {
+                const journal = (rawArgs as { [TIMELINE_JOURNAL]?: TimelineJournal })[TIMELINE_JOURNAL];
                 if (parsed.documentIds) {
-                    return createJsonResult(await createDocumentTimelineNodes(client, parsed.name, documentIds));
+                    return createJsonResult(await createDocumentTimelineNodes(client, parsed.name, documentIds, journal));
                 }
                 const [documentId] = documentIds;
-                const result = await createTimelineNode(client, parsed);
+                const result = await createTimelineNode(client, parsed, journal);
                 return applyUiRefresh(
                     client,
                     createJsonResult({

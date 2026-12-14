@@ -42,6 +42,7 @@ export interface McpProbeResult {
     bootstrapCompleted: boolean;
     toolCount?: number;
     schemaVersion?: number;
+    runningVersion?: string;
 }
 
 const DEFAULT_REQUIRED_TOOLS = ['system'];
@@ -85,7 +86,7 @@ function parseBootstrapResult(result: unknown): unknown {
     }
 }
 
-function validateBootstrap(value: unknown): { issue?: DiagnosticCode; schemaVersion?: number } {
+function validateBootstrap(value: unknown): { issue?: DiagnosticCode; schemaVersion?: number; runningVersion?: string } {
     if (!value || typeof value !== 'object') return { issue: 'bootstrap_schema_mismatch' };
     const bootstrap = value as Record<string, unknown>;
     const schemaVersion = typeof bootstrap.schemaVersion === 'number' ? bootstrap.schemaVersion : undefined;
@@ -99,7 +100,8 @@ function validateBootstrap(value: unknown): { issue?: DiagnosticCode; schemaVers
     if ((toolConfiguration as Record<string, unknown>).current !== true) {
         return { issue: 'tool_configuration_stale', schemaVersion };
     }
-    return { schemaVersion };
+    return { schemaVersion, runningVersion: bootstrap.pluginVersionSource === 'running_bundle' && typeof bootstrap.pluginVersion === 'string'
+        ? bootstrap.pluginVersion : undefined };
 }
 
 function defaultCreateSession(options: McpProbeOptions): McpProbeSession {
@@ -180,6 +182,7 @@ export async function probeMcpGateway(
             bootstrapCompleted,
             toolCount: tools.length,
             schemaVersion: validation.schemaVersion,
+            runningVersion: validation.runningVersion,
         };
     } finally {
         await session.close().catch(() => undefined);

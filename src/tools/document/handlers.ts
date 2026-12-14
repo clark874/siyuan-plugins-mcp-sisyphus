@@ -363,7 +363,7 @@ const handleCreate: DocumentActionHandler = async ({ client, permMgr, rawArgs })
     }
     let path = parsed.path ?? normalizeChildDocPath(parentPath ?? '/', parsed.title!);
     const markdown = stripRedundantTitleHeading(
-        await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown ?? '', 'document.create'),
+        await normalizeMarkdownInputRefs(client, permMgr, parsed.markdown ?? '', 'document.create', { referenceMode: parsed.referenceMode }),
         parsed.title ?? deriveTitleFromCreatePath(path),
     );
     const created = structured ? await documentApi.createDocByParent(client, parsed.notebook, parentID ?? null, parsed.title!, markdown, parsed.expectedParentRevision) : undefined;

@@ -172,6 +172,7 @@ export function listAllTools(config: ToolConfig, runtime?: OfficialMcpRuntime): 
                 // deliberately conservative; action-level semantics remain
                 // documented in the discriminated input schema and help.
                 readOnlyHint: cat === 'literature' || (cat === 'project'
+                    && config.project.actions.compile_milestone !== true
                     && config.project.actions.sync_mindmap !== true
                     && config.project.actions.advance_projection !== true
                     && config.project.actions.archive_progress !== true),
@@ -249,7 +250,7 @@ function decorateStrictWriteSchema(category: ToolCategory, descriptor: ToolDescr
     };
     properties.validateOnly = {
         type: 'boolean',
-        description: 'Protocol check only; never writes. Every strict mutation returns issuedRequestId. Guarded mutations also return a temporary hash credential; request-id-only additive mutations do not.',
+        description: 'Protocol check only; never writes. 仅 ready 返回提交凭据，blocked 或 no_change 应停止。 Guarded mutations also return a temporary hash credential; request-id-only additive mutations do not.',
     };
     for (const field of Object.values(PRECONDITION_FIELD)) {
         properties[field] = {

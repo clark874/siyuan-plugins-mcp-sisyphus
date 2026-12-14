@@ -228,6 +228,7 @@ function slimSuccessObject(payload: Record<string, unknown>, ctx: SlimContext): 
 }
 
 function slimObject(payload: Record<string, unknown>, ctx: SlimContext): Record<string, unknown> {
+    if (payload.preflightState || payload.receiptQuery || payload.action === 'compile_milestone') return payload;
     if (isRecord(payload.error)) {
         if (ctx.category === 'file' && isRecord(payload.approval)) return { ...payload, error: slimError(payload.error) };
         return { error: slimError(payload.error), ...(isRecord(payload.safety) ? { safety: payload.safety } : {}) };

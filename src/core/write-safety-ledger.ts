@@ -16,6 +16,25 @@ export type WriteLedgerState =
     | 'unknown'
     | 'failed_before_execute';
 
+export interface TimelineProgress {
+    lastConfirmedStage: 'documents_checked' | 'snapshot_created' | 'tagging' | 'tags_written' | 'indices_written' | 'readback_partial' | 'readback';
+    nonce: string;
+    created: number;
+    snapshotId?: string;
+    taggedIds: string[];
+    verifiedIds: string[];
+}
+
+export const TIMELINE_JOURNAL = Symbol('timeline-journal');
+export interface TimelineJournal {
+    resume?: TimelineProgress;
+    save(progress: TimelineProgress): Promise<void>;
+}
+
+export function receiptQuery(requestId: string) {
+    return { tool: 'system', action: 'get_write_receipt', requestId };
+}
+
 export interface WriteLedgerEntry {
     requestId: string;
     tool: ToolCategory;
@@ -25,6 +44,7 @@ export interface WriteLedgerEntry {
     state: WriteLedgerState;
     createdAt: number;
     updatedAt: number;
+    progress?: TimelineProgress;
     result?: Record<string, unknown>;
 }
 
@@ -42,6 +62,13 @@ export class WriteSafetyLedger {
 
     constructor(client: SiYuanClient) {
         this.client = client;
+    }
+
+    // 查询从已持久化版本取数，不触发迁移，也不依赖当前进程的账本缓存。
+    async lookup(requestId: string): Promise<WriteLedgerEntry | undefined> {
+        assertFreshUuidV7(requestId);
+        const ledger = await this.readLedger(WRITE_SAFETY_LEDGER_PATH) ?? await this.readLedger(LEGACY_LEDGER_PATH);
+        return ledger?.entries.find(item => item.requestId === requestId && Date.now() - item.createdAt <= WRITE_SAFETY_LEDGER_TTL_MS);
     }
 
     async inspect(
@@ -80,6 +107,7 @@ export class WriteSafetyLedger {
             }
             const next: WriteLedgerEntry = {
                 ...entry,
+                progress: entry.progress ?? previous?.progress,
                 targetIds: [...entry.targetIds].sort(),
                 createdAt: entry.createdAt ?? previous?.createdAt ?? now,
                 updatedAt: now,

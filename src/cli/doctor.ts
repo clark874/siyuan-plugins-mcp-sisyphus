@@ -9,6 +9,8 @@ import { loadFileConfig, resolveConfig } from './config';
 import { probeMcpGateway, type DiagnosticCode, type McpProbeResult } from './mcp-probe';
 import { REQUIRED_PLUGIN_MANIFEST_PATH, REQUIRED_PLUGIN_NAME } from './plugin-check';
 
+declare const __CLI_VERSION__: string;
+
 export type DoctorClient = 'zcode' | 'kimi' | 'auto';
 
 export interface DoctorCheck {
@@ -24,6 +26,10 @@ export interface DoctorReportInput {
     issues: DiagnosticCode[];
     ready: boolean;
     mcp?: McpProbeResult;
+    installedVersion?: string;
+    cliVersion?: string;
+    runningVersion?: string;
+    reloadRequired?: boolean;
 }
 
 export interface DoctorReport extends DoctorReportInput {
@@ -46,6 +52,10 @@ const HTTP_SETTINGS_API_PATH = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/
 export function buildDoctorReport(input: DoctorReportInput): DoctorReport {
     return {
         schemaVersion: 1,
+        cliVersion: typeof __CLI_VERSION__ === 'string' ? __CLI_VERSION__ : undefined,
+        runningVersion: input.mcp?.runningVersion,
+        reloadRequired: input.installedVersion && input.mcp?.runningVersion
+            ? input.installedVersion !== input.mcp.runningVersion : undefined,
         status: input.ready ? 'ready' : 'degraded',
         access: {
             reads: 'direct_api',
@@ -141,6 +151,7 @@ function checkHostConfiguration(client: DoctorClient, gateway: GatewaySettings):
 }
 
 export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorReport> {
+    let installedVersion: string | undefined;
     const selectedClient = cli.client ?? 'auto';
     const checks: DoctorCheck[] = [];
     const issues: DiagnosticCode[] = [];
@@ -159,16 +170,17 @@ export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorRepor
         const issue = classifyKernelError(error);
         issues.push(issue);
         checks.push({ name: 'kernel', status: 'failed', issue });
-        return buildDoctorReport({ client: selectedClient, checks, issues, ready: false });
+        return buildDoctorReport({ client: selectedClient, installedVersion, checks, issues, ready: false });
     }
 
     try {
-        const manifest = JSON.parse(await client.readFile(REQUIRED_PLUGIN_MANIFEST_PATH)) as { name?: unknown };
+        const manifest = JSON.parse(await client.readFile(REQUIRED_PLUGIN_MANIFEST_PATH)) as { name?: unknown; version?: unknown };
         if (manifest.name !== REQUIRED_PLUGIN_NAME) throw new Error('manifest mismatch');
+        if (typeof manifest.version === 'string') installedVersion = manifest.version;
     } catch {
         issues.push('plugin_not_installed');
         checks.push({ name: 'plugin', status: 'failed', issue: 'plugin_not_installed' });
-        return buildDoctorReport({ client: selectedClient, checks, issues, ready: false });
+        return buildDoctorReport({ client: selectedClient, installedVersion, checks, issues, ready: false });
     }
 
     try {
@@ -176,7 +188,7 @@ export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorRepor
     } catch {
         issues.push('plugin_not_ready');
         checks.push({ name: 'plugin', status: 'failed', issue: 'plugin_not_ready' });
-        return buildDoctorReport({ client: selectedClient, checks, issues, ready: false });
+        return buildDoctorReport({ client: selectedClient, installedVersion, checks, issues, ready: false });
     }
     checks.push({ name: 'plugin', status: 'ok' });
 
@@ -189,7 +201,7 @@ export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorRepor
     if (!gateway) {
         issues.push('gateway_not_running');
         checks.push({ name: 'gateway', status: 'failed', issue: 'gateway_not_running' });
-        return buildDoctorReport({ client: selectedClient, checks, issues, ready: false });
+        return buildDoctorReport({ client: selectedClient, installedVersion, checks, issues, ready: false });
     }
 
     const mcp = await probeMcpGateway({ url: gateway.url, token: gateway.token, timeoutMs: 3000 });
@@ -206,7 +218,7 @@ export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorRepor
     if (hostCheck.issue) issues.push(hostCheck.issue);
 
     return buildDoctorReport({
-        client: selectedClient,
+        client: selectedClient, installedVersion,
         checks,
         issues,
         ready: mcp.ready && hostCheck.status !== 'failed',
@@ -217,6 +229,8 @@ export async function diagnoseConnectivity(cli: ParsedArgs): Promise<DoctorRepor
 function renderHumanReport(report: DoctorReport): string {
     const lines = [
         `Sisyphus doctor: ${report.status}`,
+        `磁盘插件 ${report.installedVersion ?? '未知'}，网关运行版 ${report.runningVersion ?? '未知'}，CLI ${report.cliVersion ?? '未知'}`,
+        report.reloadRequired ? '插件版本不一致，请手动重载后重新核验。' : '网关可用性与宿主会话挂载分别核对。',
         'CLI reads: direct SiYuan API',
         'Strict writes: MCP coordinator',
         'Host session mount: not_observable',

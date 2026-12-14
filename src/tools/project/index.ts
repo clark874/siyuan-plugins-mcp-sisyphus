@@ -6,6 +6,8 @@ import { getVersion } from '../../api/system';
 import { hashWriteState, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safety-hash';
 import { KNOWLEDGE_PROTOCOL, readKnowledgeUpdateLedger } from '../../core/knowledge-update';
 import { readKnowledgeRelations } from '../../core/knowledge-relations';
+import { auditIntegrity, AuditIntegritySchema } from './integrity';
+import { CompileMilestoneSchema } from './milestone';
 import { discoverProjectKnowledgeCatalogs } from './knowledge-catalog';
 import { executeMindmapPlan, isMissingMindmapRoot, readMindmapPlan, ProjectMindmapBlockedError, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
 import { advanceProjectProjection, archiveProjectProgress, readWorkingProjection } from './progress-write';
@@ -447,7 +449,7 @@ function filteredAttrs(attrs: Record<string, string>): Record<string, string> {
 }
 
 /** 只在对外响应层压缩，导图和诊断始终使用完整快照。 */
-function summarizeSnapshot(value: Record<string, unknown>): Record<string, unknown> {
+function summarizeSnapshot(value: Record<string, unknown>, productOffset = 0): Record<string, unknown> {
     const fields: Array<{ path: string; total: number; returned: number; kind: string }> = [];
     let changedFieldCount = 0;
     const record = (path: string, total: number, returned: number, kind: string) => {
@@ -467,7 +469,8 @@ function summarizeSnapshot(value: Record<string, unknown>): Record<string, unkno
         if (Array.isArray(item)) {
             const limit = ['events', 'sessions', 'knowledgeProducts', 'artifacts', 'projections.workstreams', 'localProbeBaseline.tierA'].includes(path) ? 20 : item.length;
             record(path, item.length, Math.min(item.length, limit), 'items');
-            return item.slice(0, limit).map((child, index) => summarize(child, `${path}[${index}]`));
+            const offset = path === 'knowledgeProducts' ? productOffset : 0;
+            return item.slice(offset, offset + limit).map((child, index) => summarize(child, `${path}[${index}]`));
         }
         if (item && typeof item === 'object') {
             return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, summarize(child, path ? `${path}.${key}` : key)]));
@@ -483,6 +486,12 @@ function summarizeSnapshot(value: Record<string, unknown>): Record<string, unkno
                 : result[name];
             if (!Array.isArray(rows)) continue;
             page.returned = rows.length;
+            if (name === 'knowledgeProducts') {
+                const next = productOffset + rows.length;
+                const hasMore = next < Number(page.total);
+                Object.assign(page, { offset: productOffset, hasMore, complete: page.totalExact !== false && !hasMore, nextOffset: hasMore ? next : null });
+                continue;
+            }
             page.hasMore = page.hasMore === true || (typeof page.total === 'number' && rows.length < page.total);
             if (name !== 'diagnostics' && typeof page.limit === 'number') page.limit = Math.min(page.limit, 20);
         }
@@ -841,10 +850,10 @@ async function buildSnapshot(
     }
     // 只查显式项目归属和资料角色；不按全库 name/alias 推断来源。
     const sourceRows: BlockRow[] = [];
-    for (let offset = 0; ; offset += 200) {
-        const rows = await searchApi.querySQL(client, `SELECT b.id, b.box, b.content, b.updated, b.hpath FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name IN ('custom-source-project-id','custom-provenance-project-id') AND value='${escapedProjectId}') AND b.id IN (SELECT block_id FROM attributes WHERE name='custom-source-role' AND value IN ('source-document','source-entry')) ORDER BY b.id LIMIT 200 OFFSET ${offset}`);
+    for (let offset = 0; ; offset += 60) {
+        const rows = await searchApi.querySQL(client, `SELECT b.id, b.box, b.content, b.updated, b.hpath FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name IN ('custom-source-project-id','custom-provenance-project-id') AND value='${escapedProjectId}') AND b.id IN (SELECT block_id FROM attributes WHERE name='custom-source-role' AND value IN ('source-document','source-entry')) ORDER BY b.id LIMIT 60 OFFSET ${offset}`);
         sourceRows.push(...rows.map(asBlockRow).filter((row): row is BlockRow => Boolean(row)));
-        if (rows.length < 200) break;
+        if (rows.length < 60) break;
     }
     const markMissingSource = markMissing('project_source');
     const readableSourceIds = await readableIds(client, permMgr, sourceRows.filter((row) => row.box && permMgr.canRead(row.box)).map((row) => row.id), markMissingSource);
@@ -867,7 +876,7 @@ async function buildSnapshot(
         id => eventsByTarget.has(id) ? markMissingTarget(id) : markMissingSource(id));
     const readableAtomIds = candidateAtomIds.filter(id => !missingIds.has(id));
     const atomRows: unknown[] = [];
-    for (const ids of chunks(readableAtomIds, 200)) {
+    for (const ids of chunks(readableAtomIds, 60)) {
         atomRows.push(...await searchApi.querySQL(client, `SELECT id, content, markdown, updated, hpath FROM blocks WHERE id IN (${ids.map((id) => `'${escapeSqlString(id)}'`).join(',')})`));
     }
     const atomRowsById = new Map(atomRows.map((row) => [rowId(row), row as Record<string, string>]));
@@ -1015,7 +1024,7 @@ async function buildSnapshot(
             events: { total: scopedEvents.length, totalExact: chronologyComplete, limit: eventLimit, hasMore: scopedEvents.length > eventLimit || !chronologyComplete },
             sessions: { total: readableSessions.length, totalExact: sessionCandidates.length < 100, limit: sessionLimit, hasMore: readableSessions.length > sessionLimit },
             artifacts: { total: artifactEntries.length, limit: 100, hasMore: artifactEntries.length > 100 },
-            knowledgeProducts: { total: knowledgeProducts.length, hasMore: false },
+            knowledgeProducts: { total: knowledgeProducts.length, totalExact: chronologyComplete, hasMore: false, complete: chronologyComplete, nextOffset: null },
             workstreams: { total: workstreams.length, hasMore: false },
             diagnostics: { total: diagnostics.length, limit: 500, hasMore: !chronologyComplete },
         },
@@ -1040,6 +1049,8 @@ async function buildSnapshot(
 }
 
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
+    createZodActionVariant('audit_integrity', AuditIntegritySchema, '只读核查清单、资料、目录、原子、关系、进度和入口的实际覆盖。'),
+    createZodActionVariant('compile_milestone', CompileMilestoneSchema, '批次归档和知识化。按阶段提交，恢复点未确认立即停止；同请求编号续接。'),
     createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态。compact 核对当前状态和事件头，working_set 供项目接续。'),
     createZodActionVariant('sync_mindmap', ProjectSyncMindmapSchema, '在既有项目进度页生成或增量同步原生思维导图；要求思源 3.8.6，人工修改冲突时停止。'),
     createZodActionVariant('advance_projection', ProjectAdvanceProjectionSchema, '用已登记的最新事件更新权威状态。cursorOnly=true 可只推进旧段落状态的事件游标。'),
@@ -1065,6 +1076,20 @@ const projectTool = defineTool<ProjectAction>({
         },
     },
     handlers: {
+        compile_milestone: async () => { throw new Error('阶段编译需要严格写入网关。'); },
+        audit_integrity: async ({ client, rawArgs, permMgr }) => {
+            const args = AuditIntegritySchema.parse(rawArgs);
+            const config = await loadToolConfigFromApiFileWithStatus(client);
+            const file = config.ok && config.config.file.enabled && config.config.file.actions.read_project_source;
+            const av = config.ok && config.config.av.enabled && config.config.av.actions.get;
+            const result = await buildSnapshot(client, permMgr, { action: 'snapshot', projectId: args.projectId, view: 'full', validateSessions: false }, { allowed: !!file });
+            if ('denied' in result && result.denied) return result.denied as ToolResult;
+            if (!('knowledgeProducts' in result) || !result.knowledgeProducts || !result.project?.hubBlockId) {
+                return createJsonResult({ action: args.action, confirmedIssues: [], unverified: [{ code: 'project_unavailable' }], coverage: {}, repairPlan: [] });
+            }
+            return createJsonResult(await auditIntegrity(client, permMgr, args, result.project.hubBlockId, result.knowledgeProducts,
+                result.diagnostics ?? [], !!file, !!av));
+        },
         sync_mindmap: async ({ client, rawArgs, permMgr }) => {
             const parsed = ProjectSyncMindmapSchema.parse(rawArgs);
             const plan = await projectMindmapPlan(client, permMgr, parsed.projectId, parsed.display, parsed.allowStaleWorkstreams, parsed.rebindIfMissing).catch(error => {
@@ -1162,7 +1187,7 @@ const projectTool = defineTool<ProjectAction>({
                     listedAtoms: atoms.length,
                 } } : {}),
             };
-            return createJsonResult((parsed.view ?? 'summary') === 'summary' ? summarizeSnapshot(response) : response);
+            return createJsonResult((parsed.view ?? 'summary') === 'summary' ? summarizeSnapshot(response, parsed.productOffset) : response);
         },
     },
 });

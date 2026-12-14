@@ -434,7 +434,7 @@ describe('fs tool', () => {
         const result = await callFsTool(client, { action: 'read', path: '/Notebook/Doc 1' }, fsConfig(), createPermMgr());
         const parsed = parseResult(result);
 
-        expect(parsed.content).toBe("See ((20240601010101-abcdefg '目标文档'))");
+        expect(parsed.content).toBe('See ((20240601010101-abcdefg "目标文档"))');
         expect(parsed.content).not.toContain('[^');
     });
 
@@ -2028,7 +2028,7 @@ describe('fs tool', () => {
                 if (endpoint === '/api/block/getBlockDOM') {
                     return {
                         id: 'block-1',
-                        dom: '<div data-node-id="block-1" data-type="NodeParagraph">See <span data-type="block-ref" data-subtype="s" data-id="20240601010101-abcdefg">旧文档</span></div>',
+                        dom: '<div data-node-id="block-1" data-type="NodeParagraph">See <span data-type="block-ref" data-subtype="d" data-id="20240601010101-abcdefg">旧文档</span></div>',
                     };
                 }
                 return await baseClient.request(endpoint, body);
