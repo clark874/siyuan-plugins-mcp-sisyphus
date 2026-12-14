@@ -218,6 +218,23 @@ describe('search tool filtering', () => {
         expect(sourcesOnly).not.toHaveProperty('negativeResultScope');
     });
 
+    it('跨项目检索保留被引历史段落的待核身份，并按可读窗口翻页', async () => {
+        const id = '20261101000000-test001';
+        const request = vi.fn(async (_endpoint: string, { stmt }: { stmt: string }) => {
+            if (!stmt.includes('research_candidates')) return [];
+            expect(stmt).toContain('LIMIT 2 OFFSET 1');
+            expect(stmt).toContain("b.box NOT IN ('blocked')");
+            return [{ id, box:'allowed', projectId:'旧项目' }, { id:'20261101000000-test002', box:'allowed' }];
+        });
+        const perm = { reload: async () => {}, canRead: () => true, getAll: () => ({ blocked:'none' }) };
+        const result = parseResult(await callSearchTool(createMockClient({ request }), {
+            action:'knowledge', intent:'reuse_opportunity', problem:'残差投影', projectId:'新项目', page:2, pageSize:1,
+        }, buildDefaultToolConfig().search, perm as never));
+        expect(result).toMatchObject({ pagination:{ nextPage:3 }, candidates:[{
+            id, projectBasis:'inherited', candidateBasis:'historical_block', needsVerification:true, conditions:null,
+        }] });
+    });
+
     it('按目录和原子元数据分页，只返回可读块', async () => {
         const root = '20261101000000-root001';
         const indexed = { id: 'record', box: 'allowed', root_id: root, project_id: 'research', name: 'origin', alias: '别名',

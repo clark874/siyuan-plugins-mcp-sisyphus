@@ -136,8 +136,8 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
     list_project_sources: 'Lists identities and binding status without exposing roots by default.',
 };
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
-    audit_integrity: '按 projectId 交叉核查资料身份、知识目录、原子、关系、入口及投影。未覆盖项见 unverified。默认查登记的核心文件，可传 sourcePaths 指定清单相对路径。',
-    compile_milestone: '已有知识页传 path、milestone、projectId、atoms。relations 端点可用 $条目键。严格预检后提交，相同参数及请求号续接。恢复点未确认停止。',
+    audit_integrity: '按 projectId 交叉核查资料身份、知识目录、原子、关系、入口及投影。未覆盖项见 unverified。默认查登记的核心文件，可传 sourcePaths 指定清单相对路径。includeLocalDelta=true 只读核对本机差量，reuseReadiness 统计复用信息登记情况。',
+    compile_milestone: '已有知识页传 path、milestone、projectId、atoms。新资料设 sourceKey，原子用 sourceRef=$资料键 和 sourceRange。核对回执 delta。relations 端点可用 $条目键。严格预检后提交，相同参数及请求号续接。恢复点未确认停止。',
     snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
     advance_projection: '按严格预检推进权威状态块。旧段落仅推进游标时传 cursorOnly=true。versions 只写状态块。跨线引用用 sourceWorkstream，cursorAction=unchanged_cross_workstream 表示目标本线游标和时间保持原值。',
@@ -146,7 +146,7 @@ export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
 export const SEARCH_ACTION_HINTS: Partial<Record<SearchAction, string>> = {
     fulltext: '别名 search_index。查思源全文索引。多词关键词首窗为空时尝试词元 OR，并说明实际词元覆盖。指定文档的 Markdown 原行匹配用 fs.search。',
     semantic: 'Returns candidates from the configured embedding index; verify source attributes before reuse.',
-    knowledge: '自然语言探索用 hybrid，向量超时保留本地命中。立项前用 prior_art 与 projectId 核对已有成果、关联警告及裁决，回读原块和凭据，空结果不足以判定新颖性。',
+    knowledge: '自然语言探索用 hybrid，向量超时保留本地命中。立项前用 prior_art 与 projectId 核对已有成果、关联警告及裁决，回读原块和凭据，空结果不足以判定新颖性。跨项目用 intent=reuse_opportunity，按 pagination.nextPage 翻页，历史块须核实项目与来源。',
     impact: '按 id 追踪直接和间接依赖、普通提及与更正处理。knowledge 可按 intent 查询 reuse_opportunity、asset_links、relation_matrix。',
     list_atoms: '按 projectId、rootIds、atomTypes、workstream、verificationStatus 分页读取可读原子的元数据和短预览。查重和选择关系端点均可用。',
     check_anchor: '写入前用 candidates=["词元"] 和 candidateKind="name"|"alias" 检查命名碰撞。用 candidateKind="prior_art" 和 projectId 核对同项目的先例锚点变体，如 breusch1999:moment-redundancy。拆分后最多 50 项。',

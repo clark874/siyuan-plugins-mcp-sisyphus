@@ -364,6 +364,7 @@ const handleGetWriteReceipt: ToolActionHandler = async ({ client, permMgr, rawAr
         targetIds, targetsRedacted: !completeScope, updatedAt: entry.updatedAt,
         lastConfirmedStage: progress?.lastConfirmedStage ?? compile?.lastConfirmedStage ?? entry.state,
         ...(stages && { stages }),
+        ...(compile?.delta && completeScope && { delta: compile.delta }),
         ...(progress && completeScope && {
             snapshotId: progress.snapshotId, taggedIds: progress.taggedIds, verifiedIds: progress.verifiedIds,
             pendingIds: targetIds.filter(id => !progress.verifiedIds.includes(id)),

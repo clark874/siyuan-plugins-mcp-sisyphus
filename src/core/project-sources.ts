@@ -718,6 +718,7 @@ async function collectFilesystemPaths(
     roots: string[],
     exclusionRules: ProjectExclusionRule[],
     maxEntries: number,
+    allowMissingRoots: boolean,
 ): Promise<{ paths: string[]; exclusions: ProjectManifestExclusion[] }> {
     const files: string[] = [];
     const exclusions: ProjectManifestExclusion[] = [];
@@ -733,7 +734,14 @@ async function collectFilesystemPaths(
             exclusions.push({ relativePath: relativeParent, reason: 'sensitive_path', kind: 'special' });
             continue;
         }
-        const parentStat = await fs.promises.lstat(absoluteParent);
+        let parentStat: fs.Stats;
+        try {
+            parentStat = await fs.promises.lstat(absoluteParent);
+        } catch (error) {
+            if (!allowMissingRoots || !relativeParent || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            exclusions.push({ relativePath: relativeParent, reason: 'missing_from_worktree', kind: 'special' });
+            continue;
+        }
         if (relativeParent) {
             if (parentExclusion) {
                 if (!seen.has(relativeParent)) {
@@ -903,11 +911,12 @@ async function buildScannedManifest(
     root: string,
     checkout: Awaited<ReturnType<typeof inspectCheckout>>,
     input: ManifestScanBudget,
+    deltaOnly = false,
 ) {
     const { maxEntries, maxHashBytes, maxTotalHashBytes } = getManifestScanBudget(input);
     const collected = record.coverage === 'tracked'
         ? { paths: await collectTrackedPaths(root), exclusions: [] as ProjectManifestExclusion[] }
-        : await collectFilesystemPaths(root, record.coverage === 'complete' ? [] : record.includePaths, record.exclusions, maxEntries);
+        : await collectFilesystemPaths(root, record.coverage === 'complete' ? [] : record.includePaths, record.exclusions, maxEntries, deltaOnly);
     const candidatePaths = collected.paths;
     if (candidatePaths.length + collected.exclusions.length > maxEntries) {
         throw new Error(`Project manifest exceeds maxEntries=${maxEntries}; narrow includePaths or exclusions before retrying.`);
@@ -1026,6 +1035,63 @@ async function buildScannedManifest(
         manifestHash: hashWriteState(stableManifestCore),
     };
     return { manifest, hashBytesRead, maxTotalHashBytes };
+}
+
+/** 只在已获授权的登记范围内复用清单扫描。新增文件只取元数据，不保存扫描结果。 */
+export async function readProjectSourceDelta(client: SiYuanClient, record: ProjectSourceRecord, options: ProjectSourceRuntimeOptions = {}) {
+    const hostId = resolveProjectSourceHostId(options.hostId);
+    const baseline = record.manifest;
+    const binding = record.bindings[hostId];
+    if (!baseline || baseline.coverage !== record.coverage || !binding || binding.status !== 'available' || !PROJECT_SOURCE_KINDS.includes(record.sourceKind)
+        || !PROJECT_SOURCE_COVERAGES.includes(record.coverage) || !PROJECT_SOURCE_ACCESSES.includes(binding.access)) {
+        throw new Error('无法确认登记范围或本机绑定。');
+    }
+    const includePaths = normalizeIncludePaths(record.includePaths);
+    validateCoverage(record.sourceKind, record.coverage, includePaths);
+    const { workspace, checkout } = await getScanBinding(client, record, hostId);
+    if (workspace.root !== binding.workspaceRoot) {
+        throw new Error('项目目录或版本已变化。');
+    }
+    const previous = new Map(baseline.entries.map(item => [normalizeProjectRelativePath(item.relativePath), item]));
+    const coreFiles = record.coreFiles.filter(item => previous.get(item.relativePath)?.hash);
+    const { manifest, hashBytesRead } = await buildScannedManifest({ ...record, includePaths, coreFiles }, workspace.root, checkout, {}, true);
+    await checkWorkspaceAtCommit(client, binding.workspaceRoot, workspace);
+    const state = await readProjectSourceState(client, record.projectId, { hostId });
+    if (state.bindingStatus !== 'available' || state.stateHash !== hashWriteState(record)) throw new Error('扫描期间登记或版本已变化。');
+
+    const added: string[] = [], modified: string[] = [], missing: string[] = [], unverified: string[] = [];
+    const metadataOnly: string[] = [];
+    let hashCompared = 0;
+    for (const current of manifest.entries) {
+        const name = current.relativePath;
+        const old = previous.get(name);
+        previous.delete(name);
+        if (!old) added.push(name);
+        else if (old.hash && current.hash) {
+            hashCompared++;
+            if (old.hash !== current.hash) modified.push(name);
+        } else {
+            if (old.tier === 'A') unverified.push(name);
+            if (old.size !== current.size || old.modifiedAt !== current.modifiedAt) {
+                metadataOnly.push(name);
+                modified.push(name);
+            }
+        }
+    }
+    const excluded = new Map(manifest.exclusions.map(item => [item.relativePath, item.reason]));
+    for (const name of previous.keys()) {
+        if (exclusionFor(name, record.exclusions)) continue;
+        let parent = name;
+        while (parent !== '.' && !excluded.has(parent)) parent = path.posix.dirname(parent);
+        // 被符号链接替换或从 Git 索引移出的路径，不能仅因扫描未列出就断言已删除。
+        if (excluded.get(parent) === 'missing_from_worktree' || (parent === '.' && record.coverage !== 'tracked')) missing.push(name);
+        else unverified.push(name);
+    }
+    const registered = new Set(record.coreFiles.map(item => item.relativePath));
+    return { coverage: record.coverage, added, modified, missing, unregistered: added.filter(name => !registered.has(name)),
+        metadataOnly, unverified, hashCompared, metadataCompared: manifest.entries.length - added.length - hashCompared,
+        hashBytesRead, contentRead: false, partial: unverified.length > 0,
+        basis: '仅对清单中有指纹的核心文件比较哈希。metadataOnly 列出仅凭大小或修改时间判断的变化，元数据未变不代表内容一致。' };
 }
 
 function applyScannedManifest(record: ProjectSourceRecord, hostId: string, root: string, manifest: ProjectSourceManifest) {

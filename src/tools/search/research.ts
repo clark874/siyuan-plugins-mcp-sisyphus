@@ -10,14 +10,14 @@ import { redactText } from '../../shared/text-security';
 import { escapeSqlString } from '../internal/context';
 import { createJsonResult } from '../internal/shared';
 import { excludedNotebookCondition } from './atom-metadata';
-import { priorArtKeywordTokens } from './result-quality';
+
 
 const quote = (s: string) => `'${escapeSqlString(s)}'`;
 const list = (ids: string[]) => ids.map(quote).join(',');
 const blockId = /^\d{14}-[a-z0-9]{7}$/u;
 const clean = (s?: string) => s ? redactText(s).content : undefined;
 const link = (id: string) => `siyuan://blocks/${id}`;
-const attr = (name: string) => `(SELECT a.value FROM attributes a WHERE a.block_id=b.id AND a.name='custom-${name}' LIMIT 1)`;
+const attr = (name: string, id = 'b.id') => `(SELECT a.value FROM attributes a WHERE a.block_id=${id} AND a.name='custom-${name}' LIMIT 1)`;
 const project = `coalesce(nullif(${attr('knowledge-project-id')},''),${attr('source-project-id')})`;
 const researchKinds = {
     theorem: ['theorem', 'claim', 'result'], proof: ['proof', 'evidence'], algorithm: ['algorithm', 'method', 'recipe', 'process', 'implementation'],
@@ -40,7 +40,34 @@ function assets(row: ResearchRow) {
     return files;
 }
 
-/** 只查思源已登记的原子及路径，不访问任意本地文件，不把匹配结果当成证明。 */
+// 保留原短语及连续单字组成的术语。按本次可读候选的块频次降低常见词权重。
+function researchTerms(problem: string) {
+    const terms = new Set([problem.toLowerCase()]);
+    const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+    for (const phrase of problem.toLowerCase().split(/[\s，。？！、与和的及]+/u)) {
+        if (!phrase) continue;
+        if (phrase.length > 1) terms.add(phrase);
+        let singles = '';
+        const flush = () => {
+            if (singles && !/^[多仅一二三各这哪有可为在下能是]+$/u.test(singles)) {
+                terms.add(singles);
+                if (singles.length > 1 && /^[一二三四五六七八九十0-9]+$/u.test(singles.slice(1))) terms.add(singles[0]);
+            }
+            singles = '';
+        };
+        for (const { segment, isWordLike } of segmenter.segment(phrase)) {
+            if (isWordLike && segment.length === 1) singles += segment;
+            else {
+                flush();
+                if (isWordLike) terms.add(segment);
+            }
+        }
+        flush();
+    }
+    return [...terms].slice(0, 14);
+}
+
+/** 历史段落只作为待核线索。资料反查仍限定已登记原子。 */
 export async function researchKnowledge(client: SiYuanClient, permissions: PermissionManager,
     args: ReturnType<typeof SearchKnowledgeSchema.parse>) {
     if (args.intent === 'relation_matrix') return createJsonResult({
@@ -49,9 +76,21 @@ export async function researchKnowledge(client: SiYuanClient, permissions: Permi
     });
     await permissions.reload();
     const limit = args.pageSize ?? 10;
-    const tokens = args.problem ? [...new Set([args.problem, ...priorArtKeywordTokens(args.problem)])].slice(0, 10) : [];
+    const page = args.page ?? 1;
+    const tokens = args.problem ? researchTerms(args.problem) : [];
     const text = "lower(coalesce(b.name,'') || ' ' || coalesce(b.alias,'') || ' ' || coalesce(b.content,''))";
-    const score = tokens.map(token => `(instr(${text},lower(${quote(token)}))>0)`).join('+') || '1';
+    const variants = new Map([['保持','保留'], ['保留','保持']]);
+    const hits = tokens.map((term, i) => {
+        // 单字术语与后接词之间允许有数词，如“秩压缩”与“秩一压缩”。
+        const numeric = term.length === 3 && /^\p{Script=Han}{3}$/u.test(term)
+            ? ` OR txt GLOB ${quote('*' + term[0] + '[一二三四五六七八九十0-9]' + term.slice(1) + '*')}` : '';
+        const synonym = variants.get(term);
+        return `(instr(txt,${quote(term)})>0${numeric}${synonym ? ' OR instr(txt,' + quote(synonym) + ')>0' : ''}) AS hit${i}`;
+    });
+    const score = tokens.map((term, i) => {
+        const weight = i === 0 ? 100 : /^(目标|研究|所需|关系|信息|路径|方向)$/u.test(term) ? 1 : Math.min(6, term.length);
+        return `${weight}.0*hit${i}*(1+30.0/(10+sum(hit${i}) OVER ()))`;
+    }).join('+') || '1';
     const kinds = args.include && [...new Set(args.include.flatMap(k => researchKinds[k]))];
     const paths = args.paths?.map(prefix => {
         const path = prefix.startsWith('/') ? 'b.path' : 'b.box||b.path';
@@ -59,29 +98,56 @@ export async function researchKnowledge(client: SiYuanClient, permissions: Permi
         return `((${path}) IN (${list([prefix, parent + '.sy'])}) OR instr(${path},${quote(parent + '/')})=1)`;
     });
     const asset = args.assetPath;
+    const restricted = kinds && new Set(args.include).size < Object.keys(researchKinds).length;
+    const fields = {
+        atomType:'atom-type', knowledge:'knowledge-project-id', source:'source-project-id', provenance:'provenance-project-id',
+        progress:'progress-project-id', status:'verification-status', axes:'verification-axes', stale:'verification-stale',
+        conditions:'reuse-conditions', reusable:'reusable-part', excluded:'non-inheritable', sourcePath:'source-path',
+        sourceRange:'source-range', sourceHash:'source-hash', artifacts:'verification-artifact-digests',
+        external:'verification-external-artifact-digests', evidence:'verification-evidence',
+    };
+    const columns = Object.entries(fields).map(([alias,key]) => `max(CASE WHEN name='custom-${key}' THEN nullif(value,'') END) AS ${alias}`);
+    const owner = asset ? 'coalesce(m.knowledge,m.source)'
+        : "coalesce(m.knowledge,m.source,m.provenance,m.progress,d.knowledge,d.source,d.provenance,d.progress,'')";
     const predicate = asset
-        ? `(sourcePath=${quote(asset)} OR instr(artifacts,${quote(JSON.stringify(asset))})>0 OR instr(external,${quote(JSON.stringify(asset))})>0)
+        ? `(m.sourcePath=${quote(asset)} OR instr(m.artifacts,${quote(JSON.stringify(asset))})>0 OR instr(m.external,${quote(JSON.stringify(asset))})>0)
            ${args.projectId ? `AND projectId=${quote(args.projectId)}` : ''}`
-        : `projectId<>'' AND projectId<>${quote(args.projectId!)} AND score>0
-           AND coalesce(status,'')<>'deprecated' AND coalesce(stale,'') NOT IN ('1','true')
-           ${kinds ? `AND atom.value IN (${list(kinds)})` : ''}`;
+        : `(${tokens.map((_,i) => 'hit'+i).join(' OR ')}) AND projectId<>${quote(args.projectId!)}
+           AND coalesce(m.status,'') NOT IN ('deprecated','retired','superseded','withdrawn') AND coalesce(m.stale,'') NOT IN ('1','true')
+           AND b.id NOT IN ignored AND coalesce(b.parent_id,'') NOT IN ignored
+           ${restricted ? `AND m.atomType IN (${list(kinds)})` : ''}`;
     const result = await querySQLWithMeta(client, `
-        /* research_candidates */ SELECT b.id,b.box,b.root_id,b.name,substr(b.content,1,500) AS preview,
-            atom.value AS atomType, ${project} AS projectId, ${score} AS score,
-            ${attr('verification-status')} AS status, ${attr('verification-axes')} AS axes, ${attr('verification-stale')} AS stale,
-            ${attr('reuse-conditions')} AS conditions, ${attr('reusable-part')} AS reusable, ${attr('non-inheritable')} AS excluded,
-            ${attr('source-path')} AS sourcePath, ${attr('source-range')} AS sourceRange, ${attr('source-hash')} AS sourceHash,
-            ${attr('verification-artifact-digests')} AS artifacts, ${attr('verification-external-artifact-digests')} AS external
-        FROM attributes atom JOIN blocks b ON b.id=atom.block_id
-        WHERE atom.name='custom-atom-type' AND atom.value<>'' AND ${predicate}
-        AND coalesce(nullif(${attr('source-project-id')},''),projectId) IS projectId
-        ${excludedNotebookCondition(permissions, 'b.box')}
-        ${args.notebooks?.length ? `AND b.box IN (${list(args.notebooks)})` : ''}
-        ${paths?.length ? `AND (${paths.join(' OR ')})` : ''}
-        ORDER BY score DESC,b.updated DESC,b.id LIMIT ${limit + 1}
+        /* research_candidates */ WITH ignored AS MATERIALIZED (
+            SELECT block_id FROM attributes WHERE block_id IS NOT NULL AND (name IN ('custom-provenance-event-id','custom-progress-event-id','custom-relation-kind')
+                OR (name='custom-progress-role' AND value='event'))
+        ), meta AS MATERIALIZED (
+            SELECT block_id,${columns.join(',')} FROM attributes WHERE name IN (${list(Object.values(fields).map(k=>'custom-'+k))}) GROUP BY block_id
+        ), pool AS (
+            SELECT block_id AS id FROM meta WHERE atomType IS NOT NULL
+            ${asset || restricted ? '' : `UNION SELECT r.def_block_id FROM refs r JOIN blocks b ON b.id=r.block_id
+                WHERE 1=1 ${excludedNotebookCondition(permissions,'b.box')} UNION SELECT id FROM blocks WHERE name<>''`}
+        ), corpus AS MATERIALIZED (
+            SELECT b.id,${asset ? '1' : text} AS txt FROM pool JOIN blocks b ON b.id=pool.id
+            WHERE 1=1
+            ${excludedNotebookCondition(permissions, 'b.box')}
+            ${args.notebooks?.length ? `AND b.box IN (${list(args.notebooks)})` : ''}
+            ${paths?.length ? `AND (${paths.join(' OR ')})` : ''}
+        ), terms AS MATERIALIZED (
+            SELECT id,${hits.join(',') || '1 AS hit0'} FROM corpus
+        ), matches AS (
+            SELECT t.*,b.box,b.root_id,b.name,substr(b.content,1,500) AS preview,
+                m.atomType,${owner} AS projectId, coalesce(m.knowledge,m.source,m.provenance,m.progress) AS explicitProject,
+                m.status,m.axes,m.stale,m.conditions,m.reusable,m.excluded,m.sourcePath,m.sourceRange,m.sourceHash,m.artifacts,m.external,
+                m.evidence IS NOT NULL AS hasEvidence
+            FROM terms t JOIN blocks b ON b.id=t.id LEFT JOIN meta m ON m.block_id=t.id LEFT JOIN meta d ON d.block_id=b.root_id
+            WHERE ${predicate}
+            AND (m.source IS NULL OR m.source=projectId)
+            ${asset ? '' : `AND (m.provenance IS NULL OR m.provenance=projectId) AND (m.progress IS NULL OR m.progress=projectId)`}
+        ) SELECT *, (${score}) * CASE WHEN atomType<>'' AND projectId<>'' THEN 1.5+0.15*hasEvidence WHEN projectId<>'' THEN 1.2 ELSE 0.7 END AS score
+          FROM matches ORDER BY score DESC,id DESC LIMIT ${limit + 1} OFFSET ${(page-1)*limit}
     `);
-    const rows = (result.rows as ResearchRow[]).filter(row => blockId.test(row.id) && row.box && permissions.canRead(row.box)
-        && (!asset || assets(row).some(item => item.path === asset))).slice(0, limit);
+    const rows = (result.rows as ResearchRow[]).slice(0,limit).filter(row => blockId.test(row.id) && row.box && permissions.canRead(row.box)
+        && (!asset || assets(row).some(item => item.path === asset)));
     const ids = rows.map(row => row.id);
     const [changes, corrections, relations] = await Promise.all([
         readKnowledgeSupersessions(client, permissions, ids), readKnowledgeErrata(client, permissions, ids),
@@ -89,6 +155,9 @@ export async function researchKnowledge(client: SiYuanClient, permissions: Permi
     ]);
     const candidates = rows.map(row => ({
         id: row.id, url: link(row.id), name: clean(row.name), projectId: clean(row.projectId), atomType: clean(row.atomType),
+        projectBasis: row.explicitProject ? 'block' : row.projectId ? 'inherited' : 'unknown',
+        candidateBasis: row.atomType ? 'atom' : 'historical_block', needsVerification: true,
+        matchedTerms: tokens.filter((_, i) => Number(row['hit' + i]) === 1),
         conclusionExcerpt: clean(row.preview), conditions: clean(row.conditions) ?? null,
         reusablePart: clean(row.reusable) ?? null, nonInheritable: clean(row.excluded) ?? null,
         verificationStatus: clean(row.status) ?? 'unset', verificationAxes: readKnowledgeVerificationAxes(row.axes),
@@ -96,11 +165,15 @@ export async function researchKnowledge(client: SiYuanClient, permissions: Permi
         errata: corrections.entries.filter(e => e.targetId === row.id),
         registeredFiles: assets(row).map(file => ({ path: clean(file.path), sha256: clean(file.sha256), range: clean(file.range) })),
     }));
+    const hasMore = result.rows.length > limit;
     return createJsonResult({
+        pagination: { page, pageSize: limit, hasMore, nextPage: hasMore && page < 10000 ? page + 1 : null },
+        ...(!candidates.length && { noMatchReason: result.kernelTruncated ? 'kernel_truncated' : result.rows.length ? 'filtered'
+            : page > 1 ? 'page_exhausted' : asset ? 'no_registered_path' : 'no_match_in_readable_scope' }),
         intent: args.intent, candidates, relations: relations.edges, tokens, dataEgress: false,
         partial: result.kernelTruncated || result.rows.length > limit || changes.hasMore || corrections.hasMore
             || relations.hasMore || relations.hasUnresolvedLegacy,
-        hint: '仅为索引候选。分类按原子类型近似筛选。空字段为未登记。文件及核验轴仅反映登记记录。须回读原块、来源和更正，独立核对迁移条件，不能自动继承结论。',
+        hint: '仅为索引候选。未限定类别或全选时含旧原子、具名和被引用块。归属未知不能证明跨项目。未命中不代表不存在。空字段为未登记。文件及核验轴仅反映登记记录。须回读原块、来源和更正，独立核对迁移条件，不能自动继承结论。',
     });
 }
 
@@ -163,7 +236,10 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
     }
     const details = await querySQLWithMeta(client, `
         /* research_nodes */ SELECT b.id,b.box,b.name,substr(b.content,1,120) AS preview,
-            ${project} AS projectId, ${attr('erratum-acked')} AS ack
+            ${project} AS projectId, ${attr('erratum-acked')} AS ack,
+            EXISTS (SELECT 1 FROM attributes a WHERE a.block_id IN (b.id,b.parent_id)
+                AND (a.name IN ('custom-provenance-event-id','custom-progress-event-id')
+                OR (a.name='custom-progress-role' AND a.value='event'))) AS isEvent
         FROM blocks b WHERE b.id IN (${list([...ids])}) LIMIT ${ids.size}
     `);
     const nodes = (details.rows as ResearchRow[]).filter(r => ids.has(r.id) && r.box && permissions.canRead(r.box)).map(row => {
@@ -171,11 +247,12 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
         const acknowledged = correctionIds.filter(key => ack.includes(key));
         const pending = correctionIds.filter(key => !ack.includes(key));
         const level = levels.get(row.id);
+        const dependency = !!level && !correctionIds.includes(row.id);
         return {
             id: row.id, url: link(row.id), projectId: clean(row.projectId), label: clean(row.name || row.preview) ?? row.id,
-            level, role: level === 0 ? 'root' : level === 1 ? 'direct' : level ? 'indirect'
+            level, role: level === 0 ? 'root' : level === 1 ? 'direct' : level ? 'indirect' : Number(row.isEvent) ? 'event'
                 : related.some(e => e.child === row.id && e.kind !== 'mention') ? 'related' : 'mention',
-            ...(correctionIds.length && row.id !== id && !correctionIds.includes(row.id) ? { acknowledged, pending } : {}),
+            ...(correctionIds.length && dependency ? { acknowledged, pending } : {}),
         };
     });
     const visible = new Set(nodes.map(row => row.id));
@@ -187,6 +264,11 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
     ].join('\n');
     return createJsonResult({
         nodes, links, mermaid, corrections: errata.entries, depth, limit,
+        directDependencies: nodes.filter(n => n.role === 'direct').map(n => n.id),
+        indirectDependencies: nodes.filter(n => n.role === 'indirect').map(n => n.id),
+        historicalEvents: nodes.filter(n => n.role === 'event').map(n => n.id),
+        ordinaryMentions: nodes.filter(n => n.role === 'mention').map(n => n.id),
+        pendingScientificReview: nodes.filter(n => n.pending?.length).map(n => n.id),
         partial: partial || details.kernelTruncated || nodes.length !== ids.size, depthLimitReached: frontier.length > 0,
         hint: '实线从依据指向受影响成果，虚线只表关联。更正确认按起点的可读勘误 ID 核对。范围仅含本次可读索引与指定层数，未命中不能排除影响。',
     });

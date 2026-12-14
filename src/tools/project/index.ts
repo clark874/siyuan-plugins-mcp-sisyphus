@@ -1088,7 +1088,7 @@ const projectTool = defineTool<ProjectAction>({
                 return createJsonResult({ action: args.action, confirmedIssues: [], unverified: [{ code: 'project_unavailable' }], coverage: {}, repairPlan: [] });
             }
             return createJsonResult(await auditIntegrity(client, permMgr, args, result.project.hubBlockId, result.knowledgeProducts,
-                result.diagnostics ?? [], !!file, !!av));
+                result.diagnostics ?? [], !!file, !!av, !!(file && config.ok && config.config.file.actions.scan_project_manifest)));
         },
         sync_mindmap: async ({ client, rawArgs, permMgr }) => {
             const parsed = ProjectSyncMindmapSchema.parse(rawArgs);

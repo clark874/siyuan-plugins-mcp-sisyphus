@@ -61,7 +61,7 @@ name 是确定地址，必须读到承担回答的正文；标题锚点、数据
 
 - 写前读取；结构化文档按稳定块增量修改；受影响文档保留恢复点，写后回读。
 - 严格预检仅在 preflightState=ready 时原样合入 credentials。结果未知时先用 system.get_write_receipt 查原 requestId。恢复点未确认，停止所有依赖写入。
-- 阶段归档先用 project.audit_integrity 核对覆盖与缺口。已有知识页可用 project.compile_milestone 分阶段提交。跨项目找先例用 search.knowledge 的 reuse_opportunity，追踪更正用 search.impact，候选须核对原文与适用条件。
+- 阶段归档先用 project.audit_integrity 核对覆盖与缺口。已有知识页用 project.compile_milestone 分阶段提交，新资料填 sourceKey，原子用 sourceRef=$资料键 和 sourceRange，回读 delta。跨项目找先例用 search.knowledge 的 reuse_opportunity，追踪更正用 search.impact，候选须核对原文与适用条件。
 - source-checked 表示来源核对；执行和证据核验各自有证据入口，原文写“闭环”不自动升级验证等级。
 - 新项目源登记、敏感披露和不可逆操作仍按授权执行；仅暂停受影响步骤，不跳过其他已授权工作。
 - 正常使用优先 MCP。当前客户端没有 MCP 时，读取 [CLI 后备规程](references/cli.md)，先核对已有本机命令，按当前任务权限继续；禁止隐式 npx 下载。

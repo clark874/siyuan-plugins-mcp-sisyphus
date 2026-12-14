@@ -6,9 +6,12 @@
 
 先用 `audit_integrity` 和 `projectId` 查重。默认比对已登记清单中的核心文件，`sourcePaths` 可指定清单相对路径。检查资料身份、目录绑定、原子来源、关系端点、中枢直接引用和事件投影。分别看 `coverage`、`confirmedIssues`、`unverified` 和 `repairPlan`。未找到直接引用的成果可能经其他页面可达。审计不会改动笔记或自动补边。
 
+`source-entry` 参与源文件核查，单独计数。`reuseReadiness` 反映已登记的来源、证明或脚本位置和复用条件。启用 `includeLocalDelta` 时，须同时具备读源和扫描权限。仅按登记范围核对文件，`localDelta.counts` 为总数，每类保留前 30 项与 `sourcePaths` 指定项。核对 `truncated` 和 `partial`，仅元数据变化不能确认正文已改。
+
 用 `compile_milestone` 将一批成果归档到已登记的项目。必填 `projectId`、稳定批次名 `milestone`、既有知识页路径 `path` 和 `atoms`。原子沿用 `fs.write_atoms` 的条目格式。
 
 - `sources` 在中枢下新建资料，需唯一可写的知识目录。每篇传入 `title`、`markdown`、`sourcePath`，按需附 SHA-256 和目录单元格 `cells`。登记来源请使用绝对路径。
+- 新资料的 `sourceKey` 在本批唯一。原子可填 `sourceRef="$source1"` 和 `sourceRange="第二节"` 对应 `sourceKey="source1"`。每份新资料都须有原子指向，路径有歧义请显式指定。回读 `delta.passed` 与 `atoms.linkedToNewSources`，差量只核对本批新增，不替历史记录背书。
 - `relations` 使用 `fromId`、`toId`、`kind` 和 `evidence`。例如 `$lemma` 指向本批 `itemKey=lemma`，外部端点用可读块 ID。先用 `search.knowledge(intent="relation_matrix")` 核对方向。
 - `entryUpdates` 按块 ID、`expectedType` 和 `data` 更新已有段落、标题或表格。提供 `progress` 时使用已登记会话和固定事件时间，`workstreams` 指定推进的状态块。默认只推进游标，`projections` 可按工作线提供正文字段。
 

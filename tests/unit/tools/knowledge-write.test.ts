@@ -4,11 +4,16 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { WriteOutcomeUnknownError, type SiYuanClient } from '../../../src/api/client';
-import { MCP_TOOLS_CONFIG_API_PATH } from '../../../src/core/config';
+import { buildDefaultToolConfig, MCP_TOOLS_CONFIG_API_PATH } from '../../../src/core/config';
 import type { PermissionManager } from '../../../src/core/permissions';
 import { PROJECT_SOURCE_REGISTRY_PATH } from '../../../src/core/project-sources';
 import { VERIFIED_WRITE_STATE_HASH } from '../../../src/core/write-safety-hash';
 import { handleKnowledgeFsWrite, readKnowledgeFsWriteState } from '../../../src/tools/fs/knowledge-write';
+import { compileMilestone } from '../../../src/tools/project/milestone';
+import { WritePreflightSigner } from '../../../src/core/write-preflight-lease';
+import { WriteSafetyLedger } from '../../../src/core/write-safety-ledger';
+import * as catalog from '../../../src/tools/project/knowledge-catalog';
+import * as av from '../../../src/tools/av/handlers';
 
 const DOC = '20261121123000-aaac123';
 const NOTEBOOK = '20261121123000-aaac124';
@@ -59,6 +64,61 @@ const atom = (name: string, markdown = '证据对应原始资料。') => ({ mark
 const payload = (result: Awaited<ReturnType<typeof handleKnowledgeFsWrite>>) => JSON.parse((result.content[0] as { text: string }).text);
 
 describe('知识原子批量追加', () => {
+    it('阶段编译拒绝未知资料键，按资料键区分同路径资料，差量核验失败后原请求只续验不重写', async () => {
+        const env = fixture();
+        const ids = ['20261121123000-source1', '20261121123000-source2'];
+        const projectId = 'milestone';
+        const args = { action: 'compile_milestone', projectId, milestone: '证明', path: PATH,
+            sources: ['甲','乙'].map(title => ({ title, sourceKey: title, sourcePath: '/同一原稿', markdown: title })),
+            atoms: ['乙','甲'].map(name => ({ ...atom(name), sourceRef: '$' + name, sourceRange: '第二节' })) };
+        env.attributes.set(DOC, {});
+        const read = env.read.getMockImplementation()!;
+        env.read.mockImplementation(async (endpoint, input) => {
+            if (endpoint === '/api/block/getDocInfo') return { id: DOC, rootID: DOC, name: '目录' };
+            if (endpoint === '/api/filetree/getIDsByHPath' && input.path.startsWith('/目录/'))
+                return env.attributes.has(ids[0]) ? [ids[input.path.endsWith('甲') ? 0 : 1]] : [];
+            return read(endpoint, input);
+        });
+        let journal = '{"version":1,"entries":[]}';
+        env.client.getBaseUrl = () => '隔离';
+        env.client.readFile = async file => file === PROJECT_SOURCE_REGISTRY_PATH
+            ? JSON.stringify({ schemaVersion: 1, projects: [{ projectId, hubBlockId: DOC, bindings: {} }] }) : journal;
+        env.client.writeFile = async (_, data) => { journal = String(data); };
+        const signer = new WritePreflightSigner(() => Buffer.alloc(32));
+        const values = ids.map(srcID => ({ srcID, rowID: srcID }));
+        vi.spyOn(catalog, 'discoverProjectKnowledgeCatalogs').mockResolvedValue([{ projectId, catalogBlockId: DOC,
+            documentId: DOC, avId: DOC, title: '目录', url: '' }]);
+        vi.spyOn(av, 'ensurePermissionForAvId').mockResolvedValue({ denied: null, avData: { keyValues: [{ key: { type: 'block' }, values }] } });
+        const call = async (extra: object) => payload(await compileMilestone(env.client, env.permMgr, buildDefaultToolConfig(),
+            { ...args, ...extra }, new WriteSafetyLedger(env.client), signer, async (tool, input) => {
+                if (input.validateOnly) return { preflightState: 'ready', credentials: { requestId: tool },
+                    ...(tool === 'fs' && (await readKnowledgeFsWriteState(env.client, env.permMgr, input)).summary) };
+                if (tool === 'block') for (const item of input.items) env.attributes.set(item.id, item.attrs);
+                if (tool === 'fs') {
+                    await handleKnowledgeFsWrite({ ...env, rawArgs: input });
+                    values.pop();
+                }
+                return { transactionState: 'committed', snapshotId: '隔离', nodes: [DOC], id: ids[input.title === '甲' ? 0 : 1] };
+            }));
+        try {
+            const bad = await call({ validateOnly: true, atoms: [{ ...atom('未知'), sourceRef: '$未知' }] });
+            expect(bad).toMatchObject({ preflightState: 'blocked', error: { message: expect.stringContaining('找不到本批资料键') } });
+            expect(bad.credentials).toBeUndefined();
+            const conflict = await call({ validateOnly: true, atoms: [{ ...args.atoms[0], attrs: {
+                ...args.atoms[0].attrs, 'custom-source-path': '/另一份原稿' } }, args.atoms[1]] });
+            expect(conflict).toMatchObject({ preflightState: 'blocked', error: { message: expect.stringContaining('custom-source-path') } });
+            const plan = await call({ validateOnly: true });
+            const failed = await call(plan.credentials);
+            expect(failed).toMatchObject({ transactionState: 'unknown', delta: { passed: false, sources: { added: 2, verified: 1 } } });
+            expect(env.attributes.get(plan.atomIds[0])).toMatchObject({ 'custom-source-id': ids[1], 'custom-source-range': '第二节' });
+            values.push({ srcID: ids[1], rowID: ids[1] });
+            const done = await call(plan.credentials);
+            expect(done).toMatchObject({ transactionState: 'committed', delta: { passed: true, atoms: { added: 2, linkedToNewSources: 2 } } });
+            expect(await call(plan.credentials)).toMatchObject({ replayed: true, delta: done.delta, sourceIds: ids });
+            expect(env.write).toHaveBeenCalledTimes(1);
+        } finally { vi.restoreAllMocks(); }
+    });
+
     it('核对已登记原稿的完整段落，阻断丢失定义的证据转述，允许带一致定义的公式及唯一性表述', async () => {
         const env = fixture();
         const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sisyphus-proof-')));

@@ -1,13 +1,19 @@
 # search
 
-当前检索工具包含 14 个文本知识 action：
+当前检索工具包含 16 个文本知识 action：
 
-- 检索：`fulltext`、`semantic`、`knowledge`、`query_sql`、`sql_schema`。
-- 治理与引用：`lint`、`check_anchor`、`get_backlinks`、`search_refs`、`list_invalid_refs`。
+- 检索：`fulltext`、`semantic`、`knowledge`、`list_atoms`、`query_sql`、`sql_schema`。
+- 治理与引用：`impact`、`lint`、`check_anchor`、`get_backlinks`、`search_refs`、`list_invalid_refs`。
 - 受控修改：`find_replace`、`criteria_save`、`criteria_remove`。
 - 已保存搜索读取：`criteria_list`。
 
 自然语言治理检索优先使用 `knowledge`，候选检查使用 `semantic`，结构分析使用带明确 `LIMIT` 的只读 `query_sql`。`check_anchor` 是写入前命名冲突检查，不是检索捷径。工具不再暴露资产文件名检索或资产内容/OCR 检索。
+
+## 跨项目复用
+
+`knowledge` 传 `intent="reuse_opportunity"`、当前 `projectId` 和 `problem`。未限定类别或全选时，同时查旧原子、具名块与可读引用。按 `pagination.nextPage` 传 `page`，保留同一查询和页长。核对 `projectBasis` 和 `candidateBasis`。`matchedTerms` 包含数词变体和近义命中，不可直接作为原文引语。未知归属不能证明跨项目复用，空结果只能说明本次检索范围内没有找到匹配。逐条回读原始证明、脚本和条件。
+
+`impact` 用 `directDependencies` 与 `indirectDependencies` 表示正式依赖。普通提及及历史事件单列，`pendingScientificReview` 限于尚有未确认勘误的依赖项。
 
 ## 全文查询与原文匹配
 

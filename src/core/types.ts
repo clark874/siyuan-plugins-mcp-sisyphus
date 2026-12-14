@@ -1282,6 +1282,7 @@ export const SearchKnowledgeSchema = z.object({
     action: z.literal("knowledge"),
     query: z.string().min(1).optional().describe('常规知识查询和 prior_art 必填。'),
     intent: z.enum(['reuse_opportunity', 'asset_links', 'relation_matrix']).optional().describe('跨项目复用候选、按登记文件路径反查原子或预查关系矩阵。均仅使用本地索引。'),
+    page: z.number().int().min(1).max(10000).optional().describe('复用与文件反查的页码，默认 1。'),
     problem: z.string().trim().min(1).max(2048).optional().describe('复用候选的研究问题。'),
     include: z.array(z.enum(['theorem','proof','algorithm','counterexample','dataset','simulation'])).min(1).max(6).optional().describe('复用候选的成果类别。'),
     assetPath: z.string().trim().min(1).max(4096).optional().describe('精确匹配已登记的来源路径或核验产物路径。'),
@@ -1321,8 +1322,8 @@ export const SearchKnowledgeSchema = z.object({
     }
     const allowed = new Set(['action', 'intent', ...fields,
         ...(v.intent === 'reuse_opportunity' ? ['include'] : []),
-        ...(v.intent !== 'relation_matrix' ? ['projectId', 'pageSize', 'paths', 'notebooks'] : [])]);
-    for (const key of Object.keys(v)) if (v.intent ? !allowed.has(key) : ['problem','include','assetPath'].includes(key)) {
+        ...(v.intent !== 'relation_matrix' ? ['projectId', 'page', 'pageSize', 'paths', 'notebooks'] : [])]);
+    for (const key of Object.keys(v)) if (v.intent ? !allowed.has(key) : ['problem','include','assetPath','page'].includes(key)) {
         ctx.addIssue({ code: 'custom', path: [key], message: `当前检索不适用 ${key}。` });
     }
 });
