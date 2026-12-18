@@ -359,7 +359,7 @@ const KnowledgeLinkSchema = z.object({
 export const FsLinkKnowledgeSchema = KnowledgeLinkSchema.partial().extend({
     action: z.literal('link_knowledge'),
     path: z.string().min(1).describe('关系块所在的既有文档路径'),
-    links: z.array(KnowledgeLinkSchema).min(1).max(20).optional().describe('同一文档的一批关系，与单条关系的 fromId、toId、kind、evidence 互斥。'),
+    links: z.array(KnowledgeLinkSchema).min(1).max(80).optional().describe('同一文档的一批关系，与单条关系的 fromId、toId、kind、evidence 互斥。'),
 }).strip().superRefine((value, ctx) => {
     const singleFields = [value.fromId, value.toId, value.kind, value.evidence];
     if (value.links ? singleFields.some(field => field !== undefined) : singleFields.some(field => field === undefined)) {
@@ -1274,8 +1274,10 @@ export const SearchSemanticSchema = z.object({
 export const SearchImpactSchema = z.object({
     action: z.literal('impact'),
     id: z.string().regex(/^\d{14}-[a-z0-9]{7}$/).describe('可读知识块 ID，沿依赖反查受影响的研究。'),
-    depth: z.number().int().min(1).max(4).optional().describe('依赖层数，默认 2。'),
-    limit: z.number().int().min(1).max(50).optional().describe('除根节点外最多返回的关联节点数，默认 30。'),
+    direction: z.enum(['upstream', 'downstream', 'both']).optional().describe('查上游依据、下游影响或分别查两侧，默认下游。'),
+    includeKinds: z.array(z.enum(KNOWLEDGE_RELATION_KINDS)).min(1).max(KNOWLEDGE_RELATION_KINDS.length).optional().describe('限定正式关系种类，排除普通提及。'),
+    depth: z.number().int().min(1).max(16).optional().describe('依赖层数，默认 2。'),
+    limit: z.number().int().min(1).max(500).optional().describe('除根节点外最多返回的关联节点数，默认 30。'),
 }).strict();
 
 export const SearchKnowledgeSchema = z.object({
@@ -1283,10 +1285,12 @@ export const SearchKnowledgeSchema = z.object({
     query: z.string().min(1).optional().describe('常规知识查询和 prior_art 必填。'),
     intent: z.enum(['reuse_opportunity', 'asset_links', 'relation_matrix']).optional().describe('跨项目复用候选、按登记文件路径反查原子或预查关系矩阵。均仅使用本地索引。'),
     page: z.number().int().min(1).max(10000).optional().describe('复用与文件反查的页码，默认 1。'),
+    scope: z.enum(['same_project', 'cross_project', 'all']).optional().describe('复用检索范围，默认跨项目。'),
+    excludeWorkstream: z.string().trim().min(1).max(256).optional().describe('排除指定工作线。'),
     problem: z.string().trim().min(1).max(2048).optional().describe('复用候选的研究问题。'),
     include: z.array(z.enum(['theorem','proof','algorithm','counterexample','dataset','simulation'])).min(1).max(6).optional().describe('复用候选的成果类别。'),
     assetPath: z.string().trim().min(1).max(4096).optional().describe('精确匹配已登记的来源路径或核验产物路径。'),
-    projectId: z.string().trim().min(1).max(256).optional().describe('复用检索时指定当前项目并排除它。prior_art 和资产反查时限定来源项目。'),
+    projectId: z.string().trim().min(1).max(256).optional().describe('复用检索时指定当前项目，默认排除该项目。prior_art 和资产反查时限定来源项目。'),
     catalog: z.object({
         catalogBlockId: z.string().regex(/^\d{14}-[a-z0-9]{7}$/),
         projectId: z.string().min(1).max(256).optional(),
@@ -1321,9 +1325,9 @@ export const SearchKnowledgeSchema = z.object({
         ctx.addIssue({ code: 'custom', path: [field], message: `当前检索须提供 ${field}。` });
     }
     const allowed = new Set(['action', 'intent', ...fields,
-        ...(v.intent === 'reuse_opportunity' ? ['include'] : []),
+        ...(v.intent === 'reuse_opportunity' ? ['include', 'scope', 'excludeWorkstream'] : []),
         ...(v.intent !== 'relation_matrix' ? ['projectId', 'page', 'pageSize', 'paths', 'notebooks'] : [])]);
-    for (const key of Object.keys(v)) if (v.intent ? !allowed.has(key) : ['problem','include','assetPath','page'].includes(key)) {
+    for (const key of Object.keys(v)) if (v.intent ? !allowed.has(key) : ['problem','include','assetPath','page','scope','excludeWorkstream'].includes(key)) {
         ctx.addIssue({ code: 'custom', path: [key], message: `当前检索不适用 ${key}。` });
     }
 });

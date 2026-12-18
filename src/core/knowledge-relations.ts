@@ -226,14 +226,15 @@ interface RelationRow {
 }
 
 /** 用明确端点读取一跳关系。没有端点的旧记录仅标记为待核对。 */
-export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[], kind?: typeof KNOWLEDGE_RELATION_KINDS[number]) {
+export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[], kind?: typeof KNOWLEDGE_RELATION_KINDS[number] | typeof KNOWLEDGE_RELATION_KINDS[number][], edgeLimit = EDGE_LIMIT) {
     const anchors = [...new Set(ids.filter(id => BLOCK_ID.test(id)))];
     const edges: KnowledgeRelation[] = [];
     if (anchors.length === 0) return { edges, hasMore: false, hasUnresolvedLegacy: false };
     await permMgr.reload();
     const scopedAnchors = new Set(anchors.slice(0, ANCHOR_LIMIT));
     const scopedIds = sqlList([...scopedAnchors]);
-    const kinds = sqlList(kind ? [kind] : [...KNOWLEDGE_RELATION_KINDS]);
+    const selected: string[] = !kind ? [...KNOWLEDGE_RELATION_KINDS] : Array.isArray(kind) ? kind : [kind];
+    const kinds = sqlList(selected);
     const result = await querySQLWithMeta(client, `
         SELECT DISTINCT edge.id AS relation_id, edge.box AS relation_box, kind.value AS kind,
             origin.id AS from_id, origin.box AS from_box, originAtom.value AS from_type,
@@ -256,18 +257,18 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=origin.id)
         AND EXISTS (SELECT 1 FROM refs WHERE block_id=edge.id AND def_block_id=destination.id)
         ${readableBoxes(permMgr, ['edge.box', 'origin.box', 'destination.box'])}
-        ORDER BY edge.id LIMIT ${EDGE_LIMIT + 1}
+        ORDER BY edge.id LIMIT ${edgeLimit + 1}
     `);
     const found = new Set<string>();
     for (const row of result.rows as RelationRow[]) {
         if (![row.relation_box, row.from_box, row.to_box].every(box => box && permMgr.canRead(box))) continue;
         if (![row.relation_id, row.from_id, row.to_id].every(id => BLOCK_ID.test(id))
             || (!scopedAnchors.has(row.from_id) && !scopedAnchors.has(row.to_id))) continue;
-        if ((kind && row.kind !== kind) || !isKnowledgeRelationDirectionAllowed(row.kind, row.from_type, row.to_type, row.to_scope, row.to_status)) continue;
+        if (!selected.includes(row.kind) || !isKnowledgeRelationDirectionAllowed(row.kind, row.from_type, row.to_type, row.to_scope, row.to_status)) continue;
         const key = `${row.from_id}/${row.kind}/${row.to_id}`;
         if (found.has(key)) continue;
         found.add(key);
-        if (edges.length < EDGE_LIMIT) edges.push({ relationBlockId: row.relation_id, kind: row.kind, fromId: row.from_id, toId: row.to_id });
+        if (edges.length < edgeLimit) edges.push({ relationBlockId: row.relation_id, kind: row.kind, fromId: row.from_id, toId: row.to_id });
     }
 
     const legacy = await querySQL(client, `
@@ -282,7 +283,7 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
     `) as Array<{ relation_box: string; target_box: string }>;
     return {
         edges,
-        hasMore: anchors.length > ANCHOR_LIMIT || result.kernelTruncated || result.rows.length > EDGE_LIMIT,
+        hasMore: anchors.length > ANCHOR_LIMIT || result.kernelTruncated || result.rows.length > edgeLimit,
         hasUnresolvedLegacy: legacy.some(row => row.relation_box && row.target_box
             && permMgr.canRead(row.relation_box) && permMgr.canRead(row.target_box)),
     };

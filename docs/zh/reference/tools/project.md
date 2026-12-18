@@ -2,6 +2,10 @@
 
 `project` 提供有界的项目记忆读取，以及受严格预检保护的进度和导图更新。
 
+## 分篇贡献核对
+
+`paper_manifest` 读取 `projectId` 和 `paperKey` 对应的登记。按 `custom-theorem-key` 核对 `custom-primary-paper`、`custom-reusing-papers` 和 `custom-collision-boundary`。检查 `warnings`、`partial` 与原块。同名、普通引用、计算结果均不能自动确定归属或证明关系。
+
 ## 阶段归档与一致性审计
 
 先用 `audit_integrity` 和 `projectId` 查重。默认比对已登记清单中的核心文件，`sourcePaths` 可指定清单相对路径。检查资料身份、目录绑定、原子来源、关系端点、中枢直接引用和事件投影。分别看 `coverage`、`confirmedIssues`、`unverified` 和 `repairPlan`。未找到直接引用的成果可能经其他页面可达。审计不会改动笔记或自动补边。
@@ -12,6 +16,7 @@
 
 - `sources` 在中枢下新建资料，需唯一可写的知识目录。每篇传入 `title`、`markdown`、`sourcePath`，按需附 SHA-256 和目录单元格 `cells`。登记来源请使用绝对路径。
 - 新资料的 `sourceKey` 在本批唯一。原子可填 `sourceRef="$source1"` 和 `sourceRange="第二节"` 对应 `sourceKey="source1"`。每份新资料都须有原子指向，路径有歧义请显式指定。回读 `delta.passed` 与 `atoms.linkedToNewSources`，差量只核对本批新增，不替历史记录背书。
+- 单批最多 80 条关系。可选 `relationsPath` 指向同项目关系页，省略时沿用原页。`atomView` 指定 `avID` 与 `blockID`，每条原子的 `viewCells` 按唯一文本列名传值。遇到 `ambiguous_math_asterisk` 时将星号放进代码或公式再预检。
 - `relations` 使用 `fromId`、`toId`、`kind` 和 `evidence`。例如 `$lemma` 指向本批 `itemKey=lemma`，外部端点用可读块 ID。先用 `search.knowledge(intent="relation_matrix")` 核对方向。
 - `entryUpdates` 按块 ID、`expectedType` 和 `data` 更新已有段落、标题或表格。提供 `progress` 时使用已登记会话和固定事件时间，`workstreams` 指定推进的状态块。默认只推进游标，`projections` 可按工作线提供正文字段。
 
@@ -64,3 +69,5 @@
 `search.knowledge` 默认提供顶层 `supersededBy` 映射，键为旧命中的块 ID，值为新原子与关系块 ID 列表。该字段是接替声明，不能代替来源和适用范围核对；多个接替者全部保留。`supersessionWindow.hasMore` 表示有界窗口仍需继续核读，查询不可用时明确报告 unavailable。
 
 目录本次最多读取 2,000 个属性原子，超过范围明确报告不可用；减少写入不等于保证读取提速。
+
+对账仅按原请求、原阶段与稳定块号核对正文、属性和落盘位置。回执的 `verification=pending` 表示仍须核实。旧版标为 `resumable=false` 的未确认写入不自动重试。属性视图绑定和关系写入分别核验，多步归档期间的中断可能保留已提交步骤。

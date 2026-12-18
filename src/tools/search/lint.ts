@@ -14,10 +14,11 @@ import type { SearchLintSchema } from '../../core/types';
 import { escapeSqlString, ensurePermissionForDocumentId, ensurePermissionForNotebook, resolveDocumentContextById } from '../internal/context';
 import { createSemanticError } from '../internal/validation';
 import { createJsonResult } from '../internal/shared';
+import { lintPaperClaims } from '../project/paper-manifest';
 import { inspectErratumPropagation } from './errata-lint';
 
 type BlockRow = { id: string; updated: string; name: string; alias: string; type: string; atomType: string; content: string; chars: number; revision: string; sourceHash: string; markdown: string; markdownChars: number; lintExempt?: string;
-    projectId?: string; sourceProjectId?: string; sourcePath?: string; priorArtAnchors?: string; claimScope?: string;
+    projectId?: string; sourceProjectId?: string; sourcePath?: string; priorArtAnchors?: string; claimScope?: string; primaryPaper?: string; reusingPapers?: string;
     derivationMode?: string; verificationStatus?: string; verificationAxes?: string; symbolDefs?: string; historical?: number; erratumAcked?: string;
     sourceRange?: string; artifactDigests?: string; sourceExcerpt?: string; overrideReason?: string; };
 type RefRow = { sourceId: string; targetId: string; targetBox?: string; declaredSourceHash?: string; declaredSourceRevision?: string; sourceRole?: string };
@@ -152,6 +153,8 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
                ${field('b.id', VERIFICATION_OVERRIDE_ATTRIBUTE)} AS overrideReason,
                ${field('b.id', 'custom-prior-art-anchors')} AS priorArtAnchors,
                ${field('b.id', 'custom-claim-scope')} AS claimScope,
+               ${field('b.id', 'custom-primary-paper')} AS primaryPaper,
+               ${field('b.id', 'custom-reusing-papers')} AS reusingPapers,
                ${field('b.id', 'custom-derivation-mode')} AS derivationMode,
                ${field('b.id', 'custom-verification-status')} AS verificationStatus,
                ${field('b.id', 'custom-verification-axes')} AS verificationAxes,
@@ -268,12 +271,14 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
     const activeBlocks = blocks.filter(block => !block.historical);
     const projectOf = ({ projectId, sourceProjectId }: BlockRow) =>
         projectId && sourceProjectId && projectId !== sourceProjectId ? '' : projectId || sourceProjectId || '';
-    const [errata, duplicateClaims] = await Promise.all([
+    const [paperClaims, errata, duplicateClaims] = await Promise.all([
+        lintPaperClaims(client, permissions, activeBlocks.flatMap(block => block.atomType && (block.primaryPaper || block.reusingPapers)
+            ? [{ id: block.id, projectId: projectOf(block), primaryPaper: block.primaryPaper, reusingPapers: block.reusingPapers }] : [])),
         inspectErratumPropagation(client, permissions, activeBlocks, refs.rows),
         findPriorArtDuplicateClaims(client, permissions, activeBlocks.flatMap(block => block.claimScope === 'primary_novelty'
             ? [{ id: block.id, projectId: projectOf(block), anchors: readPriorArtAnchors(block.priorArtAnchors) }] : [])),
     ]);
-    findings.push(...errata.findings, ...duplicateClaims.findings);
+    findings.push(...errata.findings, ...duplicateClaims.findings, ...paperClaims.findings);
     const glossaries = new Map<string, Awaited<ReturnType<typeof loadKnowledgeSymbolGlossary>>>();
     const sourceWindows = new Map<string, string | undefined>();
     let sourceReadEnabled: boolean | undefined;
@@ -339,7 +344,7 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
     }
     const referenceScanComplete = !refs.kernelTruncated && !inbound.kernelTruncated && !explicitRefsPartial;
     const truncated = active.length > maxFindings || exemptions.length > maxFindings || diagnostics.length > maxFindings;
-    const pageComplete = referenceScanComplete && comparisonComplete && formulaScanComplete && errata.complete && duplicateClaims.complete && !truncated;
+    const pageComplete = referenceScanComplete && comparisonComplete && formulaScanComplete && errata.complete && duplicateClaims.complete && paperClaims.complete && !truncated;
     const completeThroughPage = pageComplete && (cursor?.previousPagesComplete ?? true);
     const scanComplete = completeThroughPage && !hasMore;
     const last = blocks.at(-1);
@@ -362,6 +367,7 @@ export async function lintKnowledgeScope(client: SiYuanClient, permissions: Perm
         scanMode: updatedSince ? 'incremental' : 'full', cutoffUpdated, ...(updatedSince ? { updatedSince } : {}),
         scanComplete, referenceScanComplete, comparisonComplete, truncated,
         formulaScanComplete, erratumScanComplete: errata.complete, priorArtClaimScanComplete: duplicateClaims.complete,
+        paperClaimScanComplete: paperClaims.complete,
         ...(formulaSourceWindowsSkipped > 0 && { formulaSourceWindowsSkipped }),
         totalFindings: active.length, findings: active.slice(0, maxFindings),
         fullyExemptedFindings: findings.length - active.length,

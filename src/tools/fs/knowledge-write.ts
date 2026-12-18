@@ -74,13 +74,20 @@ function encodeItem(item: WriteItem): string {
     return item.markdown + '\n{: ' + attributes.map(([name, value]) => `${name}="${ialValue(value)}"`).join(' ') + ' }';
 }
 
-function singleParagraph(markdown: string, action: string) {
+export function singleParagraph(markdown: string, action: string) {
     assertMarkdownInput(markdown, action);
     if (/[\x00-\x1f\x7f]|\{:[\s\w]|!\[|<\/?[A-Za-z][^>]*>|<!--|\{\{/u.test(markdown)) {
         throw new Error('每条知识记录须是单段 Markdown，属性只能通过 attrs 设置。');
     }
     assertSafeBlockReferenceMarkdown(markdown, action);
     return markdown;
+}
+
+// 连续的数学后缀星号可能被内核当成一对强调符；不改写用户正文或既有记录。
+export function assertUnambiguousMath(markdown: string) {
+    const plain = markdown.replace(/\\.|(\x60+).*?\1|\$\$.*?\$\$|\$[^$]+\$|\*{2,}|\(\(\d{14}-[a-z0-9]{7}.*?\)\)/gu, ' ');
+    if ((plain.match(/(?<![a-zA-Z0-9*])[a-zA-Z]\*(?![a-zA-Z0-9])/gu)?.length ?? 0) > 1)
+        throw Object.assign(Error('多个数学后缀星号可能被解析成斜体。请改用 D⋆、转义星号或行内公式 $D^*$。'), { code: 'ambiguous_math_asterisk' });
 }
 
 export function atomId(documentId: string, batchId: string, index: number, itemKey?: string): string {
@@ -232,6 +239,11 @@ async function prepare(
                 identityConflict = true;
                 continue;
             }
+            try { assertUnambiguousMath(item.markdown); }
+            catch (error) {
+                failed.push(failedItem(item.index, item.id, error, item.itemKey));
+                continue;
+            }
             pending.push(item);
             continue;
         }
@@ -239,8 +251,10 @@ async function prepare(
         const savedMarkdown = child.markdown?.trim() ?? '';
         const existing = relation ? normalizeRelationAnchors(savedMarkdown, item.attrs) : savedMarkdown;
         const contentsMatch = existing && await sameMarkdown(client, existing, item.markdown);
-        if (child.type !== 'p' || !contentsMatch || !saved || Object.entries(item.attrs).some(([key, value]) => saved[key] !== value)) {
-            failed.push({ index: item.index, id: item.id, itemKey: item.itemKey, error: '稳定块已与本批计划不符，请核对既有内容、属性及批次顺序。' });
+        const changed = Object.keys(item.attrs).filter(key => saved?.[key] !== item.attrs[key]);
+        if (child.type !== 'p' || !contentsMatch || changed.length) {
+            const reason = child.type !== 'p' ? '块类型' : !contentsMatch ? '正文' : '属性 ' + changed.join('、');
+            failed.push({ index: item.index, id: item.id, itemKey: item.itemKey, error: '稳定块已与本批计划不符，请核对' + reason + '及批次顺序。' });
             identityConflict = true;
             continue;
         }

@@ -9,7 +9,13 @@
 
 自然语言治理检索优先使用 `knowledge`，候选检查使用 `semantic`，结构分析使用带明确 `LIMIT` 的只读 `query_sql`。`check_anchor` 是写入前命名冲突检查，不是检索捷径。工具不再暴露资产文件名检索或资产内容/OCR 检索。
 
-## 跨项目复用
+## 追溯前提与复用
+
+`impact` 的 `direction` 默认 `downstream`。指定 `upstream` 查前提，`both` 分别遍历两向，按需用 `includeKinds` 限制边类型。核对 `restrictions`、`depthLimitReached` 和 `partial`。用 `knowledge` 的 `relation_matrix` 核对端点类型。
+
+`assumes`、`proves`、`specializes`、`equivalent-to`、`refutes`、`separates`、`resolves` 分别表示假设、证明、特例、等价、反驳、分离和解答。登记关系不执行证明核验。
+
+复用检索默认 `scope="cross_project"`，也可传 `same_project` 或 `all`。指定 `excludeWorkstream` 排除当前工作线。
 
 `knowledge` 传 `intent="reuse_opportunity"`、当前 `projectId` 和 `problem`。未限定类别或全选时，同时查旧原子、具名块与可读引用。按 `pagination.nextPage` 传 `page`，保留同一查询和页长。核对 `projectBasis` 和 `candidateBasis`。`matchedTerms` 包含数词变体和近义命中，不可直接作为原文引语。未知归属不能证明跨项目复用，空结果只能说明本次检索范围内没有找到匹配。逐条回读原始证明、脚本和条件。
 

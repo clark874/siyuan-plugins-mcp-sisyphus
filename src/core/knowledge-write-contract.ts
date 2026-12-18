@@ -6,6 +6,7 @@ export const ATOM_WRITE_ATTRIBUTES = [
     'custom-source-revision', 'custom-source-range', 'custom-source-checked', 'custom-source-id',
     'custom-derivation-mode', 'custom-verification-axes', 'custom-symbol-defs', 'custom-symbol-glossary',
     'custom-prior-art-anchors', 'custom-claim-scope', 'custom-source-archive-state',
+    'custom-theorem-key', 'custom-primary-paper', 'custom-reusing-papers', 'custom-collision-boundary',
     'custom-erratum-id', 'custom-erratum-acked', 'custom-reuse-conditions', 'custom-reusable-part', 'custom-non-inheritable',
 ];
 
@@ -13,7 +14,17 @@ export const EVIDENCE_DIGESTS_ATTRIBUTE = 'custom-verification-artifact-digests'
 
 export const KNOWLEDGE_RELATION_KINDS = ['produced-by', 'supports', 'constrained-by', 'implements', 'part-of', 'reuses',
     'supersedes', 'active-reuse', 'compatibility-reference', 'historical-compatibility', 'erratum-for', 'refines', 'corroborates',
-    'derived-from', 'extends', 'inspired-by'] as const;
+    'derived-from', 'extends', 'inspired-by', 'assumes', 'proves', 'specializes', 'equivalent-to',
+    'refutes', 'separates', 'resolves'] as const;
+
+// 从依据到受影响成果的走向，独立于原记录的书写方向。反例、分离只作提示。
+export function knowledgeDependencyDirection(kind: string): 'forward' | 'reverse' | 'both' | 'related' {
+    if (kind === 'equivalent-to') return 'both';
+    if (['supports', 'proves', 'resolves'].includes(kind)) return 'forward';
+    if (['reuses', 'active-reuse', 'derived-from', 'extends', 'constrained-by', 'produced-by', 'implements',
+        'refines', 'assumes', 'specializes'].includes(kind)) return 'reverse';
+    return 'related';
+}
 
 const evidenceTypes = ['evidence', 'output', 'result'];
 const methodTypes = ['recipe', 'process', 'method'];
@@ -33,9 +44,17 @@ interface RelationDirection {
 }
 
 const reuseDirection = { from: reuseTypes, to: methodTypes };
-const theory = ['theorem', 'proof', 'claim', 'result', 'evidence', 'method', 'decision'];
-const research = [...theory, 'recipe', 'process', 'implementation', 'algorithm', 'dataset', 'simulation', 'counterexample', 'output'];
+const statements = ['theorem', 'claim', 'result'];
+const theory = ['definition', 'assumption', 'theorem', 'proof', 'claim', 'result', 'evidence', 'method', 'decision'];
+const research = [...theory, 'open_problem', 'recipe', 'process', 'implementation', 'algorithm', 'dataset', 'simulation', 'counterexample', 'output'];
 const directions: Record<typeof KNOWLEDGE_RELATION_KINDS[number], RelationDirection[]> = {
+    assumes: [{ from: research, to: ['assumption', 'definition'] }],
+    proves: [{ from: ['proof'], to: statements }],
+    specializes: [{ from: statements, to: statements }, { from: ['definition'], to: ['definition'] }],
+    'equivalent-to': [{ from: statements, to: statements }, { from: ['definition'], to: ['definition'] }],
+    refutes: [{ from: ['counterexample', 'proof'], to: [...statements, 'assumption'] }],
+    separates: [{ from: ['counterexample', 'proof', 'theorem'], to: [...statements, 'method', 'algorithm', 'definition', 'assumption'] }],
+    resolves: [{ from: ['proof', 'theorem', 'counterexample', 'result'], to: ['open_problem'] }],
     'produced-by': [{ from: evidenceTypes, to: methodTypes }],
     supports: [{ from: evidenceTypes, to: conclusionTypes }],
     'constrained-by': [{
@@ -47,7 +66,8 @@ const directions: Record<typeof KNOWLEDGE_RELATION_KINDS[number], RelationDirect
     'active-reuse': [reuseDirection],
     'compatibility-reference': [reuseDirection],
     'historical-compatibility': [reuseDirection],
-    reuses: [reuseDirection, verifiedSummary, { from: research, to: ['theorem', 'proof', 'algorithm', 'dataset', 'simulation'] }],
+    reuses: [reuseDirection, verifiedSummary, { from: research, to: ['theorem', 'proof', 'algorithm', 'dataset', 'simulation'] },
+        { from: ['theorem', 'proof'], to: methodTypes }],
     'derived-from': [{ from: research, to: theory }],
     extends: [{ from: research, to: research }],
     'inspired-by': [{ from: research, to: [...research, 'summary', 'warning'] }],
@@ -59,8 +79,8 @@ const directions: Record<typeof KNOWLEDGE_RELATION_KINDS[number], RelationDirect
 
 export function knowledgeRelationMatrix() {
     return Object.fromEntries(KNOWLEDGE_RELATION_KINDS.map(kind => [kind, kind === 'supersedes'
-        ? { sameType: true, typeAliases: successionTypeAliases }
-        : { directions: directions[kind], ...(isReuseKind(kind) && { excludedTargetScope: 'public-candidate' }) }]));
+        ? { sameType: true, typeAliases: successionTypeAliases, dependencyDirection: knowledgeDependencyDirection(kind) }
+        : { directions: directions[kind], dependencyDirection: knowledgeDependencyDirection(kind), ...(isReuseKind(kind) && { excludedTargetScope: 'public-candidate' }) }]));
 }
 
 export function isKnowledgeRelationKind(kind: string): kind is keyof typeof directions {

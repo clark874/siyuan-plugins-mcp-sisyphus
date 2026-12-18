@@ -64,6 +64,17 @@ const atom = (name: string, markdown = '证据对应原始资料。') => ({ mark
 const payload = (result: Awaited<ReturnType<typeof handleKnowledgeFsWrite>>) => JSON.parse((result.content[0] as { text: string }).text);
 
 describe('知识原子批量追加', () => {
+    it('写前阻止数学后缀被误解析，保留行内公式、代码及强调', async () => {
+        const env = fixture();
+        const check = async (text: string) => (await readKnowledgeFsWriteState(env.client, env.permMgr,
+            { action:'write_atoms', path: PATH, batchId: '星号', atoms:[atom('定理', text)] })).summary;
+        expect(await check('白化后 D*≼D̃，Z=(1+s)D*−D₀。')).toMatchObject({
+            ready: false, failed: [{ code:'ambiguous_math_asterisk' }],
+        });
+        expect(await check('**约束** $D^*$ 与 `D*…D*`、D⋆ 一致。')).toMatchObject({ ready:true, failed:[] });
+        expect(env.write).not.toHaveBeenCalled();
+    });
+
     it('阶段编译拒绝未知资料键，按资料键区分同路径资料，差量核验失败后原请求只续验不重写', async () => {
         const env = fixture();
         const ids = ['20261121123000-source1', '20261121123000-source2'];
@@ -85,14 +96,22 @@ describe('知识原子批量追加', () => {
             ? JSON.stringify({ schemaVersion: 1, projects: [{ projectId, hubBlockId: DOC, bindings: {} }] }) : journal;
         env.client.writeFile = async (_, data) => { journal = String(data); };
         const signer = new WritePreflightSigner(() => Buffer.alloc(32));
+        const text = { content: '' };
         const values = ids.map(srcID => ({ srcID, rowID: srcID }));
         vi.spyOn(catalog, 'discoverProjectKnowledgeCatalogs').mockResolvedValue([{ projectId, catalogBlockId: DOC,
             documentId: DOC, avId: DOC, title: '目录', url: '' }]);
         vi.spyOn(av, 'ensurePermissionForAvId').mockResolvedValue({ denied: null, avData: { keyValues: [{ key: { type: 'block' }, values }] } });
         const call = async (extra: object) => payload(await compileMilestone(env.client, env.permMgr, buildDefaultToolConfig(),
             { ...args, ...extra }, new WriteSafetyLedger(env.client), signer, async (tool, input) => {
-                if (input.validateOnly) return { preflightState: 'ready', credentials: { requestId: tool },
-                    ...(tool === 'fs' && (await readKnowledgeFsWriteState(env.client, env.permMgr, input)).summary) };
+                if (input.validateOnly) {
+                    const state = tool === 'fs' ? (await readKnowledgeFsWriteState(env.client, env.permMgr, input)).summary : undefined;
+                    return { preflightState: state && !state.ready ? state.failed.length ? 'blocked' : 'no_change' : 'ready',
+                        credentials: { requestId: tool }, ...state };
+                }
+                if (tool === 'av' && input.action === 'set_cells') {
+                    expect(input.cells).toEqual([{ rowID:ids[0], columnID:DOC, valueType:'text', text:'证明' }]);
+                    text.content = input.cells[0].text;
+                }
                 if (tool === 'block') for (const item of input.items) env.attributes.set(item.id, item.attrs);
                 if (tool === 'fs') {
                     await handleKnowledgeFsWrite({ ...env, rawArgs: input });
@@ -112,9 +131,35 @@ describe('知识原子批量追加', () => {
             expect(failed).toMatchObject({ transactionState: 'unknown', delta: { passed: false, sources: { added: 2, verified: 1 } } });
             expect(env.attributes.get(plan.atomIds[0])).toMatchObject({ 'custom-source-id': ids[1], 'custom-source-range': '第二节' });
             values.push({ srcID: ids[1], rowID: ids[1] });
+            const saved = env.children.get(plan.atomIds[0])!;
+            saved.markdown = '人工改动。';
+            const interrupted = await call(plan.credentials);
+            expect(interrupted.stages).toContainEqual(expect.objectContaining({ stage:'atoms', status:'committed', verification:'pending' }));
+            expect(interrupted.error.message).toContain('正文');
+            saved.markdown = args.atoms[0].markdown;
             const done = await call(plan.credentials);
             expect(done).toMatchObject({ transactionState: 'committed', delta: { passed: true, atoms: { added: 2, linkedToNewSources: 2 } } });
             expect(await call(plan.credentials)).toMatchObject({ replayed: true, delta: done.delta, sourceIds: ids });
+            expect(env.write).toHaveBeenCalledTimes(1);
+            // 同批原子事后补视图，不重发正文，行号与块号刻意不同。
+            const view = { atomView: { avID: DOC, blockID: DOC }, sources: [],
+                atoms: plan.atomIds.map((id: string, i: number) => {
+                    const { name, 'custom-source-id': source } = env.attributes.get(id)!;
+                    return { ...atom(name), attrs: { ...atom(name).attrs, 'custom-source-id': source, 'custom-source-path': '/同一原稿',
+                        'custom-source-range':'第二节' }, ...(i === 0 && { viewCells: { '角色':'证明' } }) };
+                }) };
+            vi.mocked(av.ensurePermissionForAvId).mockResolvedValue({ denied:null, avData: { keyValues:[
+                { key:{ type:'block' }, values:plan.atomIds.map((srcID: string, i: number) => ({ srcID, rowID:ids[i] })) },
+                { key:{ type:'text', name:'角色', id:DOC }, values:[{ blockID:ids[0], text }] },
+            ] } });
+            const preview = await call({ ...view, validateOnly:true });
+            expect(preview.atomView).toEqual({ missingRows:0, pendingCellsOnExistingRows:1 });
+            const applied = await call({ ...view, ...preview.credentials });
+            expect(applied).toMatchObject({ transactionState:'committed', atomView:{ verifiedRows:2, verifiedCells:1 } });
+            text.content = '已有独立内容';
+            expect(await call({ ...view, validateOnly:true })).toMatchObject({
+                preflightState:'blocked', error:{ message:expect.stringContaining('单元格冲突') },
+            });
             expect(env.write).toHaveBeenCalledTimes(1);
         } finally { vi.restoreAllMocks(); }
     });

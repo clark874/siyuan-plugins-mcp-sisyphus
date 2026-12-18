@@ -7,6 +7,7 @@ import type { PermissionManager } from './permissions';
 export const PRIOR_ART_DESCRIPTOR_ATTRIBUTES = [
     'custom-prior-art-anchors', 'custom-claim-scope', 'custom-source-archive-state',
     'custom-erratum-id', 'custom-erratum-acked',
+    'custom-theorem-key', 'custom-primary-paper', 'custom-reusing-papers', 'custom-collision-boundary',
 ] as const;
 
 const ANCHOR = /^[a-z]+\d{4}:[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -33,7 +34,21 @@ export function isPriorArtArchivePending(value?: string): boolean {
     return value === 'external-reported' || value === 'pending-local-archive';
 }
 
+export const PAPER_KEY = /^[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,119}$/u;
+export const PAPER_BOUNDARIES = ['exclusive', 'shared-foundation', 'disclosure-required'];
+
 export function validatePriorArtDescriptor(attrs: Record<string, string>): void {
+    const primary = attrs['custom-primary-paper'];
+    const theorem = attrs['custom-theorem-key'];
+    const reuse = attrs['custom-reusing-papers'] ? attrs['custom-reusing-papers'].split(';') : [];
+    if ([primary, theorem].some(key => key && !PAPER_KEY.test(key)) || reuse.some(key => !PAPER_KEY.test(key))
+        || new Set(reuse).size !== reuse.length || reuse.includes(primary)) {
+        throw new Error('论文键和定理键以字母或数字开头，允许点、下划线、冒号和短横线，限 120 字。复用论文键用分号分隔，不得重复或包含主报论文。');
+    }
+    const boundary = attrs['custom-collision-boundary'];
+    if (boundary && !PAPER_BOUNDARIES.includes(boundary)) {
+        throw new Error('论文归属边界须为 exclusive、shared-foundation 或 disclosure-required。');
+    }
     const value = attrs['custom-prior-art-anchors'];
     const anchors = readPriorArtAnchors(value);
     if (value && (anchors.join(';') !== value || anchors.length > 20 || new Set(anchors).size !== anchors.length)) {

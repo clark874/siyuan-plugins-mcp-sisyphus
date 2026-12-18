@@ -235,6 +235,29 @@ describe('search tool filtering', () => {
         }] });
     });
 
+    it('双向路径不经共同假设折返，反例仅作限制提示', async () => {
+        const ids = ['theorem', 'assumpt', 'special', 'sibling', 'counter'].map(k => '20261101000000-' + k);
+        const edge = (kind: string, from: number, to: number, fromType = 'theorem', toType = 'theorem') => ({
+            kind, from_id: ids[from], to_id: ids[to], from_type: fromType, to_type: toType,
+            relation_id: '20261101000000-edge0' + from + to, relation_box:'ok', from_box:'ok', to_box:'ok',
+        });
+        const request = vi.fn(async (_endpoint: string, { stmt }: { stmt: string }) => {
+            if (stmt.includes('SELECT b.id,b.box FROM blocks')) return [{ id: ids[0], box:'ok' }];
+            if (stmt.includes('research_nodes')) return ids.map(id => ({ id, box:'ok' }));
+            if (stmt.includes('edge.id AS relation_id')) return [
+                edge('assumes',0,1,'theorem','assumption'), edge('specializes',2,0),
+                edge('assumes',3,1,'theorem','assumption'), edge('refutes',4,0,'counterexample'),
+            ];
+            return [];
+        });
+        const perm = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
+        const result = parseResult(await callSearchTool(createMockClient({ request }), {
+            action:'impact', id:ids[0], direction:'both', depth:16, limit:500, includeKinds:['assumes','specializes','refutes'],
+        }, buildDefaultToolConfig().search, perm as never));
+        expect(result).toMatchObject({ upstream:[ids[1]], downstream:[ids[2]], restrictions:[{ kind:'refutes' }],
+            partial:false, depthLimitReached:false });
+    });
+
     it('按目录和原子元数据分页，只返回可读块', async () => {
         const root = '20261101000000-root001';
         const indexed = { id: 'record', box: 'allowed', root_id: root, project_id: 'research', name: 'origin', alias: '别名',

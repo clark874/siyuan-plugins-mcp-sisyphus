@@ -12,7 +12,7 @@ import { readProjectSourceState } from '../../core/project-sources';
 import { createFreshUuidV7, stripSafetyFields, receiptQuery, type WriteSafetyLedger } from '../../core/write-safety-ledger';
 import { hashWriteState } from '../../core/write-safety-hash';
 import type { WritePreflightSigner } from '../../core/write-preflight-lease';
-import { atomId, readKnowledgeFsWriteState } from '../fs/knowledge-write';
+import { assertUnambiguousMath, atomId, readKnowledgeFsWriteState, singleParagraph } from '../fs/knowledge-write';
 import { ensurePermissionForAvId, extractAvRowLookup } from '../av/handlers';
 import { discoverProjectKnowledgeCatalogs } from './knowledge-catalog';
 import { resolveFsScopePath } from '../internal/helpers/fs-path';
@@ -26,6 +26,8 @@ export const CompileMilestoneSchema = z.object({
     projectId: z.string().trim().min(1).max(256),
     milestone: z.string().trim().min(1).max(128).describe('稳定批次标识，同时用作原子批次标识。'),
     path: z.string().min(1).describe('既有知识页的 fs 路径'),
+    relationsPath: z.string().min(1).optional().describe('同项目既有关系页路径，默认写入知识页。'),
+    atomView: z.object({ avID: id, blockID: id }).strict().optional().describe('将本批原子绑定到同项目的既有属性视图。'),
     sources: z.array(z.object({
         sourceKey: z.string().trim().min(1).max(128).regex(/^[^$\s]+$/u).optional().describe('批内唯一资料键，不含 $ 前缀。'),
         title: z.string().trim().min(1).max(150).regex(/^[^/\\]+$/),
@@ -34,10 +36,11 @@ export const CompileMilestoneSchema = z.object({
         cells: z.array(z.record(z.string(), z.unknown())).max(30).optional(),
     }).strict()).max(20).optional().describe('在已登记项目中枢下新建资料，自动登记身份及绑定目录。cells 使用 av.set_cells 的字段，省略 rowID。'),
     atoms: z.array(FsWriteAtomsSchema.shape.atoms.element.extend({
+        viewCells: z.record(z.string().min(1), z.string().min(1)).optional().describe('按唯一文本列名填空，只接受空白或相同的旧值。'),
         sourceRef: z.string().trim().max(129).regex(/^\$[^$\s]+$/u).optional().describe('用 $资料键 引用同批新资料。'),
         sourceRange: z.string().trim().min(1).max(4096).optional().describe('资料位置，如第二节或 L12-L18。'),
     })).min(1).max(50),
-    relations: z.array(z.object({ fromId: endpoint, toId: endpoint, kind: z.enum(KNOWLEDGE_RELATION_KINDS), evidence: z.string().trim().min(1).max(16000) }).strict()).max(20).optional(),
+    relations: z.array(z.object({ fromId: endpoint, toId: endpoint, kind: z.enum(KNOWLEDGE_RELATION_KINDS), evidence: z.string().trim().min(1).max(16000) }).strict()).max(80).optional(),
     entryUpdates: z.array(z.object({ id, expectedType: z.enum(['p','h','t']), data: z.string().min(1) }).strict()).max(30).optional(),
     progress: ProvenanceRecordEventSchema.omit({ action: true, projectId: true, projectBlockId: true, targetAtomIds: true }).extend({
         occurredAt: z.string().datetime(),
@@ -47,7 +50,7 @@ export const CompileMilestoneSchema = z.object({
 });
 
 type Data = Record<string, any>;
-type Step = { stage: string; requestId?: string; status: string; id?: string; snapshotId?: string; addedIds?: string[] };
+type Step = { stage: string; requestId?: string; status: string; id?: string; snapshotId?: string; addedIds?: string[]; verification?: 'pending' | 'verified' };
 type Run = (tool: ToolCategory, input: Data) => Promise<Data>;
 
 // 预检先确定资料下标。文档创建并回读后再填真实块号，不用占位标识参与原子批次哈希。
@@ -59,7 +62,7 @@ function prepareMilestoneAtoms({ projectId, sources = [], atoms }: z.infer<typeo
         keys.set(source.sourceKey, i);
     }
     const bindings = new Map<number, number>();
-    const prepared = atoms.map(({ sourceRef, sourceRange, ...a }, i) => {
+    const prepared = atoms.map(({ sourceRef, sourceRange, viewCells, ...a }, i) => {
         const attrs = { ...a.attrs };
         const set = (key: string, value: string) => {
             if (attrs[key] !== undefined && attrs[key] !== value) throw Error('原子属性与批次冲突：' + key);
@@ -96,6 +99,39 @@ function prepareMilestoneAtoms({ projectId, sources = [], atoms }: z.infer<typeo
     return { atoms: prepared, bindings };
 }
 
+// 只依据真实绑定取行号，行标题、行序及原子 ID 均不能替代行号。
+function planAtomView(avData: unknown, atomIds: string[], atoms: z.infer<typeof CompileMilestoneSchema>['atoms']) {
+    const columns = (avData as Data)?.keyValues as Data[];
+    if (!Array.isArray(columns) || columns.filter(c => c.key?.type === 'block').length !== 1)
+        throw Error('无法核对原子视图主键。');
+    const { sourceBlockToRowIDs } = extractAvRowLookup(avData);
+    const missing: string[] = [];
+    const cells: Data[] = [];
+    const bindings: string[][] = [];
+    for (const [i, atom] of atomIds.entries()) {
+        const rows = sourceBlockToRowIDs.get(atom) ?? [];
+        if (rows.length > 1) throw Error('原子视图存在重复绑定：' + atom);
+        const rowID = rows[0];
+        if (!rowID) missing.push(atom);
+        const binding = [atom, rowID || ''];
+        for (const [name, text] of Object.entries(atoms[i].viewCells ?? {})) {
+            const matched = columns.filter(c => c.key?.name === name);
+            const { key, values = [] } = matched[0] || {};
+            if (matched.length !== 1 || key.type !== 'text' || !key.id || !Array.isArray(values))
+                throw Error('原子视图须有唯一可核对的文本列：' + name);
+            binding.push(key.id);
+            if (!rowID) continue;
+            const current = values.filter((v: Data) => (v.blockID || v.itemId || v.itemID || v.rowID) === rowID);
+            const saved = current[0]?.text?.content;
+            if (current.length > 1 || current.length && (typeof saved !== 'string' || saved.trim() && saved !== text))
+                throw Error('原子视图单元格冲突：' + rowID + ' / ' + name);
+            if (saved !== text) cells.push({ rowID, columnID: key.id, valueType: 'text', text });
+        }
+        bindings.push(binding);
+    }
+    return { missing, cells, bindings };
+}
+
 // 单次占用严格协调器的串行区，逐项复用原动作的校验、权限、写入与回读。
 export async function compileMilestone(client: SiYuanClient, perm: PermissionManager, config: ToolConfig,
     raw: Data, ledger: WriteSafetyLedger, signer: WritePreflightSigner, run: Run) {
@@ -116,7 +152,7 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
     };
     try {
         const args = CompileMilestoneSchema.strict().parse(stripSafetyFields(raw));
-        const { projectId, path, milestone, sources = [], relations = [], entryUpdates = [], progress, workstreams = [] } = args;
+        const { projectId, path, milestone, sources = [], relations = [], entryUpdates = [], progress, workstreams = [], atomView, relationsPath = path } = args;
         const previous = preview ? undefined : (await ledger.inspect(requestId, 'project', action, raw)).entry;
         const check = (tool: ToolCategory, operation: string) => {
             if (!config[tool].enabled || config[tool].actions[operation] !== true) throw Error('组件未启用：' + tool + '.' + operation);
@@ -124,6 +160,13 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         check('timeline', 'create_node');
         check('fs', 'write_atoms');
         if (relations.length) check('fs', 'link_knowledge');
+        if (args.relationsPath && !relations.length) throw Error('指定关系页时须提供关系。');
+        const hasCells = args.atoms.some(a => a.viewCells && Object.keys(a.viewCells).length);
+        if (hasCells && !atomView) throw Error('指定 viewCells 时须提供 atomView。');
+        if (atomView) {
+            check('av','get'); check('av','add_rows');
+            if (hasCells) check('av','set_cells');
+        }
         if (sources.length) {
             check('document','create'); check('block','set_attrs'); check('av','add_rows'); check('av','get');
             if (sources.some(s => s.cells?.length)) check('av','set_cells');
@@ -146,6 +189,21 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         if (!owner || ['custom-knowledge-project-id', 'custom-source-project-id', 'custom-provenance-project-id']
             .some(key => owner[key] && owner[key] !== projectId)) throw Error('知识页身份不可核对或属于其他项目。');
         const roots = new Set([hub, scope.id]);
+        const requireProjectPage = async (key: string) => {
+            const { denied, context } = await ensurePermissionForDocumentId(client, perm, key, 'write');
+            if (denied) throw Error('关系页或原子视图不可写。');
+            const ids = [...new Set([key, context.documentId])];
+            const attrs = await batchGetBlockAttrs(client, ids);
+            const owners = ids.flatMap(k => ['custom-knowledge-project-id','custom-source-project-id','custom-provenance-project-id','custom-progress-project-id']
+                .map(name => attrs[k]?.[name]).filter(Boolean));
+            if (owners.some(value => value !== projectId) || !owners.length && context.documentId !== hub && !context.path.split('/').includes(hub))
+                throw Error('关系页或原子视图不能确认属于同一项目。');
+            roots.add(context.documentId);
+        };
+        const relationScope = relationsPath === path ? scope : await resolveFsScopePath(client, perm, relationsPath, 'write');
+        if (relationScope.type !== 'document') throw Error('关系页须为既有文档。');
+        if (relationScope.id !== scope.id) await requireProjectPage(relationScope.id);
+        if (atomView) await requireProjectPage(atomView.blockID);
         for (const item of entryUpdates) {
             const access = await ensurePermissionForDocumentId(client, perm, item.id, 'write');
             if (access.denied) throw Error('入口不可写。');
@@ -199,12 +257,24 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             return result;
         };
         const links = relations.map(r => ({ ...r, fromId: resolve(r.fromId), toId: resolve(r.toId) }));
-        const relationBatch = { action: 'link_knowledge', path, links };
+        const relationBatch = { action: 'link_knowledge', path: relationsPath, links };
+        const readAtomView = async () => {
+            const view = await ensurePermissionForAvId(client, perm, atomView!.avID, 'write', { blockID: atomView!.blockID, databaseBlocksOnly: true });
+            if (view.denied || !view.avData) throw Error('原子视图未绑定或不可写。');
+            return planAtomView(view.avData, atomIds, args.atoms);
+        };
+        const viewPlan = atomView ? await readAtomView() : undefined;
         const external = [...new Set(links.flatMap(r => [r.fromId, r.toId]).filter(v => !atomIds.includes(v)))];
         for (const value of external) if ((await ensurePermissionForDocumentId(client, perm, value, 'read')).denied) throw Error('关系端点不可读。');
         const attr = external.length ? await batchGetBlockAttrs(client, external) : {};
         atoms.forEach((a,i) => { attr[atomIds[i]] = a.attrs; });
+        const relationKeys = new Set<string>();
         for (const r of links) {
+            const key = [r.kind, ...[r.fromId, r.toId].sort()].join(':');
+            if (relationKeys.has(key)) throw Error('同批关系重复或形成同类二环，未写入。');
+            relationKeys.add(key);
+            singleParagraph(r.evidence, 'fs.link_knowledge');
+            if (!previous) assertUnambiguousMath(r.evidence);
             const from = attr[r.fromId], to = attr[r.toId];
             if (!from || !to || r.fromId === r.toId || !isKnowledgeRelationDirectionAllowed(r.kind, from['custom-atom-type'], to['custom-atom-type'],
                 to['custom-reuse-scope'], to['custom-verification-status'])) throw Error('关系端点或类型不符：' + r.kind);
@@ -235,15 +305,16 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
                 throw Error('既有原子不能重新绑定到新资料，请核对原批次和条目键。');
             if (entryUpdates.length) await preflight('block', update);
             await preflight('timeline', checkpoint);
-            if (plan.preflightState === 'no_change' && !links.length && !sources.length && !progress && !entryUpdates.length)
+            if (plan.preflightState === 'no_change' && !links.length && !sources.length && !progress && !entryUpdates.length && !viewPlan?.missing.length && !viewPlan?.cells.length)
                 return createJsonResult({ action, preflightState: 'no_change', ready: false, writeExecuted: false });
             const lease = { tool: 'project' as const, action, argsHash, targetIds, requestId, kernelUrl: client.getBaseUrl() };
-            const state = hashWriteState([currentEntries, catalog?.avId, scope.id, plan.plannedIds, plan.existingIds]);
+            const state = hashWriteState([currentEntries, catalog?.avId, scope.id, plan.plannedIds, plan.existingIds, relationScope.id, viewPlan]);
             if (preview) {
                 const issued = signer.issue(lease, state);
                 return createJsonResult({ action, ready: true, validateOnly: true, preflightState: 'ready', issuedRequestId: requestId,
                     credentials: { requestId, expectedStateHash: issued.credential }, stateHash: issued.credential,
                     leaseExpiresAt: issued.leaseExpiresAt, targetIds, atomIds, relations: links.length, sources: sources.length,
+                    ...(viewPlan && { atomView: { missingRows: viewPlan.missing.length, pendingCellsOnExistingRows: viewPlan.cells.length } }),
                     deferredChecks: ['实际关系引用','新资料属性与目录行','新事件投影'], writeExecuted: false });
             }
             if (signer.resolve(lease, String(raw.expectedStateHash || raw.expectedHash || '')).fullHash !== state) throw Error('预检凭据失效或内容已变化。');
@@ -252,12 +323,37 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         baseline = previous ? String(previous.result!.entryHash) : currentEntries;
         saving = true;
         let writeExecuted = false;
+        const inspectBatch = async (row: Step, input: Data) => {
+            const { summary } = await readKnowledgeFsWriteState(client, perm, input);
+            const expected = row.stage === 'relations' ? relationScope.id : scope.id;
+            if (summary.documentId !== expected || summary.failed.length || summary.plannedIds.length
+                || summary.existingIds.length !== (input.atoms ?? input.links).length
+                || row.addedIds?.some(key => !summary.existingIds.includes(key))) {
+                const failed = summary.failed[0];
+                throw Error(row.stage + ' 回读未确认，禁止重复追加。' + (failed ? failed.id + ' ' + failed.error : '请核对目标页及稳定块标识。'));
+            }
+            return summary.existingIds;
+        };
         const step = async (stage: string, tool: ToolCategory, input: Data) => {
             let row = stages.find(s => s.stage === stage);
-            if (row?.status === 'committed' || row?.status === 'no_change') return row;
+            const reconcile = async (saved: Step) => {
+                saved.verification = 'pending';
+                await inspectBatch(saved, input);
+                saved.verification = 'verified';
+                if (saved.status !== 'no_change') saved.status = 'committed';
+                lastConfirmedStage = stage;
+                await save('executing');
+                return saved;
+            };
+            if (row?.status === 'committed' || row?.status === 'no_change') return tool === 'fs' ? reconcile(row) : row;
             let credentials: Data = { requestId: row?.requestId };
             if (row?.requestId) {
                 const child = await ledger.lookup(row.requestId);
+                // 子回执可能已提交而父回执仍在执行。仅做只读对账，不重发追加。
+                if (tool === 'fs' && child && child.state !== 'failed_before_execute') {
+                    if (child.state === 'committed') row.status = 'committed';
+                    return reconcile(row);
+                }
                 if (!child || child.state === 'failed_before_execute') {
                     stages = stages.filter(s => s !== row);
                     row = undefined;
@@ -288,24 +384,14 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             }
             const result = await run(tool, { ...input, ...credentials });
             if (!result.replayed && result.writeExecuted !== false) writeExecuted = true;
-            if (tool === 'fs' && result.transactionState === 'unknown') {
-                const observed = await preflight(tool, input);
-                const count = input.atoms?.length ?? input.links?.length;
-                if (observed.preflightState === 'no_change' && observed.existingIds?.length === count && !observed.failed?.length) {
-                    row.status = 'committed';
-                    lastConfirmedStage = stage;
-                    await save('executing');
-                    return row;
-                }
+            if (tool === 'fs' && ['unknown','committed'].includes(result.transactionState)) {
+                if (result.transactionState === 'committed') row.status = 'committed';
+                return reconcile(row);
             }
             if (result.isError || result.success === false || result.partialFailure || result.partial || result.pendingVerification
                 || !['committed','no_change'].includes(result.transactionState)) {
                 resumable = tool === 'timeline' || result.writeAttempted === false && result.writeExecuted === false;
                 throw Error(stage + ' 未确认，已停止后续步骤。' + JSON.stringify(result.error || result.partialFailure || result.transactionState || '缺少阶段回执').slice(0,500));
-            }
-            if (tool === 'fs' && (result.bodyUnverifiedIds?.length || result.indexLagIds?.length)) {
-                const readback = await preflight(tool, input);
-                if (readback.preflightState !== 'no_change') throw Error('原子正文或关系索引未确认，停止投影。');
             }
             if (tool === 'provenance') {
                 const event = result.event;
@@ -362,8 +448,22 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         for (const [i, source] of bindings) atoms[i].attrs['custom-source-id'] = sourceIds[source];
         const atomStage = await step('atoms','fs',batch);
         // 原子正文可回读时，依赖它的关系端点和事件查询仍可能看不到新块。
-        if (writeExecuted && atomStage.status === 'committed' && (links.length || progress)) {
+        if (writeExecuted && atomStage.status === 'committed' && (links.length || progress || atomView)) {
             await client.requestWrite('/api/sqlite/flushTransaction', {});
+        }
+        if (atomView) {
+            let plan = await readAtomView();
+            if (plan.missing.length) {
+                await step('atom-rows','av',{ action:'add_rows', ...atomView, blockIDs:plan.missing });
+                plan = await readAtomView();
+                if (plan.missing.length) throw Error('原子视图未完成绑定，停止填写单元格。');
+            }
+            if (plan.cells.length) {
+                await step('atom-cells','av',{ action:'set_cells', ...atomView, cells:plan.cells });
+                plan = await readAtomView();
+                if (plan.missing.length || plan.cells.length) throw Error('原子视图回读未通过，停止投影。');
+            }
+            receipt.atomView = { ...atomView, verifiedRows: plan.bindings.length, verifiedCells: plan.bindings.reduce((n,b) => n + b.length - 2, 0) };
         }
         const relationStage = links.length ? await step('relations','fs',relationBatch) : undefined;
         if (entryUpdates.length) {
@@ -375,14 +475,16 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         // 只对本次实际新增的稳定块计数。续接时沿用写前保存的清单，不能把已落盘的部分算成存量。
         const verifyBatch = async (row: Step, input: Data) => {
             const added = row.addedIds ?? [];
-            const { summary } = await readKnowledgeFsWriteState(client, perm, input);
-            if (summary.documentId !== scope.id) throw Error('知识页已变化，无法核对原批次。');
-            const verified = added.filter(key => summary.existingIds.includes(key) && !summary.failed.some(f => f.id === key));
-            return { added, verified, existing: summary.existingIds };
+            const existing = await inspectBatch(row, input);
+            return { added, verified: added, existing };
         };
         const checkedAtoms = await verifyBatch(atomStage, batch);
         const checkedLinks = relationStage ? await verifyBatch(relationStage, relationBatch) : { added: [], verified: [], existing: [] };
         receipt.relationIds = checkedLinks.existing;
+        if (atomView) {
+            const view = await readAtomView();
+            if (view.missing.length || view.cells.length) throw Error('原子视图最终核对失败。');
+        }
         const rows = catalog ? await catalogRows() : [];
         const sourceAttrs = await batchGetBlockAttrs(client, sourceIds);
         const located = new Set<string>();
