@@ -70,3 +70,36 @@ it('批量清单复用一次读取，限制进入证明责任且不触发披露'
     expect(reads).toBe(1);
     await expect(paperManifest(client, permissions, { ...args, paperKeys: ['B1'] })).rejects.toThrow(/只能/);
 });
+
+it('条件解须给出剩余范围，重新读取后按证明、关系与来源版本决定复审', async () => {
+    const id = '20261218000000-rrrrrrr', sourceId = shared.id;
+    let revision = '初版', review = '', proof = '证明', edge = "(("+main.id+" '目标原子'))", updated = '20261218000000';
+    const client = createMockClient({ request: async (_, { stmt }) => {
+        if (stmt.includes('paper_manifest')) return [
+            { ...main, review, atomType: 'open_problem', workstream: '数学' },
+            { ...base, sourceId, atomType: 'proof', workstream: '数学' }];
+        if (stmt.includes('AS relation_id')) return [{ relation_id: id, relation_box: 'a', kind: 'resolves',
+            from_id: base.id, from_box: 'a', from_type: 'proof', to_id: main.id, to_box: 'a', to_type: 'open_problem' }];
+        if (stmt.includes('box,markdown')) return [main.id,base.id,id].map((id,i) => ({id,box:'a',m0:i===1?revision:null,markdown:['问题',proof,edge][i]}));
+        if (stmt.includes('box,updated,hash')) return [{id:sourceId,box:'a',updated}];
+        return [];
+    } });
+    const read = async () => (await paperManifest(client,createMockPermissionManager(),
+        {...args,auditWorkstream:'数学'}) as unknown as {audit:{reviews:{basis:string;state:string}[]}}).audit.reviews[0];
+    const {basis} = await read();
+    const record = {basis,verdict:'retain',reason:'仅线性约束',evidence:'证明第一节',reviewedAt:'2026-12-19T08:00:00Z'};
+    review = JSON.stringify(record);
+    expect((await read()).state).toBe('invalid');
+    review = JSON.stringify({...record,resolution:{status:'conditional',scope:'固定核',conditions:'有理基',remaining:'非线性'}});
+    expect((await read()).state).toBe('retained');
+    edge = "(("+main.id+" '新标题'))";
+    expect((await read()).state).toBe('retained');
+    revision = '新版';
+    expect((await read()).state).toBe('recheck');
+    revision = '初版'; proof = '修正证明';
+    expect((await read()).state).toBe('recheck');
+    proof = '证明'; edge = '范围改变';
+    expect((await read()).state).toBe('recheck');
+    edge = "(("+main.id+" '目标原子'))"; updated = '20261219000000';
+    expect((await read()).state).toBe('recheck');
+});

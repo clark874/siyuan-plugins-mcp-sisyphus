@@ -21,13 +21,13 @@ export const scenarios = [
 
 {{call bootstrap}}
 
-Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.7。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
+Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.8。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
 
 已知入口时可单独刷新版本和实时权限：
 
 {{call bootstrapBrief}}
 
-读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
+读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。数学任务先读录入契约末尾的数学结构知识专项规范，工作区有 name=math-structure-contract 时对照原页与实际案例。按原证分别核查量词、假设、证明覆盖、未解范围和跨稿归属。运行端若仍声明契约 1.7，使用实时支持的字段和关系，裁决与剩余责任可写入正文。缺少强核验凭据不得提级。
 
 项目已知稳定 projectId 时先用 project.snapshot。未知标识或目录未登记时，先用 file.list_project_sources 按项目关键词查找，原样使用返回的 projectId；hubBlockId 是文档身份，不能填入 projectId。文件夹显示名也未必等于登记项目名。not_found 后按响应的 nextStep 接续，不先扫描笔记本目录或自动登记当前目录。
 
@@ -439,7 +439,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target and 
 
 每个原子必须单块自包含、来源范围明确、验证状态与证据一致。在正文原子块设置 \`name\`、有实际召回用途的 \`alias\`、\`custom-atom-type\`、\`custom-verification-status\` 、\`custom-knowledge-project-id\` 和 \`custom-knowledge-workstream\`；用 \`custom-source-hash\` 或 \`custom-source-revision\` 保存实际来源版本，\`custom-source-range\` 标明章节或行。正文同时保留可打开的原文块引用。统计主张必须核对“脚本 → 输出 → 样本定义/阈值 → 叙述”；未核对不得提升为 evidence-verified。机器哈希、revision 和编译时间不得手填。
 
-新原子用一次 \`fs.write_atoms\` 提交正文与治理属性。预检检查段落、名称与目标写权限，给出 \`plannedIds\`、\`existingIds\` 和逐项 \`failed\`。原子格式是一段单行 Markdown，初始核验状态按实际证据填写。强核验须按 1.7 契约提供转述模式、适用核验轴及实际凭据；摘要中的局部数学记号保留定义。实质编辑已有强核验正文后，须原位重验再解除标陈。默认全部通过后提交，bestEffort 允许同时提交通过预检的项。建议每项都填固定 itemKey。块 ID 由目标文档、batchId 和 itemKey 决定，重排或补缺沿用原键。无 itemKey 时，块 ID 绑定批次内的原始位置；续接保持整批顺序，不切换身份口径。已提交同键正文或属性与计划不符时停止，已有且仍符合计划的稳定块直接复用。结果不明先核对目标文档与这些 ID，确认后才补写。关系在原子提交并回读后写入。
+新原子用一次 \`fs.write_atoms\` 提交正文与治理属性。预检检查段落、名称与目标写权限，给出 \`plannedIds\`、\`existingIds\` 和逐项 \`failed\`。原子格式是一段单行 Markdown，初始核验状态按实际证据填写。强核验须按 1.8 契约提供转述模式、适用核验轴及实际凭据；摘要中的局部数学记号保留定义。实质编辑已有强核验正文后，须原位重验再解除标陈。默认全部通过后提交，bestEffort 允许同时提交通过预检的项。建议每项都填固定 itemKey。块 ID 由目标文档、batchId 和 itemKey 决定，重排或补缺沿用原键。无 itemKey 时，块 ID 绑定批次内的原始位置；续接保持整批顺序，不切换身份口径。已提交同键正文或属性与计划不符时停止，已有且仍符合计划的稳定块直接复用。结果不明先核对目标文档与这些 ID，确认后才补写。关系在原子提交并回读后写入。
 
 {{call writeAtoms}}
 

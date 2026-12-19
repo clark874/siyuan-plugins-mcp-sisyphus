@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { hashWriteState } from '../../core/write-safety-hash';
 import type { ManifestArgs, Snapshot } from './paper-manifest';
 import type { SiYuanClient } from '../../api/client';
 import type { PermissionManager } from '../../core/permissions';
@@ -111,5 +113,99 @@ export async function inspectMath(client: SiYuanClient, permissions: PermissionM
         }
     }
     return { workstream: args.auditWorkstream, atoms: scope.size, relations: internal.length, crossLinks: edges.length - internal.length, statuses: Object.fromEntries(statuses),
-        populated, findings, candidates, sourceReview, viewRows, coverage: data.coverage };
+        populated, findings, reviews: await reviewDecisions(client, permissions, data, scope, findings), candidates, sourceReview, viewRows, coverage: data.coverage };
+}
+
+const text = z.string().trim().min(1);
+const decision = z.object({
+    basis: text, reason: text, evidence: text, reviewedAt: z.string().datetime({ offset: true }),
+    verdict: z.enum(['retain', 'issue']),
+    resolution: z.discriminatedUnion('status', [
+        z.object({ status: z.literal('complete'), scope: text }).strict(),
+        z.object({ status: z.literal('conditional'), scope: text, conditions: text, remaining: text }).strict(),
+        z.object({ status: z.literal('partial'), scope: text, remaining: text }).strict(),
+    ]).optional(),
+}).strict();
+
+// 只计算三类语义裁决及已有记录。原始提示、核验等级和主报清单保持独立。
+async function reviewDecisions(client: SiYuanClient, permissions: PermissionManager, data: Snapshot,
+    scope: Set<string>, findings: Record<string,string[]>) {
+    const kinds = ['checkCounterexample','checkResolution','onlyInspired'];
+    const targets = [...scope].filter(id => data.byId.get(id)?.review || kinds.some(k => findings[k]?.includes(id)));
+    const needed = new Set<string>();
+    const plans = targets.map(id => {
+        const deps = new Set([id]);
+        for (const node of deps) {
+            for (const p of data.parents.get(node) ?? []) deps.add(p);
+            for (const e of data.edges) {
+                if (e.fromId === node && e.kind === 'constrained-by') deps.add(e.toId);
+                if (e.toId === node && ['refutes','separates','erratum-for','supersedes'].includes(e.kind)) deps.add(e.fromId);
+            }
+        }
+        const links = data.edges.filter(e => deps.has(e.fromId) && deps.has(e.toId) || e.fromId === id || e.toId === id)
+            .sort((a,b) => a.relationBlockId.localeCompare(b.relationBlockId));
+        const nodes = [...new Set([...deps,...links.flatMap(e => [e.fromId,e.toId])])].sort();
+        for (const n of nodes) needed.add(n);
+        for (const e of links) needed.add(e.relationBlockId);
+        return { id, nodes, links };
+    });
+    const snapshots = new Map<string,string>();
+    const sources = new Set<string>();
+    const background = new Map<string,string[]>();
+    const metadata = ['source-revision','source-path','source-url','claim-scope','verification-evidence','proof-argument']
+        .map((key,i) => `(SELECT value FROM attributes WHERE block_id=b.id AND name='custom-${key}' LIMIT 1) AS m${i}`).join(',');
+    const ids = [...needed];
+    for (let i = 0; i < ids.length; i += 100) {
+        const group = ids.slice(i,i+100).filter(id => /^\d{14}-[a-z0-9]{7}$/.test(id));
+        if (!group.length) continue;
+        const result = await querySQLWithMeta(client, "SELECT id,box,markdown,"+metadata+" FROM blocks b WHERE id IN ('"+group.join("','")+"') LIMIT 100");
+        for (const r of result.rows as {id:string;box:string;markdown:string}[]) {
+            if (!permissions.canRead(r.box) || typeof r.markdown !== 'string') continue;
+            const src = data.byId.get(r.id)?.sourceId;
+            if (src) sources.add(src);
+            if (!src && data.byId.has(r.id)) {
+                const refs = [...r.markdown.matchAll(/\(\((\d{14}-[a-z0-9]{7})\s+["']背景与原始材料["']\)\)/g)].map(m => m[1]);
+                for (const ref of refs) sources.add(ref);
+                background.set(r.id,refs);
+            }
+            // 思源会刷新关系两端的动态锚文本。端点标识、关系理由和静态引文仍参与比较。
+            const markdown = data.byId.has(r.id) ? r.markdown :
+                r.markdown.replace(/\(\((\d{14}-[a-z0-9]{7}) '[^'\n]*'\)\)/g, '(($1))');
+            snapshots.set(r.id, hashWriteState({...r,markdown}));
+        }
+    }
+    const versions = new Map<string,string>();
+    const valid = [...sources].filter(id => /^\d{14}-[a-z0-9]{7}$/.test(id));
+    for (let i = 0; i < valid.length; i += 100) {
+        const result = await querySQLWithMeta(client, "SELECT id,box,updated,hash FROM blocks WHERE id IN ('"+valid.slice(i,i+100).join("','")+"') LIMIT 100");
+        for (const r of result.rows as {id:string;box:string;updated:string;hash:string}[]) {
+            if (r.updated && permissions.canRead(r.box)) versions.set(r.id,hashWriteState([r.updated,r.hash]));
+        }
+    }
+    return plans.map(({id,nodes,links}) => {
+        const rules = kinds.filter(k => findings[k]?.includes(id));
+        let incomplete = data.coverage.truncated || data.coverage.incompleteClaims || links.some(e => !snapshots.has(e.relationBlockId));
+        const facts = nodes.map(n => {
+            const { checked, review, ...row } = data.byId.get(n)!;
+            // 不纳入裁决属性和自身更新时间，防止保存即过期。
+            if (row.missingSource || data.affected.has(n) || !snapshots.has(n) || row.stale === 'true' ||
+                row.sourceId && !versions.has(row.sourceId)) incomplete = true;
+            const refs = (background.get(n) ?? []).map(i => versions.get(i));
+            if (refs.some(v => !v)) incomplete = true;
+            return [row,snapshots.get(n),row.sourceId && versions.get(row.sourceId),refs];
+        });
+        const basis = incomplete ? undefined : hashWriteState([id,rules,facts,links.map(e => [e,snapshots.get(e.relationBlockId)])]);
+        const raw = data.byId.get(id)?.review;
+        const entry = {id,rules,basis,incomplete};
+        if (!raw) return {...entry,state:'pending'};
+        let value: unknown;
+        try { value = JSON.parse(raw); } catch { return {...entry,state:'invalid'}; }
+        const parsed = decision.safeParse(value);
+        if (!parsed.success) return {...entry,state:'invalid'};
+        const record = parsed.data;
+        if (!basis || basis !== record.basis) return {...entry,state:'recheck'};
+        if ((rules.includes('checkResolution') && record.verdict === 'retain') && !record.resolution ||
+            record.resolution && (!rules.includes('checkResolution') || record.verdict !== 'retain')) return {...entry,state:'invalid'};
+        return {...entry,state:record.verdict === 'issue' ? 'issue' : 'retained',record};
+    });
 }

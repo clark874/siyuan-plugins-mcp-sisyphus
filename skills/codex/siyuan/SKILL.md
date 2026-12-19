@@ -18,7 +18,7 @@ compatibility: "优先使用已连接的 SiYuan Sisyphus MCP；无 MCP 时按随
 system(action="bootstrap")
 ```
 
-Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，契约版本为 1.7。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助并提示技能更新，普通读取继续。
+Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.8。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
 
 已知入口时可单独刷新版本和实时权限：
 
@@ -26,7 +26,7 @@ Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原�
 system(action="bootstrap", brief=true)
 ```
 
-读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。
+读取相关虚拟 /AGENTS.md 与 /USER_RULES.md。本连接已读且核实未变时复用，记忆为空时按当前目录和契约指针继续。知识录入依据 [资料录入与接续契约](references/recording-contract.md)。既有工作区知识契约可按 name=knowledge-compile-contract 定位，规则正文与历史会话账本分别读取。数学任务先读录入契约末尾的数学结构知识专项规范，工作区有 name=math-structure-contract 时对照原页与实际案例。按原证分别核查量词、假设、证明覆盖、未解范围和跨稿归属。运行端若仍声明契约 1.7，使用实时支持的字段和关系，裁决与剩余责任可写入正文。缺少强核验凭据不得提级。
 
 项目已知稳定 projectId 时先用 project.snapshot。未知标识或目录未登记时，先用 file.list_project_sources 按项目关键词查找，原样使用返回的 projectId；hubBlockId 是文档身份，不能填入 projectId。文件夹显示名也未必等于登记项目名。not_found 后按响应的 nextStep 接续，不先扫描笔记本目录或自动登记当前目录。
 

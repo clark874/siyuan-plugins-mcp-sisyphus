@@ -22,7 +22,7 @@ export const PaperManifestSchema = z.object({
         column: z.string().trim().min(1).max(128) }).optional(),
 });
 
-type Claim = { workstream?: string; sourceId?: string; checked?: string; conditions?: string; reusable?: string; excluded?: string; axes?: string; id: string; box: string; atomType?: string; theoremKey?: string; primaryPaper?: string; reusingPapers?: string;
+type Claim = { review?: string; sourceHash?: string; sourceRange?: string; missingSource?: boolean; workstream?: string; sourceId?: string; checked?: string; conditions?: string; reusable?: string; excluded?: string; axes?: string; id: string; box: string; atomType?: string; theoremKey?: string; primaryPaper?: string; reusingPapers?: string;
     boundary?: string; symbolDefs?: string; verificationStatus?: string; stale?: string };
 type Warning = { rule: string; ids: string[]; value?: string };
 const papers = (row: Pick<Claim, 'reusingPapers'>) => row.reusingPapers?.split(';').filter(key => PAPER_KEY.test(key)) ?? [];
@@ -39,7 +39,8 @@ async function readClaims(client: SiYuanClient, permissions: PermissionManager, 
         ${field('knowledge-workstream')} AS workstream, ${field('source-id')} AS sourceId, b.updated AS checked,
         ${field('reuse-conditions')} AS conditions, ${field('reusable-part')} AS reusable,
         ${field('non-inheritable')} AS excluded, ${field('verification-axes')} AS axes,
-        ${field('verification-stale')} AS stale
+        ${field('verification-stale')} AS stale, ${field('math-review')} AS review,
+        ${field('source-hash')} AS sourceHash, ${field('source-range')} AS sourceRange
         FROM attributes atom JOIN blocks b ON b.id=atom.block_id
         WHERE atom.name='custom-atom-type' AND trim(atom.value)<>'' AND ${atomProjectCondition(projectId, 'b.id')}
         ${excludedNotebookCondition(permissions, 'b.box')}
@@ -192,7 +193,7 @@ export async function paperManifest(client: SiYuanClient, permissions: Permissio
             const result = await querySQLWithMeta(client, "SELECT id,box FROM blocks WHERE id IN ('" + ids.slice(i, i+100).join("','") + "') LIMIT 100");
             for (const row of result.rows as {id:string; box:string}[]) if (row.box && permissions.canRead(row.box)) readable.add(row.id);
         }
-        for (const row of data.rows) if (row.sourceId && !readable.has(row.sourceId)) row.sourceId = undefined;
+        for (const row of data.rows) if (row.sourceId && !readable.has(row.sourceId)) { row.sourceId = undefined; row.missingSource = true; }
     }
     const results = keys.map(paperKey => onePaper(data, { ...args, paperKey }));
     const answer = args.paperKey ? results[0] : { action: args.action, projectId: args.projectId,

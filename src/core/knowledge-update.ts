@@ -12,7 +12,7 @@ import { readProvenanceEventReferences } from './provenance';
 export const KNOWLEDGE_UPDATE_ATTR = 'custom-knowledge-update-ledger';
 export const KNOWLEDGE_PROTOCOL = {
     version: 2,
-    contractVersion: '1.7',
+    contractVersion: '1.8',
     skill: 'siyuan',
     reference: 'skill://siyuan/references/recording-contract.md',
 } as const;
