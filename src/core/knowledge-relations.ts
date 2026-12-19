@@ -226,7 +226,7 @@ interface RelationRow {
 }
 
 /** 用明确端点读取一跳关系。没有端点的旧记录仅标记为待核对。 */
-export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[], kind?: typeof KNOWLEDGE_RELATION_KINDS[number] | typeof KNOWLEDGE_RELATION_KINDS[number][], edgeLimit = EDGE_LIMIT) {
+export async function readKnowledgeRelations(client: SiYuanClient, permMgr: PermissionManager, ids: string[], kind?: typeof KNOWLEDGE_RELATION_KINDS[number] | typeof KNOWLEDGE_RELATION_KINDS[number][], edgeLimit = EDGE_LIMIT, onInvalid?: (edge: KnowledgeRelation) => void) {
     const anchors = [...new Set(ids.filter(id => BLOCK_ID.test(id)))];
     const edges: KnowledgeRelation[] = [];
     if (anchors.length === 0) return { edges, hasMore: false, hasUnresolvedLegacy: false };
@@ -264,7 +264,10 @@ export async function readKnowledgeRelations(client: SiYuanClient, permMgr: Perm
         if (![row.relation_box, row.from_box, row.to_box].every(box => box && permMgr.canRead(box))) continue;
         if (![row.relation_id, row.from_id, row.to_id].every(id => BLOCK_ID.test(id))
             || (!scopedAnchors.has(row.from_id) && !scopedAnchors.has(row.to_id))) continue;
-        if (!selected.includes(row.kind) || !isKnowledgeRelationDirectionAllowed(row.kind, row.from_type, row.to_type, row.to_scope, row.to_status)) continue;
+        if (!selected.includes(row.kind) || !isKnowledgeRelationDirectionAllowed(row.kind, row.from_type, row.to_type, row.to_scope, row.to_status)) {
+            onInvalid?.({ relationBlockId: row.relation_id, kind: row.kind, fromId: row.from_id, toId: row.to_id });
+            continue;
+        }
         const key = `${row.from_id}/${row.kind}/${row.to_id}`;
         if (found.has(key)) continue;
         found.add(key);

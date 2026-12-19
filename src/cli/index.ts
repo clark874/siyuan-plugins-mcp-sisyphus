@@ -69,8 +69,8 @@ async function main(): Promise<number> {
 }
 
 main()
-    .then((code) => process.exit(code))
+    .then((code) => { process.exitCode = code; })
     .catch((error) => {
         renderCliError(error, { debug: process.env.SIYUAN_MCP_DEBUG === '1' });
-        process.exit(1);
+        process.exitCode = 1;
     });

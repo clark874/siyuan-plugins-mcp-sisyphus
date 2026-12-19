@@ -1050,7 +1050,7 @@ async function buildSnapshot(
 }
 
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
-    createZodActionVariant('paper_manifest', PaperManifestSchema, '只读汇总项目内指定论文的主报、复用、披露及待核线索。'),
+    createZodActionVariant('paper_manifest', PaperManifestSchema, 'paperKey 或 paperKeys 单快照核对归属。proof 追踪证明责任，auditWorkstream 检查结构和来源。'),
     createZodActionVariant('audit_integrity', AuditIntegritySchema, '只读核查清单、资料、目录、原子、关系、进度和入口的实际覆盖。'),
     createZodActionVariant('compile_milestone', CompileMilestoneSchema, '批次归档和知识化。按阶段提交，恢复点未确认立即停止；同请求编号续接。'),
     createZodActionVariant('snapshot', ProjectSnapshotSchema, '按需读取项目状态。compact 核对当前状态和事件头，working_set 供项目接续。'),
@@ -1079,8 +1079,12 @@ const projectTool = defineTool<ProjectAction>({
     },
     handlers: {
         compile_milestone: async () => { throw new Error('阶段编译需要严格写入网关。'); },
-        paper_manifest: async ({ client, rawArgs, permMgr }) =>
-            createJsonResult(await paperManifest(client, permMgr, PaperManifestSchema.parse(rawArgs))),
+        paper_manifest: async ({ client, rawArgs, permMgr }) => {
+            const args = PaperManifestSchema.parse(rawArgs);
+            const config = args.auditAV && await loadToolConfigFromApiFileWithStatus(client);
+            const av = !!(config?.ok && config.config.av.enabled && config.config.av.actions.get);
+            return createJsonResult(await paperManifest(client, permMgr, args, av));
+        },
         audit_integrity: async ({ client, rawArgs, permMgr }) => {
             const args = AuditIntegritySchema.parse(rawArgs);
             const config = await loadToolConfigFromApiFileWithStatus(client);

@@ -137,7 +137,7 @@ export const FILE_ACTION_HINTS: Partial<Record<FileAction, string>> = {
 };
 export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
     audit_integrity: '按 projectId 交叉核查资料身份、知识目录、原子、关系、入口及投影。未覆盖项见 unverified。默认查登记的核心文件，可传 sourcePaths 指定清单相对路径。includeLocalDelta=true 只读核对本机差量，reuseReadiness 统计复用信息登记情况。',
-    paper_manifest: '传 projectId、paperKey 核对主张、复用、披露和归属冲突。只读已登记信息，检查 partial。',
+    paper_manifest: '传 projectId，paperKey 与 paperKeys 二选一。proof 追踪证明与限制，auditWorkstream 诊断指定工作线，sourceIds 对照来源，auditAV 指定 avID、blockID、column。检查 coverage 与 partial。',
     compile_milestone: '已有知识页传 path、milestone、projectId、atoms。新资料设 sourceKey，原子用 sourceRef=$资料键 和 sourceRange。核对回执 delta。relations 端点可用 $条目键。可另设 relationsPath，使用 atomView 和 viewCells 绑定文本列。严格预检后提交，相同参数及请求号续接。恢复点未确认停止。',
     snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',

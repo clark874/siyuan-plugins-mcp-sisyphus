@@ -53,3 +53,20 @@ it('跨过旧的五百块上限后仍回收末页主报及首页依赖', async (
     expect(result.primaryClaims.map(c => c.id)).toEqual([main.id]);
     expect(result.disclosures).toContainEqual(expect.objectContaining({ id: rows[0].id, via: main.id }));
 });
+
+it('批量清单复用一次读取，限制进入证明责任且不触发披露', async () => {
+    let reads = 0;
+    const client = createMockClient({ request: async (_, { stmt }) => {
+        if (stmt.includes('paper_manifest')) { reads++; return [main, { ...base, theoremKey: '限制' }]; }
+        if (stmt.includes('AS relation_id')) return [{
+            relation_id: '20261218000000-rrrrrrr', relation_box: 'a', kind: 'constrained-by',
+            from_id: main.id, from_box: 'a', from_type: 'theorem', to_id: base.id, to_box: 'a', to_type: 'constraint',
+        }];
+        return [];
+    } });
+    const permissions = createMockPermissionManager();
+    const batch = await paperManifest(client, permissions, { action: 'paper_manifest', projectId: 'math', paperKeys: ['B3','B1'], proof: true });
+    expect(batch).toMatchObject({ papers: [{ disclosures: [], proof: { restrictionReach: [base.id] } }, { paperKey: 'B1' }] });
+    expect(reads).toBe(1);
+    await expect(paperManifest(client, permissions, { ...args, paperKeys: ['B1'] })).rejects.toThrow(/只能/);
+});
