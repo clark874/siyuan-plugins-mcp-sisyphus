@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { SiYuanClient } from '../../api/client';
+import { escapeSqlString } from '../internal/context';
 import { querySQLWithMeta } from '../../api/search';
 import type { PermissionManager } from '../../core/permissions';
 import { PAPER_KEY, PAPER_BOUNDARIES } from '../../core/knowledge-prior-art';
@@ -18,12 +19,12 @@ type Claim = { id: string; box: string; atomType?: string; theoremKey?: string; 
     boundary?: string; symbolDefs?: string; verificationStatus?: string; stale?: string };
 type Warning = { rule: string; ids: string[]; value?: string };
 const papers = (row: Pick<Claim, 'reusingPapers'>) => row.reusingPapers?.split(';').filter(key => PAPER_KEY.test(key)) ?? [];
-const limit = 500;
+const pageSize = 100;
 
 async function readClaims(client: SiYuanClient, permissions: PermissionManager, projectId: string) {
     await permissions.reload();
     const field = (key: string) => `(SELECT a.value FROM attributes a WHERE a.block_id=b.id AND a.name='custom-${key}' LIMIT 1)`;
-    const result = await querySQLWithMeta(client, `
+    const statement = `
         /* paper_manifest */ SELECT DISTINCT b.id,b.box,atom.value AS atomType,
         ${field('theorem-key')} AS theoremKey, ${field('primary-paper')} AS primaryPaper,
         ${field('reusing-papers')} AS reusingPapers, ${field('collision-boundary')} AS boundary,
@@ -37,9 +38,27 @@ async function readClaims(client: SiYuanClient, permissions: PermissionManager, 
               OR (h.name='custom-progress-role' AND h.value IN ('event','project-progress-page','stage-ledger'))
               OR (h.name='custom-provenance-kind' AND h.value IN ('event','session'))
               OR (h.name='custom-relation-kind' AND trim(h.value)<>'')))
-        ORDER BY b.id LIMIT ${limit + 1}`);
-    const rows = (result.rows as Claim[]).slice(0, limit).filter(row => row.box && permissions.canRead(row.box));
-    let partial = result.kernelTruncated || result.rows.length !== rows.length;
+    `;
+    const rows: Claim[] = [];
+    let partial = false;
+    // 按原始页末标识推进，权限过滤不能改变游标或导致提前结束。
+    let cursor = '';
+    for (;;) {
+        const after = cursor ? `AND b.id > '${escapeSqlString(cursor)}'` : '';
+        const result = await querySQLWithMeta(client, `${statement} ${after} ORDER BY b.id LIMIT ${pageSize}`);
+        const page = result.rows as Claim[];
+        const last = page.at(-1)?.id;
+        if (!last || last <= cursor) {
+            partial ||= result.kernelTruncated || page.length > 0;
+            break;
+        }
+        for (const row of page) {
+            if (row.box && permissions.canRead(row.box)) rows.push(row);
+            else partial = true;
+        }
+        if (!result.kernelTruncated && page.length < pageSize) break;
+        cursor = last;
+    }
     const byId = new Map(rows.map(row => [row.id, row]));
     const parents = new Map<string, Set<string>>();
     const add = (child: string, parent: string) => {
@@ -49,8 +68,8 @@ async function readClaims(client: SiYuanClient, permissions: PermissionManager, 
     };
     // 共用正式关系的读取、方向和两端权限检查。按读取器支持的锚点上限分批。
     const ids = rows.some(row => row.primaryPaper || row.reusingPapers) ? [...byId.keys()] : [];
-    for (let i = 0; i < ids.length; i += 100) {
-        const graph = await readKnowledgeRelations(client, permissions, ids.slice(i, i + 100), undefined, 500);
+    for (let i = 0; i < ids.length; i += pageSize) {
+        const graph = await readKnowledgeRelations(client, permissions, ids.slice(i, i + pageSize), undefined, 500);
         partial ||= graph.hasMore || graph.hasUnresolvedLegacy;
         for (const { kind, fromId, toId } of graph.edges) {
             if (kind === 'constrained-by') continue;

@@ -34,3 +34,22 @@ it('权限排除的同键块不参与判断，不泄露其标识，拒绝自我�
     expect(JSON.stringify(result)).not.toContain(base.id);
     expect(() => validatePriorArtDescriptor({ 'custom-primary-paper': 'B3', 'custom-reusing-papers': 'B1;B3' })).toThrow(/主报/);
 });
+
+it('跨过旧的五百块上限后仍回收末页主报及首页依赖', async () => {
+    const rows = Array.from({ length: 500 }, (_, i) => ({ id: '20261217000000-' + String(i).padStart(7, '0'), box: 'a' }));
+    const client = createMockClient({ request: async (_, { stmt }) => {
+        if (stmt.includes('paper_manifest')) {
+            const cursor = stmt.match(/b\.id > '([^']+)'/)?.[1] ?? '';
+            return [{ ...base, id: rows[0].id }, ...rows.slice(1), main]
+                .filter(r => r.id > cursor).slice(0, Number(stmt.match(/LIMIT (\d+)$/)?.[1]));
+        }
+        if (stmt.includes('AS relation_id') && stmt.includes(main.id)) return [{
+            relation_id: '20261218000000-rrrrrrr', relation_box: 'a', kind: 'derived-from',
+            from_id: main.id, from_box: 'a', from_type: 'theorem', to_id: rows[0].id, to_box: 'a', to_type: 'theorem',
+        }];
+        return [];
+    } });
+    const result = await paperManifest(client, createMockPermissionManager(), args);
+    expect(result.primaryClaims.map(c => c.id)).toEqual([main.id]);
+    expect(result.disclosures).toContainEqual(expect.objectContaining({ id: rows[0].id, via: main.id }));
+});
