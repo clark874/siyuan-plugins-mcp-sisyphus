@@ -21,7 +21,7 @@ export const scenarios = [
 
 {{call bootstrap}}
 
-Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.8。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
+Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.9。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
 
 已知入口时可单独刷新版本和实时权限：
 
@@ -50,6 +50,10 @@ project.snapshot 的默认摘要用于发现当前状态、工作线和来源入
 安装包中的相对参考链接对应实时资源 skill://siyuan/references/<文件名>；无法直接读相对链接时按此 URI 读取。
 
 上述操作规程通过实时资源 siyuan://skills/<场景标识> 按需读取，不安装成额外用户入口。参数不明时查 {{help * *}}。数据库、项目源、时间线、原子治理等只在当前任务需要时读取相应规程，不为展示功能数量而调用。
+
+## Agent 自主核查
+
+科研核验按录入契约末节执行。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
 
 ## 已授权更新的完成条件
 
@@ -299,7 +303,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target and 
 
 {{call readHub}}
 
-同时检查来源是否已经进入 AV。AV 单元格不能与引用图直接通过 SQL 联结，因此以 AV 作为人工控制台，以块属性作为 SQL 可见的最小来源身份。
+同时检查来源是否已经进入 AV。AV 单元格不能与引用图直接通过 SQL 联结，因此以 AV 作为复核控制台，以块属性作为 SQL 可见的最小来源身份。
 
 ## 三、差量决策
 
@@ -439,7 +443,7 @@ Before rename, move, delete, or broad replacement, resolve the exact target and 
 
 每个原子必须单块自包含、来源范围明确、验证状态与证据一致。在正文原子块设置 \`name\`、有实际召回用途的 \`alias\`、\`custom-atom-type\`、\`custom-verification-status\` 、\`custom-knowledge-project-id\` 和 \`custom-knowledge-workstream\`；用 \`custom-source-hash\` 或 \`custom-source-revision\` 保存实际来源版本，\`custom-source-range\` 标明章节或行。正文同时保留可打开的原文块引用。统计主张必须核对“脚本 → 输出 → 样本定义/阈值 → 叙述”；未核对不得提升为 evidence-verified。机器哈希、revision 和编译时间不得手填。
 
-新原子用一次 \`fs.write_atoms\` 提交正文与治理属性。预检检查段落、名称与目标写权限，给出 \`plannedIds\`、\`existingIds\` 和逐项 \`failed\`。原子格式是一段单行 Markdown，初始核验状态按实际证据填写。强核验须按 1.8 契约提供转述模式、适用核验轴及实际凭据；摘要中的局部数学记号保留定义。实质编辑已有强核验正文后，须原位重验再解除标陈。默认全部通过后提交，bestEffort 允许同时提交通过预检的项。建议每项都填固定 itemKey。块 ID 由目标文档、batchId 和 itemKey 决定，重排或补缺沿用原键。无 itemKey 时，块 ID 绑定批次内的原始位置；续接保持整批顺序，不切换身份口径。已提交同键正文或属性与计划不符时停止，已有且仍符合计划的稳定块直接复用。结果不明先核对目标文档与这些 ID，确认后才补写。关系在原子提交并回读后写入。
+新原子用一次 \`fs.write_atoms\` 提交正文与治理属性。预检检查段落、名称与目标写权限，给出 \`plannedIds\`、\`existingIds\` 和逐项 \`failed\`。原子格式是一段单行 Markdown，初始核验状态按实际证据填写。强核验须按 1.9 契约提供转述模式、适用核验轴及实际凭据；摘要中的局部数学记号保留定义。实质编辑已有强核验正文后，须原位重验再解除标陈。默认全部通过后提交，bestEffort 允许同时提交通过预检的项。建议每项都填固定 itemKey。块 ID 由目标文档、batchId 和 itemKey 决定，重排或补缺沿用原键。无 itemKey 时，块 ID 绑定批次内的原始位置；续接保持整批顺序，不切换身份口径。已提交同键正文或属性与计划不符时停止，已有且仍符合计划的稳定块直接复用。结果不明先核对目标文档与这些 ID，确认后才补写。关系在原子提交并回读后写入。
 
 {{call writeAtoms}}
 
@@ -810,9 +814,9 @@ SQL 结果是待审查候选，不是语义裁决。被引用、入度高或正�
 
 ## 三、专题中枢与数据库分工
 
-- 知识中枢保存人工精选入口、块引用、适用范围和实时嵌入查询。
+- 知识中枢保存精选入口、块引用、适用范围和实时嵌入查询。
 - 知识原子保存在原始上下文或专题操作库中，通过稳定块 ID 和 \`name\` 被复用。
-- AV 保存来源、成熟度、状态、责任范围和人工审查队列；不要把 Markdown 表格或一段 SQL 代码冒充数据库。
+- AV 保存来源、成熟度、状态、责任范围和 Agent 复审队列；不要把 Markdown 表格或一段 SQL 代码冒充数据库。
 - \`/AGENTS.md\` 只指向中枢和本 Skill，不复制原子枚举或统计结果。
 
 专题中枢若已有 AV，先用 \`ignoreRows=true\` 读取字段结构，再以 \`query\` 或主键接口定位目标行并窄化渲染，最后更新行或单元格；禁止无过滤全量渲染：

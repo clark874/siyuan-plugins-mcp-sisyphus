@@ -10,7 +10,7 @@ export const DOCUMENT_ACTIONS = ['create', 'lookup', 'rename', 'move', 'reorder'
 export const BLOCK_ACTIONS = ['insert', 'prepend', 'append', 'update', 'replace', 'patch_table', 'move', 'get_kramdown', 'batch_kramdown', 'get_children', 'transfer_references', 'set_attrs', 'get_attrs', 'info', 'breadcrumb', 'dom', 'docs_info'] as const;
 export const AV_ACTIONS = ['get', 'render', 'view_get', 'view_configure', 'get_attribute_view_keys', 'get_attribute_view_filter_sort', 'search', 'rename', 'add_rows', 'remove_rows', 'add_column', 'remove_column', 'set_cells', 'duplicate', 'get_primary_key_values', 'get_automations', 'set_automations', 'preview_collection', 'collect_blocks', 'preview_template'] as const;
 export const FILE_ACTIONS = ['register_project_source', 'identify_project', 'scan_project_manifest', 'resolve_project_source', 'read_project_source', 'list_project_sources'] as const;
-export const PROJECT_ACTIONS = ['snapshot', 'audit_integrity', 'paper_manifest', 'compile_milestone', 'sync_mindmap', 'advance_projection', 'archive_progress'] as const;
+export const PROJECT_ACTIONS = ['snapshot', 'audit_integrity', 'paper_manifest', 'record_review', 'compile_milestone', 'sync_mindmap', 'advance_projection', 'archive_progress'] as const;
 export const SEARCH_ACTIONS = ['fulltext', 'semantic', 'knowledge', 'impact', 'list_atoms', 'lint', 'check_anchor', 'query_sql', 'sql_schema', 'get_backlinks', 'search_refs', 'find_replace', 'list_invalid_refs', 'criteria_list', 'criteria_save', 'criteria_remove'] as const;
 export const LITERATURE_ACTIONS = ['find_evidence', 'status', 'list_collections', 'list_collection_items', 'search_papers', 'get_paper', 'get_citations', 'locate_quote', 'get_annotations'] as const;
 export const TAG_ACTIONS = ['list', 'rename', 'remove'] as const;
@@ -232,7 +232,7 @@ const ACTION_TIERS: Record<ToolCategory, Record<string, ActionTier>> = {
         register_project_source: 'advanced', scan_project_manifest: 'advanced',
     },
     project: {
-        snapshot: 'basic', audit_integrity: 'basic', paper_manifest: 'basic', compile_milestone: 'advanced', sync_mindmap: 'advanced', advance_projection: 'basic', archive_progress: 'advanced',
+        snapshot: 'basic', audit_integrity: 'basic', paper_manifest: 'basic', record_review: 'advanced', compile_milestone: 'advanced', sync_mindmap: 'advanced', advance_projection: 'basic', archive_progress: 'advanced',
     },
     search: {
         fulltext: 'basic', semantic: 'basic', knowledge: 'basic', impact: 'basic', list_atoms: 'basic', check_anchor: 'basic', query_sql: 'basic',

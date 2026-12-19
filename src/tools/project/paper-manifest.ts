@@ -1,4 +1,6 @@
-import { inspectMath, traceProof } from './proof-review';
+import { hashWriteState } from '../../core/write-safety-hash';
+import * as blockApi from '../../api/block';
+import { inspectMath, traceProof, RecordReviewSchema, history, progressKey } from './proof-review';
 import { z } from 'zod';
 import type { SiYuanClient } from '../../api/client';
 import { escapeSqlString } from '../internal/context';
@@ -15,6 +17,7 @@ export const PaperManifestSchema = z.object({
     projectId: z.string().trim().min(1).max(256),
     paperKey: z.string().trim().regex(PAPER_KEY).optional(),
     paperKeys: z.array(z.string().trim().regex(PAPER_KEY)).min(1).max(100).optional(),
+    autonomous: z.boolean().optional().describe('随工作线返回逐项证据任务与复审进度'),
     proof: z.boolean().optional().describe('单列证明责任与限制，保留原披露口径'),
     auditWorkstream: z.string().trim().min(1).max(256).optional(),
     sourceIds: z.array(z.string().regex(/^\d{14}-[a-z0-9]{7}$/)).max(100).optional(),
@@ -186,7 +189,8 @@ export async function paperManifest(client: SiYuanClient, permissions: Permissio
     if (args.auditAV && !avEnabled) throw Error('视图读取未启用。');
     const data = await readClaims(client, permissions, args.projectId);
     const keys = [...new Set(args.paperKeys ?? [args.paperKey!])];
-    if (args.proof) {
+    if (args.autonomous && !args.auditWorkstream) throw Error('自主核查须指定 auditWorkstream。');
+    if (args.proof || args.autonomous) {
         const ids = [...new Set(data.rows.map(r => r.sourceId).filter((id): id is string => !!id && /^\d{14}-[a-z0-9]{7}$/.test(id)))];
         const readable = new Set<string>();
         for (let i = 0; i < ids.length; i += 100) {
@@ -200,7 +204,8 @@ export async function paperManifest(client: SiYuanClient, permissions: Permissio
         partial: results.some(x => x.partial), papers: results,
         reviewIds: [...new Set(results.flatMap(x => x.warnings.filter(w => w.rule === 'paper_evidence_review').flatMap(w => w.ids)))] };
     if (!args.auditWorkstream) return answer;
-    return { ...answer, audit: await inspectMath(client, permissions, data, args) };
+    const ids=args.autonomous?new Set(results.flatMap(x=>x.warnings.filter(w=>w.rule==='paper_evidence_review').flatMap(w=>w.ids))):undefined;
+    return { ...answer, audit: await inspectMath(client, permissions, data, args,ids) };
 }
 
 export async function lintPaperClaims(client: SiYuanClient, permissions: PermissionManager,
@@ -225,4 +230,30 @@ export async function lintPaperClaims(client: SiYuanClient, permissions: Permiss
         }
     }
     return { complete, findings };
+}
+
+export async function planResearchReview(client: SiYuanClient, permissions: PermissionManager, raw: Record<string,unknown>) {
+    const input=RecordReviewSchema.parse(raw), {id,result,semantic}=input;
+    const data=await readClaims(client,permissions,input.projectId);
+    const row=data.byId.get(id);
+    if (!row || row.workstream!==input.auditWorkstream || !permissions.canWrite(row.box)) throw Error('目标不可写或工作线不匹配。');
+    const audit=await inspectMath(client,permissions,data,{action:'paper_manifest',projectId:input.projectId,
+        auditWorkstream:input.auditWorkstream},new Set([id]));
+    const task=audit.queue?.tasks[0];
+    if (!task?.basis || task.basis!==input.basis || task.revision!==input.revision) throw Error('依据或裁决版本不符，重新获取任务。');
+    if (result.status!=='checked' && !result.next) throw Error('未完成项须记录下一步。');
+    const related=new Set([id,...task.dependencies,...task.proofIds,row.sourceId]);
+    for (const e of data.edges) if (e.fromId===id || e.toId===id) related.add(e.fromId).add(e.toId).add(e.relationBlockId);
+    if (result.evidenceIds.some(i=>!related.has(i))) throw Error('证据块须为目标、来源或关联证明及关系。');
+    const records=await blockApi.getBlockAttrs(client,id);
+    const log=records[progressKey] || '[]';
+    if(hashWriteState([log,records['custom-math-review']||''])!==input.revision) throw Error('已有新裁决，请重新读取。');
+    const previous=history.parse(JSON.parse(log));
+    if(semantic) {
+        const resolution=audit.findings.checkResolution?.includes(id)===true;
+        if (Boolean(semantic.resolution)!==(resolution && semantic.verdict==='retain')) throw Error('解决范围缺失或与问题类型不匹配。');
+        if (result.status!==(semantic.verdict==='issue'?'issue':'checked')) throw Error('异常裁决与执行状态不一致。');
+    }
+    const hash=hashWriteState([input,records['custom-math-review'],log]);
+    return {hash,targetIds:[id],summary:{id,previous:previous.length,status:result.status},input,previous,prior:records['custom-math-review']};
 }

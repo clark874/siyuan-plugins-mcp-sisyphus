@@ -31,7 +31,7 @@ export function traceProof(data: Snapshot, roots: Map<string, string>) {
     };
 }
 
-export async function inspectMath(client: SiYuanClient, permissions: PermissionManager, data: Snapshot, args: ManifestArgs) {
+export async function inspectMath(client: SiYuanClient, permissions: PermissionManager, data: Snapshot, args: ManifestArgs, tasks?: Set<string>) {
     const rows = data.rows.filter(r => r.workstream === args.auditWorkstream);
     const scope = new Set(rows.map(r => r.id));
     const edges = data.edges.filter(e => scope.has(e.fromId) || scope.has(e.toId));
@@ -112,8 +112,14 @@ export async function inspectMath(client: SiYuanClient, permissions: PermissionM
                 !['execution-verified','evidence-verified'].includes(data.byId.get(id)?.verificationStatus ?? '')) flag('checkViewStatus', id);
         }
     }
-    return { workstream: args.auditWorkstream, atoms: scope.size, relations: internal.length, crossLinks: edges.length - internal.length, statuses: Object.fromEntries(statuses),
-        populated, findings, reviews: await reviewDecisions(client, permissions, data, scope, findings), candidates, sourceReview, viewRows, coverage: data.coverage };
+    const all=await reviewDecisions(client, permissions, data, scope, findings,tasks);
+    const reviews=all.filter(r=>r.rules.length || data.byId.get(r.id)?.review);
+    const queue=tasks?await researchTasks(client,permissions,data,all,tasks):undefined;
+    const followUp=reviews.filter(r=>r.state!=='retained' && !tasks?.has(r.id));
+    const semanticQueue=tasks && followUp.length
+        ? await researchTasks(client,permissions,data,followUp,new Set(followUp.map(r=>r.id))):undefined;
+    return { ...(queue && {queue,semanticQueue}), workstream: args.auditWorkstream, atoms: scope.size, relations: internal.length, crossLinks: edges.length - internal.length, statuses: Object.fromEntries(statuses),
+        populated, findings, reviews, candidates, sourceReview, viewRows, coverage: data.coverage };
 }
 
 const text = z.string().trim().min(1);
@@ -129,9 +135,9 @@ const decision = z.object({
 
 // 只计算三类语义裁决及已有记录。原始提示、核验等级和主报清单保持独立。
 async function reviewDecisions(client: SiYuanClient, permissions: PermissionManager, data: Snapshot,
-    scope: Set<string>, findings: Record<string,string[]>) {
+    scope: Set<string>, findings: Record<string,string[]>, tasks?:Set<string>) {
     const kinds = ['checkCounterexample','checkResolution','onlyInspired'];
-    const targets = [...scope].filter(id => data.byId.get(id)?.review || kinds.some(k => findings[k]?.includes(id)));
+    const targets = [...scope].filter(id => tasks?.has(id) || data.byId.get(id)?.review || kinds.some(k => findings[k]?.includes(id)));
     const needed = new Set<string>();
     const plans = targets.map(id => {
         const deps = new Set([id]);
@@ -209,3 +215,67 @@ async function reviewDecisions(client: SiYuanClient, permissions: PermissionMana
         return {...entry,state:record.verdict === 'issue' ? 'issue' : 'retained',record};
     });
 }
+
+const actionText = text.max(1600);
+const execution = z.object({
+    agent: text.max(128), method: actionText, reason: actionText, evidence: actionText,
+    status: z.enum(['working','checked','gap','waiting','issue','redline']),
+    next: actionText.optional(),
+    evidenceIds: z.array(z.string().regex(/^\d{14}-[a-z0-9]{7}$/)).min(1).max(16),
+}).strict();
+export const RecordReviewSchema = z.object({
+    action: z.literal('record_review'), projectId: text.max(256), auditWorkstream: text.max(256),
+    id: z.string().regex(/^\d{14}-[a-z0-9]{7}$/), basis: text, revision: text,
+    result: execution, semantic: decision.omit({basis:true,reviewedAt:true}).optional(),
+});
+const saved = execution.extend({ basis:text, at:text, semantic:decision.optional() }).strict();
+const history = z.array(saved);
+const progressKey = 'custom-research-reviews';
+
+async function researchTasks(client: SiYuanClient, permissions: PermissionManager, data: Snapshot,
+    reviews: Awaited<ReturnType<typeof reviewDecisions>>, ids:Set<string>) {
+    const details = new Map<string,{log:string; path:string; evidence:string}>();
+    const keys = [...ids].filter(id => /^\d{14}-[a-z0-9]{7}$/.test(id));
+    for (let i=0; i<keys.length; i+=100) {
+        const part = keys.slice(i,i+100);
+        const fields = [progressKey,'custom-source-path','custom-verification-evidence'].map((k,j) =>
+            `(SELECT value FROM attributes WHERE block_id=b.id AND name='${k}' LIMIT 1) AS f${j}`);
+        const res = await querySQLWithMeta(client, `SELECT b.id,b.box,${fields.join(',')} FROM blocks b WHERE b.id IN ('${part.join("','")}') LIMIT 100`);
+        for (const r of res.rows as {id:string;box:string;f0:string;f1:string;f2:string}[]) {
+            if (permissions.canRead(r.box)) details.set(r.id,{log:r.f0||'[]',path:r.f1,evidence:r.f2});
+        }
+    }
+    const tasks = reviews.filter(t => ids.has(t.id)).map(t => {
+        const row=data.byId.get(t.id)!, info=details.get(t.id);
+        const proofIds=data.edges.filter(e=>e.kind==='proves' && e.toId===t.id ||
+            e.kind==='derived-from' && e.fromId===t.id && data.byId.get(e.toId)?.atomType==='proof')
+            .map(e=>e.kind==='proves'?e.fromId:e.toId);
+        const gaps:string[]=[];
+        if (!row.sourceId && !info?.path) gaps.push('locate_source');
+        if (info?.path && !row.sourceHash) gaps.push('check_file_hash');
+        if (row.atomType==='theorem' && !proofIds.length) gaps.push('trace_proof');
+        if (row.atomType==='theorem' && !data.edges.some(e=>e.fromId===t.id && ['assumes','constrained-by'].includes(e.kind))) gaps.push('trace_conditions');
+        if (row.stale==='true') gaps.push('stale');
+        if (!info?.evidence) gaps.push('locate_evidence');
+        if (['evidence','result','output','simulation'].includes(row.atomType||'')) gaps.push('reproduce');
+        if (row.verificationStatus!=='evidence-verified') gaps.push('check_scope');
+        let records;
+        try { records=history.parse(JSON.parse(info?.log||'[]')); } catch { records=undefined; }
+        const last=records?.[records.length-1];
+        const state=!records?'invalid':!info || !t.basis?'incomplete':!last?'ready':
+            last.basis!==t.basis?'recheck':last.status;
+        return {id:t.id,key:row.theoremKey,type:row.atomType,paper:row.primaryPaper,state,gaps,
+            basis:info && records?t.basis:undefined,revision:hashWriteState([info?.log,row.review||'']),
+            sourceId:row.sourceId,range:row.sourceRange,hasFile:!!info?.path,proofIds,
+            dependencies:[...(data.parents.get(t.id)??[])],semanticState:t.rules.length || row.review?t.state:undefined,
+            ...(last && {last}), humanRequired:state==='redline'};
+    });
+    const counts:Record<string,number>={};
+    for (const task of tasks) counts[task.state]=(counts[task.state]??0)+1;
+    return {tasks,counts,requested:ids.size,unmatched:[...ids].filter(i=>!tasks.some(t=>t.id===i)),
+        actions:{locate_source:'回读正文引用并查登记来源',check_file_hash:'比对权威文件及修订',trace_proof:'定位原证和适用域',
+            trace_conditions:'回读假设与限制',stale:'核对来源变化后复审',locate_evidence:'查原证、脚本或输出',
+            reproduce:'按原筛选与输入复算',check_scope:'逐项对照结论和证据，禁止自动提级'}};
+}
+
+export { history, progressKey };

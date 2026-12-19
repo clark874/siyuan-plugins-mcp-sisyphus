@@ -65,7 +65,7 @@ siyuan-sisyphus search query-sql --stmt 'SELECT block_id, name, value FROM attri
 siyuan-sisyphus fs read --path '/Notebook/Topic/00 Topic Knowledge Hub' --block-start '0' --block-limit '100' --token-budget '6000' --json
 ```
 
-同时检查来源是否已经进入 AV。AV 单元格不能与引用图直接通过 SQL 联结，因此以 AV 作为人工控制台，以块属性作为 SQL 可见的最小来源身份。
+同时检查来源是否已经进入 AV。AV 单元格不能与引用图直接通过 SQL 联结，因此以 AV 作为复核控制台，以块属性作为 SQL 可见的最小来源身份。
 
 ## 三、差量决策
 

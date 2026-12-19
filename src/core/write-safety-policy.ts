@@ -63,7 +63,7 @@ export const ACTION_SAFETY_POLICIES: {
         register_project_source: mutation('state'), scan_project_manifest: mutation('state'),
     },
     project: {
-        snapshot: read(), audit_integrity: read(), paper_manifest: read(), compile_milestone: mutation('state'), sync_mindmap: mutation('state'),
+        snapshot: read(), audit_integrity: read(), paper_manifest: read(), record_review: mutation('state'), compile_milestone: mutation('state'), sync_mindmap: mutation('state'),
         advance_projection: mutation('state'), archive_progress: mutation('state'),
     },
     search: {

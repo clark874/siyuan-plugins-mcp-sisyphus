@@ -7,7 +7,9 @@ import { hashWriteState, VERIFIED_WRITE_STATE_HASH } from '../../core/write-safe
 import { KNOWLEDGE_PROTOCOL, readKnowledgeUpdateLedger } from '../../core/knowledge-update';
 import { readKnowledgeRelations } from '../../core/knowledge-relations';
 import { auditIntegrity, AuditIntegritySchema } from './integrity';
-import { paperManifest, PaperManifestSchema } from './paper-manifest';
+import { RecordReviewSchema, progressKey } from './proof-review';
+import { validateBlockAttributeMutation } from '../../core/attribute-governance';
+import { paperManifest, PaperManifestSchema, planResearchReview } from './paper-manifest';
 import { CompileMilestoneSchema } from './milestone';
 import { discoverProjectKnowledgeCatalogs } from './knowledge-catalog';
 import { executeMindmapPlan, isMissingMindmapRoot, readMindmapPlan, ProjectMindmapBlockedError, MINDMAP_ROOT_ATTR, MINDMAP_AUTO_ATTR } from './mindmap';
@@ -1050,6 +1052,7 @@ async function buildSnapshot(
 }
 
 export const PROJECT_VARIANTS: ActionVariant<ProjectAction>[] = [
+    createZodActionVariant('record_review', RecordReviewSchema, '按当前依据登记 Agent 核验记录并回读。保留历史，不提升核验等级。'),
     createZodActionVariant('paper_manifest', PaperManifestSchema, 'paperKey 或 paperKeys 单快照核对归属。proof 追踪证明责任，auditWorkstream 检查结构和来源。'),
     createZodActionVariant('audit_integrity', AuditIntegritySchema, '只读核查清单、资料、目录、原子、关系、进度和入口的实际覆盖。'),
     createZodActionVariant('compile_milestone', CompileMilestoneSchema, '批次归档和知识化。按阶段提交，恢复点未确认立即停止；同请求编号续接。'),
@@ -1079,6 +1082,28 @@ const projectTool = defineTool<ProjectAction>({
     },
     handlers: {
         compile_milestone: async () => { throw new Error('阶段编译需要严格写入网关。'); },
+        record_review: async ({client,permMgr,rawArgs})=>{
+            const plan=await planResearchReview(client,permMgr,rawArgs);
+            if (plan.hash!==(rawArgs as {[VERIFIED_WRITE_STATE_HASH]?:string})[VERIFIED_WRITE_STATE_HASH]) throw Error('预检状态已改变，重新预检。');
+            const {id,basis,result,semantic}=plan.input;
+            const at=new Date().toISOString();
+            const record=semantic && {...semantic,basis,reviewedAt:at};
+            const entry={...result,basis,at,semantic:record};
+            const patch:Record<string,string>={[progressKey]:JSON.stringify([...plan.previous,entry])};
+            if (record) {
+                patch['custom-math-review']=JSON.stringify(record);
+                if (plan.prior) patch['custom-prior-review-'+Date.now()]=plan.prior;
+            }
+            const current=await validateBlockAttributeMutation(client,permMgr,id,patch);
+            if (hashWriteState([current[progressKey]||'[]',current['custom-math-review']||''])!==plan.input.revision)
+                throw Error('已有新裁决，请重新读取。');
+            await blockApi.setBlockAttrs(client,id,patch);
+            const actual=await blockApi.getBlockAttrs(client,id);
+            if(Object.entries(patch).some(([key,v])=>actual[key]!==v)) throw Error('裁决回读不一致，核查写入回执。');
+            return createJsonResult({id,entry,historyLength:plan.previous.length+1,
+                revision:hashWriteState([actual[progressKey],actual['custom-math-review']||'']),
+                verification:'review-attribute-readback'});
+        },
         paper_manifest: async ({ client, rawArgs, permMgr }) => {
             const args = PaperManifestSchema.parse(rawArgs);
             const config = args.auditAV && await loadToolConfigFromApiFileWithStatus(client);

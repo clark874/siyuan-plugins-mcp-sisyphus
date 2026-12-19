@@ -141,6 +141,7 @@ export const PROJECT_ACTION_HINTS: Partial<Record<ProjectAction, string>> = {
     compile_milestone: '已有知识页传 path、milestone、projectId、atoms。新资料设 sourceKey，原子用 sourceRef=$资料键 和 sourceRange。核对回执 delta。relations 端点可用 $条目键。可另设 relationsPath，使用 atomView 和 viewCells 绑定文本列。严格预检后提交，相同参数及请求号续接。恢复点未确认停止。',
     snapshot: '状态、事件头和绑定回读用 compact；接续用 working_set，workstreams 限定准确工作线；full 提供有界原文。',
     sync_mindmap: '原生导图要求思源 3.8.6；display 要求 3.8.8。失败查看 blockingDiagnostics；仅在显式列出 allowStaleWorkstreams 时带标记同步指定滞后工作线。',
+    record_review: '按工作线提交 Agent 核查记录，basis 与 revision 来自 paper_manifest 的 audit.queue.tasks。非完成项须有 next。',
     advance_projection: '按严格预检推进权威状态块。旧段落仅推进游标时传 cursorOnly=true。versions 只写状态块。跨线引用用 sourceWorkstream，cursorAction=unchanged_cross_workstream 表示目标本线游标和时间保持原值。',
     archive_progress: '按月预检并归档明确日期且已满 30 天的条目；原块 ID、正文及热区引用保留。先核对预检的 movingBlockIds。',
 };

@@ -373,7 +373,7 @@ export class WriteSafetyCoordinator {
         }
         const recovery = autoCheckpoint ? { autoCheckpoint } : {};
         const isKnowledgeWrite = category === 'fs' && (action === 'write_atoms' || action === 'link_knowledge');
-        const verifiesExecutionPlan = category === 'project' && (action === 'advance_projection' || action === 'archive_progress' || action === 'sync_mindmap')
+        const verifiesExecutionPlan = category === 'project' && (action === 'record_review' || action === 'advance_projection' || action === 'archive_progress' || action === 'sync_mindmap')
             || category === 'file' && (action === 'scan_project_manifest' || action === 'register_project_source')
             || category === 'block' && (action === 'replace' || action === 'patch_table') || isKnowledgeWrite;
         const safeArgs = stripSafetyFields(args);
@@ -471,6 +471,9 @@ export class WriteSafetyCoordinator {
             if (checksFsAddress) {
                 const target = (result as ToolResult & { [FS_MOVE_TARGET]?: FsMoveVerificationTarget })[FS_MOVE_TARGET];
                 after = await probeFsAddressAfterWrite(client, action, payload, target, before);
+            } else if (category === 'project' && action === 'record_review' && payload?.verification === 'review-attribute-readback') {
+                // 提交后旧版本必然失效。处理器已核对全部写入属性，回执复用实际回读的版本。
+                after = { hash:hashWriteState([payload.id,payload.revision]),targetIds,summary:{revision:payload.revision} };
             } else if (knowledgeReceipt) {
                 // 知识写入处理器已按稳定块身份回读，不能重新运行含全文等价检查的写前计划。
                 after = { hash: payload?.changed === false && before ? before.hash : hashWriteState(knowledgeReceipt),
@@ -764,6 +767,10 @@ async function probeCurrentStateWithoutAutomation(
     } else if (category === 'project' && action === 'sync_mindmap') {
         const { readProjectMindmapWriteState } = await import('../tools/project');
         return readProjectMindmapWriteState(client, permMgr, args);
+    } else if (category === 'project' && action === 'record_review') {
+        const { planResearchReview } = await import('../tools/project/paper-manifest');
+        const {hash,targetIds,summary}=await planResearchReview(client,permMgr,args);
+        return {hash,targetIds,summary};
     } else if (category === 'project' && action === 'advance_projection') {
         const { readProjectProjectionWriteState } = await import('../tools/project');
         return readProjectProjectionWriteState(client, permMgr, args);

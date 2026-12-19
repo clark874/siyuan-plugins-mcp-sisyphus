@@ -37,7 +37,7 @@ siyuan-sisyphus system bootstrap --json
 siyuan-sisyphus system bootstrap --json
 ```
 
-Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.8。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
+Sisyphus 是唯一外部思源 MCP 入口（http://127.0.0.1:36806/mcp）；原生 MCP（http://127.0.0.1:6806/mcp）仅作内部扩展总线，不重复注册。以实时笔记本权限、文献目录与能力为准；bootstrap 的 operation.readOnly 只适用于这次调用。本技能知识协议为 2，记录契约版本为 1.9。对照 bootstrap 或项目快照的 knowledgeProtocol；不一致时先核对实时帮助，仅技能落后时提示更新技能，普通读取继续。
 
 已知入口时可单独刷新版本和实时权限：
 
@@ -70,6 +70,10 @@ siyuan-sisyphus system bootstrap --playbook '<id>' --json
 安装包中的相对参考链接对应实时资源 skill://siyuan/references/<文件名>；无法直接读相对链接时按此 URI 读取。
 
 上述操作规程通过实时资源 siyuan://skills/<场景标识> 按需读取，不安装成额外用户入口。参数不明时查 `siyuan-sisyphus list` and `siyuan-sisyphus help <tool> <action>`。数据库、项目源、时间线、原子治理等只在当前任务需要时读取相应规程，不为展示功能数量而调用。
+
+## Agent 自主核查
+
+科研核验按录入契约末节执行。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
 
 ## 已授权更新的完成条件
 
