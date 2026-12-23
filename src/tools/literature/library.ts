@@ -28,13 +28,27 @@ export async function discoverLiteratureLibraries(client: SiYuanClient, permMgr:
         SELECT b.id, b.box, b.root_id, a.value AS av_id, d.content AS title,
             (SELECT p.value FROM attributes p WHERE p.block_id=b.id AND p.name='custom-literature-projects' LIMIT 1) AS projects
         FROM attributes a JOIN blocks b ON b.id=a.block_id JOIN blocks d ON d.id=b.root_id
-        WHERE a.name='custom-literature-catalog' AND b.type='av' ORDER BY b.id LIMIT 50
+        WHERE a.name='custom-literature-catalog' AND b.type='av' ORDER BY b.id LIMIT 51
     `) as Catalog[];
-    return catalogs.filter(row => idPattern.test(row.id) && idPattern.test(row.av_id) && permMgr.canRead(row.box)
-        && (!projectId || projectKeys(row.projects ?? '').includes(normalized(projectId))))
-        .map(row => ({ catalogBlockId: row.id, avId: row.av_id, notebookId: row.box, documentId: row.root_id,
-            title: row.title, url: link(row.id), query: { tool: 'literature', operation: 'find_evidence', catalogBlockId: row.id,
-                ...(projectId ? { projectId } : {}) } }));
+    if (catalogs.length > 50) throw Error('文献目录发现范围超限，不能判断唯一性。');
+    const visible = catalogs.filter(row => idPattern.test(row.id) && idPattern.test(row.av_id) && permMgr.canRead(row.box));
+    const libraries = [];
+    for (const row of visible) {
+        const projects = projectKeys(row.projects ?? '');
+        const catalog = { catalogBlockId: row.id, avId: row.av_id, notebookId: row.box, documentId: row.root_id,
+            title: row.title, url: link(row.id), projects,
+            query: { tool: 'literature', operation: 'find_evidence', catalogBlockId: row.id, ...(projectId ? { projectId } : {}) } };
+        if (!projectId || projects.includes(normalized(projectId))) {
+            libraries.push({ ...catalog, association: projectId ? 'registered' : 'global' });
+        } else if (!projects.length) {
+            // 旧目录有时只在行上登记项目。候选需同时通过目录和绑定文档的权限检查。
+            const rows = await readCatalog(client, permMgr, catalog);
+            if (rows?.some(item => item.projects.includes(normalized(projectId)))) {
+                libraries.push({ ...catalog, association: 'row_candidate', registered: false });
+            }
+        }
+    }
+    return libraries;
 }
 
 function fieldText(value: AvCell): string {
@@ -42,7 +56,7 @@ function fieldText(value: AvCell): string {
         ?? (value.number?.content === undefined ? '' : String(value.number.content));
 }
 
-async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, catalog: Awaited<ReturnType<typeof discoverLiteratureLibraries>>[number]) {
+async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, catalog: { avId: string; catalogBlockId: string }) {
     const permission = await ensurePermissionForAvId(client, permMgr, catalog.avId, 'read', {
         blockID: catalog.catalogBlockId, databaseBlocksOnly: true,
     });
@@ -71,13 +85,19 @@ async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, cat
         if (!doc) return [];
         const cells = cellsByRow.get(rowID ?? '') ?? {};
         const get = (...names: string[]) => names.map(name => cells[normalized(name)]).find(Boolean) ?? '';
-        return [{ rowId: rowID, documentId: doc.id, box: doc.box, path: doc.path, updated: doc.updated, url: link(doc.id),
+        const hash = (...names: string[]) => {
+            const value = get(...names).trim().replace(/^sha256:/i, '');
+            return /^[a-f0-9]{64}$/i.test(value) ? value.toLowerCase() : undefined;
+        };
+        return [{ rowId: rowID, catalogBlockId: catalog.catalogBlockId, documentId: doc.id, box: doc.box, path: doc.path, updated: doc.updated, url: link(doc.id),
             title: get('题名', '标题', '论文题名', 'title') || doc.content,
             author: get('作者', 'authors', 'author'), year: get('出版年份', '年份', 'year'),
             doi: get('DOI'), zoteroKey: get('Zotero 键', 'Zotero键', 'Zotero itemKey'),
             summary: get('摘要', '内容说明', 'abstract').slice(0, 600), topic: get('已核定专题', '主题'),
             projects: projectKeys(get('所属项目', '项目', 'project')),
-            fulltextStatus: get('全文状态'), version: get('正文版本', '原文哈希', '原文SHA256') }];
+            fulltextStatus: get('全文状态'), version: get('正文版本'), sourceSha256: hash('原文哈希', '原文SHA256'),
+            markdownSha256: /\.md$/i.test(get('来源MD绝对路径').trim()) ? hash('原文哈希', '原文SHA256') : undefined,
+            pdfSha256: hash('PDF哈希'), workId: get('作品编号') }];
     });
 }
 
@@ -88,12 +108,16 @@ async function scopedRows(client: SiYuanClient, permMgr: PermissionManager, cand
     const ids = [...new Set(candidates.filter(id => idPattern.test(id)))];
     if (!ids.length || !papers.length) return [];
     const docs = new Set(papers.map(paper => paper.documentId));
-    const rows = await querySQL(client, `SELECT b.id,b.root_id,b.box,b.content,b.type,b.updated,
+    const rows: EvidenceRow[] = [];
+    for (let i = 0; i < ids.length; i += 100) {
+        const part = ids.slice(i, i + 100);
+        rows.push(...await querySQL(client, `SELECT b.id,b.root_id,b.box,b.content,b.type,b.updated,
         ${literatureRoleProjection},
         COALESCE((SELECT h.content FROM blocks h WHERE h.id=b.parent_id AND h.root_id=b.root_id AND h.type='h'),
             (SELECT h.content FROM blocks h WHERE h.root_id=b.root_id AND h.parent_id=b.parent_id
                 AND h.type='h' AND h.sort<=b.sort ORDER BY h.sort DESC LIMIT 1)) AS heading
-        FROM blocks b WHERE b.id IN (${idsSql(ids)}) AND b.type IN ('p','m','c','t') LIMIT ${ids.length}`) as EvidenceRow[];
+        FROM blocks b WHERE b.id IN (${idsSql(part)}) AND b.type IN ('p','m','c','t') LIMIT ${part.length}`) as EvidenceRow[]);
+    }
     const byId = new Map(rows.filter(row => docs.has(row.root_id) && permMgr.canRead(row.box)
         && row.type !== 'h' && Boolean(row.content.trim())
         && (row.literature_role || (
@@ -116,12 +140,20 @@ function weave<T>(left: T[], right: T[]) {
 }
 
 async function lexicalIds(client: SiYuanClient, terms: string[], papers: Paper[], pageSize: number) {
-    const paths = papers.length <= 150 ? pathsFor(papers) : [...new Set(papers.map(paper => paper.box))];
-    const results = await Promise.allSettled(terms.map(query => fullTextSearchBlock(client, { query, paths, page: 1, pageSize })));
+    const results = [];
+    const failedDocuments = new Set<string>();
+    // 全库路径过多时按文档分窗，避免放宽到整个笔记本。失败只影响所在窗口。
+    for (let i = 0; i < papers.length; i += 25) {
+        const part = papers.slice(i, i + 25);
+        const paths = pathsFor(part);
+        const batch = await Promise.allSettled(terms.map(query => fullTextSearchBlock(client, { query, paths, page: 1, pageSize })));
+        if (batch.some(item => item.status === 'rejected')) part.forEach(doc => failedDocuments.add(doc.documentId));
+        results.push(...batch);
+    }
     const scores = new Map<string, number>();
     for (const data of results) if (data.status === 'fulfilled') kernelIds(data.value)
         .forEach((id, rank) => scores.set(id, (scores.get(id) ?? 0) + 1 / (61 + rank)));
-    return { ids: [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id),
+    return { failedDocuments: [...failedDocuments], ids: [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id),
         failed: results.filter(outcome => outcome.status === 'rejected').length,
         pageTruncated: results.some(outcome => outcome.status === 'fulfilled' &&
             (kernelIds(outcome.value).length >= pageSize || Number(outcome.value?.matchedBlockCount) > kernelIds(outcome.value).length)) };
@@ -131,32 +163,42 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     const args = LiteratureFindEvidenceSchema.parse(rawArgs);
     await permMgr.reload();
     const allCatalogs = await discoverLiteratureLibraries(client, permMgr);
-    const catalogs = allCatalogs.filter(c => !args.catalogBlockId || c.catalogBlockId === args.catalogBlockId);
+    const project = args.projectId && normalized(args.projectId);
+    const catalogs = allCatalogs.filter(c => (!args.catalogBlockId || c.catalogBlockId === args.catalogBlockId)
+        && (!project || !c.projects.length || c.projects.includes(project)));
     const result = (status: string, payload: Record<string, unknown> & { retrieval?: Record<string, unknown> } = {}) =>
         createJsonResult({ status, readOnly: true, source: 'siyuan_literature', ...payload,
             retrieval: { ...payload.retrieval, roleScheme: literatureRoleScheme } });
     if (!catalogs.length) return result(args.catalogBlockId ? 'catalog_not_found' : 'catalog_missing', { catalogs: [] });
-    if (catalogs.length > 1) return result('catalog_selection_required', { catalogs });
-    const catalog = catalogs[0];
-    const registered = await readCatalog(client, permMgr, catalog);
-    if (!registered) return result('catalog_unavailable');
     const doi = args.doi ?? (args.query && /^10\.\d{4,9}\/\S+$/.test(doiOf(args.query)) ? args.query : undefined);
     const exact = Boolean(args.documentId || doi || args.title || args.zoteroKey);
-    const papers = registered.filter(paper => (!args.projectId || paper.projects.includes(normalized(args.projectId)))
-        && (!args.documentId || paper.documentId === args.documentId)
-        && (!doi || doiOf(paper.doi) === doiOf(doi))
-        && (!args.title || normalized(paper.title) === normalized(args.title))
-        && (!args.zoteroKey || normalized(paper.zoteroKey) === normalized(args.zoteroKey))
-        && (!args.author || normalized(paper.author).includes(normalized(args.author)))
-        && (!args.year || paper.year === String(args.year)));
     const limit = args.limit ?? 20;
     const offset = args.offset ?? 0;
-    if (!papers.length) return result(registered.length === 0 && !exact && !args.query && !args.keywords?.length
-        ? 'catalog_empty' : 'not_found', { catalog, papers: [], evidence: [] });
-    if (exact && new Set(papers.map(paper => paper.documentId)).size > 1) return result('ambiguous', {
-        catalog, papers: papers.slice(offset, offset + limit).map(publicPaper), totalMatches: papers.length, evidence: [],
-        offset, hasMore: offset + limit < papers.length, nextOffset: offset + limit < papers.length ? offset + limit : null,
-    });
+    if (catalogs.length > 1 && !exact && !project && !args.titleContains) return result('catalog_selection_required', { catalogs });
+    // 跨目录先查书目，歧义未决时不读全文。任一目录不可核实时不能断言唯一或缺失。
+    const papers: Paper[] = [];
+    let empty = true;
+    for (const candidate of catalogs) {
+        const registered = await readCatalog(client, permMgr, candidate).catch(() => null);
+        if (!registered) return result('catalog_unavailable', { partial: true, catalogs });
+        if (registered.length) empty = false;
+        papers.push(...registered.filter(paper => (!project || paper.projects.includes(project))
+            && (!args.documentId || paper.documentId === args.documentId)
+            && (!doi || doiOf(paper.doi) === doiOf(doi))
+            && (!args.title || normalized(paper.title) === normalized(args.title))
+            && (!args.titleContains || normalized(paper.title).includes(normalized(args.titleContains)))
+            && (!args.zoteroKey || normalized(paper.zoteroKey) === normalized(args.zoteroKey))
+            && (!args.author || normalized(paper.author).includes(normalized(args.author)))
+            && (!args.year || paper.year === String(args.year))));
+    }
+    const matches = catalogs.filter(c => papers.some(p => p.catalogBlockId === c.catalogBlockId));
+    const catalog = matches[0] ?? catalogs[0];
+    const page = { papers: papers.slice(offset, offset + limit).map(publicPaper), totalMatches: papers.length,
+        evidence: [], offset, hasMore: offset + limit < papers.length, nextOffset: offset + limit < papers.length ? offset + limit : null };
+    if (!papers.length) return result(empty && !exact && !args.query && !args.keywords?.length
+        ? 'catalog_empty' : 'not_found', { catalogs, papers: [], evidence: [] });
+    if (exact && new Set(papers.map(paper => paper.documentId)).size > 1) return result('ambiguous', { ...page, catalogs: matches });
+    if (matches.length > 1) return result('catalog_selection_required', { ...page, catalogs: matches });
     const query = doi && !args.doi ? undefined : args.query;
     if (!query && !args.keywords?.length) return result(exact ? 'found' : 'catalog', {
         catalog, papers: papers.slice(offset, offset + limit).map(publicPaper), totalMatches: papers.length, evidence: [],
@@ -207,7 +249,12 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     let rerank: Record<string, unknown> = { status: 'not_requested' };
     let rerankPartial = false;
     let ranked = candidates.map(row => ({ ...row }));
-    if (args.rerank && ranked.length) {
+    // 分窗扩展本地覆盖，外发上限仍为一次词项窗口加可选向量窗口。
+    const budget = pageSize * (terms.length + (args.semantic ? 1 : 0));
+    if (args.rerank && ranked.length > budget) {
+        rerankPartial = true;
+        rerank = { status: 'skipped', reason: 'candidate_budget', budget, ordering: 'original_recall' };
+    } else if (args.rerank && ranked.length) {
         const batches: EvidenceRow[][] = [];
         for (let start = 0; start < ranked.length; start += 10) batches.push(ranked.slice(start, start + 10));
         const statuses: Array<Record<string, unknown>> = [];
@@ -246,6 +293,9 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     const evidence = chosen.flatMap(row => typeof texts?.[row.id] === 'string' && texts[row.id].trim() ? [{
         documentId: row.root_id, blockId: row.id, url: link(row.id), heading: row.heading ?? '', updated: row.updated,
         contentRole: currentLiteratureRole(row),
+        roleBasis: !row.literature_role ? 'unmarked' : currentLiteratureRole(row) === 'unknown' ? 'stale' : 'marked',
+        locator: { kind: 'siyuan_block', markdownSha256: byDocument.get(row.root_id)?.markdownSha256,
+            pdfSha256: byDocument.get(row.root_id)?.pdfSha256, pdfPageStatus: 'unchecked' },
         text: texts[row.id].slice(0, 1800), textTruncated: texts[row.id].length > 1800, evidenceStatus: 'source_read_back',
         ...(ranked.find(item => item.id === row.id)?.decisionScore !== undefined
             ? { decisionScore: ranked.find(item => item.id === row.id)!.decisionScore } : {}),
@@ -256,10 +306,10 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     const semanticIncomplete = Boolean(args.semantic) && !['candidates', 'no_candidates'].includes(vectorStatus);
     const readbackIncomplete = evidence.length < Math.min(limit, Math.max(0, ranked.length - offset));
     return result(evidence.length ? 'found' : lexicalFailures || semanticIncomplete || readbackIncomplete ? 'retrieval_incomplete' : 'no_evidence', {
-        catalog, papers: papers.filter(paper => outputDocuments.has(paper.documentId) && permMgr.canRead(paper.box)).map(publicPaper), evidence,
+        catalog, papers: papers.filter(paper => (exact || outputDocuments.has(paper.documentId)) && permMgr.canRead(paper.box)).map(publicPaper), evidence,
         offset, totalCandidates: ranked.length, hasMore, nextOffset: hasMore ? offset + limit : null,
         partial: Boolean(lexicalFailures) || semanticIncomplete || rerankPartial || readbackIncomplete,
-        retrieval: { semantic: vectorStatus, ...(vectorCoverage ? { vectorCoverage } : {}), rerank, lexicalFailures,
+        retrieval: { semantic: vectorStatus, ...(vectorCoverage ? { vectorCoverage } : {}), rerank, lexicalFailures, failedDocuments: initial.failedDocuments,
             candidateCount: candidates.length, filteredByContentRole: scoped.length - candidates.length,
             candidateDocuments: new Set(candidates.map(row => row.root_id)).size,
             inspectedDocuments: outputDocuments.size, scopeDocuments: byDocument.size, pageSize,

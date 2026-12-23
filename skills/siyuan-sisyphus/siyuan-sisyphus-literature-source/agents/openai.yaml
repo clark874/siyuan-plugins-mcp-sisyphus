@@ -1,4 +1,4 @@
 interface:
-  display_name: "Zotero Literature Source CLI"
-  short_description: "Search and read local Zotero papers safely"
-  default_prompt: "Use $siyuan-sisyphus-literature-source to locate and read the requested papers or annotations from the local Zotero library."
+  display_name: "原文、版本与回页 CLI"
+  short_description: "在思源定位文献并核对本机全文"
+  default_prompt: "使用 $siyuan-sisyphus-literature-source 定位原文、具体版本和页码，核对来源及已有使用记录。"

@@ -29,7 +29,7 @@
 
 > Connect external AI agents, the existing Sisyphus toolset, and SiYuan's official MCP plugin ecosystem.
 
-> **开发树工具面：** 14 类、127 个动作。文献工具支持思源全文查读，以及 Zotero 书目、附件与批注查询。CLI `v0.9.0` 要求 Node.js 20+。
+> **开发树工具面：** 原文可按项目、题名片段和 DOI 定位，返回正文与版本。接入包支持离线登记和本机 PDF 回页。详见 [原文库使用说明](agent-kit/原文库.md)。CLI `v0.10.0` 要求 Node.js 20+。
 
 思源文献库支持独立的只读证据查询。部署目录和查读方法见[文献库使用说明](docs/reference/tools/literature.md)。
 

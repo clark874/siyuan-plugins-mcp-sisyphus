@@ -377,6 +377,44 @@ it('批次后面的原文出现网格或 HTML 表格时，在任何服务调用�
     }
 });
 
+it('本地原文预览与续接不调用外部服务，版本冲突时先停止', async () => {
+    const { ingestLiteratureBatch } = await import(path.join(root, 'agent-kit/scripts/ingest-literature-batch.mjs'));
+    const folder = mkdtempSync(path.join(os.tmpdir(), 'sisyphus-local-'));
+    const sourcePath = path.join(folder, '本地.md'), receiptFile = path.join(folder, '回执.json');
+    const text = '原始研究内容保留正文与来源的对应关系。'.repeat(5);
+    writeFileSync(sourcePath, text);
+    const sourceSha256 = createHash('sha256').update(text).digest('hex');
+    const notebook = '20261112000000-aaaaaaa', documentId = '20261112000000-bbbbbbb', blockID = '20261112000000-ccccccc';
+    const metadata = { title: '本地文献', DOI: '10.1234/example' };
+    const paper = { sourcePath, sourceSha256, metadata, sourceVersion: '作者稿' };
+    const cells = { '题名': metadata.title, '原文哈希': sourceSha256, '正文版本': paper.sourceVersion, DOI: metadata.DOI,
+        '来源MD绝对路径': sourcePath, '全文状态': '已校对', '所属项目': '试点' };
+    const block = { id: '20261112000000-ddddddd', type: 'p', sample: text };
+    const call = async (_tool: string, args: { action: string; stmt: string }) => {
+        if (args.action === 'bootstrap') return { writeSafety: { strictMode: true } };
+        if (args.action === 'get') return { av: { keyValues: [
+            { key: { type: 'block', name: '主键' }, values: [{ blockID, block: { id: documentId } }] },
+            ...Object.entries(cells).map(([name, content]) => ({ key: { name, type: 'text' }, values: [{ blockID, text: { content } }] })),
+        ] } };
+        if (args.action === 'lookup') return { identity: { id: documentId, notebook } };
+        if (args.action === 'get_kramdown') return { kramdown: text };
+        if (args.action === 'get_child_blocks') return { value: [block] };
+        if (args.action === 'query_sql') return { data: args.stmt.startsWith('SELECT id, type') ? [{ id: documentId, type: 'd' }] : [block] };
+        throw Error('不应重复写入');
+    };
+    const external = vi.fn();
+    const options = { project: { name: '试点', siyuan: { notebook, parentID: null, avID: '20261112000000-eeeeeee' },
+        notebooklm: { notebookTitle: '云端' }, translation: { mode: 'automatic' } },
+        manifest: { localOnly: true, papers: [paper] }, mcpSettings: { host: 'localhost', port: 36806 },
+        call, ensure: external, upload: external, translate: external, receiptFile };
+    await expect(ingestLiteratureBatch(options)).resolves.toMatchObject({ localOnly: true, papers: [{ documentId, zoteroKey: null, cloudRequested: false }] });
+    expect(existsSync(receiptFile)).toBe(false);
+    await expect(ingestLiteratureBatch({ ...options, execute: true })).resolves.toMatchObject({ complete: true });
+    paper.sourceVersion = '刊出版';
+    await expect(ingestLiteratureBatch({ ...options, execute: true })).rejects.toThrow('版本冲突');
+    expect(external).not.toHaveBeenCalled();
+});
+
 it('落库表格逐格验收保留符号并拒绝数值变更或表格拆段', async () => {
     const { assertMarkdownTablesMatch, findUnsupportedTable } = await import(path.join(root, 'agent-kit/scripts/pandoc-grid-table.mjs'));
     const source = '| **变量** | 效应 |\n|---|---|\n| 水支出 | −0.505\\*<br />\\<0.001 |';

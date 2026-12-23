@@ -6,7 +6,7 @@ import { querySQL } from '../../api/search';
 import type { PermissionManager } from '../../core/permissions';
 import type { ToolCategory, ToolConfig } from '../../core/config';
 import { AvCellUpdateItemSchema, FsWriteAtomsSchema, ProjectAdvanceProjectionSchema, ProvenanceRecordEventSchema } from '../../core/types';
-import { isKnowledgeRelationDirectionAllowed, KNOWLEDGE_RELATION_KINDS } from '../../core/knowledge-write-contract';
+import { isKnowledgeRelationDirectionAllowed, knowledgeRelationMatrix, KNOWLEDGE_RELATION_KINDS } from '../../core/knowledge-write-contract';
 import { readProvenanceEventReferences } from '../../core/provenance';
 import { readProjectSourceState } from '../../core/project-sources';
 import { createFreshUuidV7, stripSafetyFields, receiptQuery, type WriteSafetyLedger } from '../../core/write-safety-ledger';
@@ -44,13 +44,13 @@ export const CompileMilestoneSchema = z.object({
     entryUpdates: z.array(z.object({ id, expectedType: z.enum(['p','h','t']), data: z.string().min(1) }).strict()).max(30).optional(),
     progress: ProvenanceRecordEventSchema.omit({ action: true, projectId: true, projectBlockId: true, targetAtomIds: true }).extend({
         occurredAt: z.string().datetime(),
-    }).strict().optional().describe('已登记会话的事件。默认指向本批原子。'),
+    }).strict().optional().describe('已登记会话的事件。指向本批回读的原子和关系。'),
     workstreams: z.array(z.string().trim().min(1)).max(10).optional().describe('需按事件推进的工作线。默认只更新游标。'),
     projections: z.record(z.string(), z.record(z.string(), z.unknown())).optional().describe('工作线名到 advance_projection 正文字段的映射。'),
 });
 
 type Data = Record<string, any>;
-type Step = { stage: string; requestId?: string; status: string; id?: string; snapshotId?: string; addedIds?: string[]; verification?: 'pending' | 'verified' };
+type Step = { stage: string; requestId?: string; status: string; id?: string; snapshotId?: string; addedIds?: string[]; sessionIds?: string[]; verification?: 'pending' | 'verified' };
 type Run = (tool: ToolCategory, input: Data) => Promise<Data>;
 
 // 预检先确定资料下标。文档创建并回读后再填真实块号，不用占位标识参与原子批次哈希。
@@ -146,6 +146,7 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
     let baseline: string;
     let resumable = true;
     const receipt: Data = {};
+    const relationErrors: Data[] = [];
     const save = async (state: 'executing' | 'committed' | 'unknown') => {
         await ledger.record({ tool: 'project', action, requestId, argsHash, state, targetIds,
             result: { ...receipt, stages, lastConfirmedStage, entryHash: baseline, resumable: resumable && state !== 'committed', transactionState: state } });
@@ -154,6 +155,7 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         const args = CompileMilestoneSchema.strict().parse(stripSafetyFields(raw));
         const { projectId, path, milestone, sources = [], relations = [], entryUpdates = [], progress, workstreams = [], atomView, relationsPath = path } = args;
         const previous = preview ? undefined : (await ledger.inspect(requestId, 'project', action, raw)).entry;
+        if (previous?.result?.eventTargetIds) receipt.eventTargetIds = previous.result.eventTargetIds;
         const check = (tool: ToolCategory, operation: string) => {
             if (!config[tool].enabled || config[tool].actions[operation] !== true) throw Error('组件未启用：' + tool + '.' + operation);
         };
@@ -251,11 +253,8 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         for (const key of existingSources) {
             if ((await ensurePermissionForDocumentId(client, perm, key, 'read')).denied) throw Error('已有资料不可读。');
         }
-        const resolve = (value: string) => {
-            const result = value.startsWith('$') ? atomIds[atoms.findIndex(a => a.itemKey === value.slice(1))] : value;
-            if (!result) throw Error('关系端点找不到本批条目键。');
-            return result;
-        };
+        const resolve = (value: string) => value.startsWith('$')
+            ? atomIds[atoms.findIndex(a => a.itemKey === value.slice(1))] : value;
         const links = relations.map(r => ({ ...r, fromId: resolve(r.fromId), toId: resolve(r.toId) }));
         const relationBatch = { action: 'link_knowledge', path: relationsPath, links };
         const readAtomView = async () => {
@@ -264,21 +263,42 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             return planAtomView(view.avData, atomIds, args.atoms);
         };
         const viewPlan = atomView ? await readAtomView() : undefined;
-        const external = [...new Set(links.flatMap(r => [r.fromId, r.toId]).filter(v => !atomIds.includes(v)))];
-        for (const value of external) if ((await ensurePermissionForDocumentId(client, perm, value, 'read')).denied) throw Error('关系端点不可读。');
-        const attr = external.length ? await batchGetBlockAttrs(client, external) : {};
+        const external = [...new Set(links.flatMap(r => [r.fromId, r.toId]).filter(v => v && !atomIds.includes(v)))];
+        const readable: string[] = [];
+        for (const value of external) {
+            const access = await ensurePermissionForDocumentId(client, perm, value, 'read').catch(() => null);
+            if (access && !access.denied) readable.push(value);
+        }
+        const attr = readable.length ? await batchGetBlockAttrs(client, readable) : {};
         atoms.forEach((a,i) => { attr[atomIds[i]] = a.attrs; });
         const relationKeys = new Set<string>();
-        for (const r of links) {
-            const key = [r.kind, ...[r.fromId, r.toId].sort()].join(':');
-            if (relationKeys.has(key)) throw Error('同批关系重复或形成同类二环，未写入。');
-            relationKeys.add(key);
-            singleParagraph(r.evidence, 'fs.link_knowledge');
-            if (!previous) assertUnambiguousMath(r.evidence);
+        for (const [index, r] of links.entries()) {
+            const fail = (field: string, message: string) => {
+                const { fromId, toId, kind } = relations[index];
+                relationErrors.push({ index, field, message, fromId, toId, kind });
+            };
+            for (const field of ['fromId', 'toId'] as const) {
+                if (!r[field]) fail(field, '关系端点找不到本批条目键。');
+                else if (!attr[r[field]]) fail(field, '关系端点不可读或缺失。');
+            }
+            try {
+                singleParagraph(r.evidence, 'fs.link_knowledge');
+                if (!previous) assertUnambiguousMath(r.evidence);
+            } catch (error) {
+                fail('evidence', error instanceof Error ? error.message : '关系依据无效。');
+            }
             const from = attr[r.fromId], to = attr[r.toId];
-            if (!from || !to || r.fromId === r.toId || !isKnowledgeRelationDirectionAllowed(r.kind, from['custom-atom-type'], to['custom-atom-type'],
-                to['custom-reuse-scope'], to['custom-verification-status'])) throw Error('关系端点或类型不符：' + r.kind);
+            if (!from || !to) continue;
+            const key = [r.kind, ...[r.fromId, r.toId].sort()].join(':');
+            if (relationKeys.has(key)) fail('kind', '同批关系重复或形成同类二环。');
+            relationKeys.add(key);
+            if (r.fromId === r.toId) fail('toId', '关系端点不能相同。');
+            else if (!isKnowledgeRelationDirectionAllowed(r.kind, from['custom-atom-type'], to['custom-atom-type'],
+                to['custom-reuse-scope'], to['custom-verification-status'])) {
+                fail('kind', '关系端点或类型不符：' + (from['custom-atom-type'] || '未知') + ' → ' + (to['custom-atom-type'] || '未知'));
+            }
         }
+        if (relationErrors.length) throw Error('关系预检发现 ' + relationErrors.length + ' 处问题，请按 relations 数组下标核对。');
         const update = { action: 'update', items: entryUpdates.map(item => ({ ...item, dataType: 'markdown' })) };
         const batch = { action: 'write_atoms', path, batchId: milestone, atoms };
         const preflight = async (tool: ToolCategory, input: Data) => {
@@ -338,14 +358,38 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             let row = stages.find(s => s.stage === stage);
             const reconcile = async (saved: Step) => {
                 saved.verification = 'pending';
-                await inspectBatch(saved, input);
+                const existing = await inspectBatch(saved, input);
+                if (stage === 'relations') receipt.relationIds = existing;
                 saved.verification = 'verified';
                 if (saved.status !== 'no_change') saved.status = 'committed';
                 lastConfirmedStage = stage;
                 await save('executing');
                 return saved;
             };
-            if (row?.status === 'committed' || row?.status === 'no_change') return tool === 'fs' ? reconcile(row) : row;
+            const verifyEvent = async (saved: Step) => {
+                if (!saved.id || !saved.sessionIds?.length) throw Error('缺少事件或会话标识，暂停推进投影。');
+                const expected = [...new Set<string>([...input.targetAtomIds, ...saved.sessionIds])];
+                const refs = await readProvenanceEventReferences(client, new Map([[saved.id, expected]]));
+                if (!expected.every(key => refs.get(saved.id!)?.has(key))) throw Error('事件引用仍待核验，暂停推进投影。');
+                saved.verification = 'verified';
+            };
+            if (row?.status === 'committed' || row?.status === 'no_change') {
+                if (tool === 'fs') return reconcile(row);
+                if (tool === 'provenance' && row.verification === 'pending') {
+                    const access = row.id && await ensurePermissionForDocumentId(client, perm, row.id, 'read');
+                    if (!access || access.denied || access.context.documentId !== hub) throw Error('事件已移出项目或不可读，暂停推进投影。');
+                    const event = (await batchGetBlockAttrs(client, [row.id!]))[row.id!];
+                    if (event?.['custom-provenance-event-id'] !== input.eventId ||
+                        event['custom-provenance-project-id'] !== projectId ||
+                        event['custom-progress-workstream'] !== input.workstream ||
+                        event['custom-provenance-target-atom-ids'] !== JSON.stringify(input.targetAtomIds))
+                        throw Error('事件登记已变化，暂停推进投影。');
+                    await verifyEvent(row);
+                    lastConfirmedStage = stage;
+                    await save('executing');
+                }
+                return row;
+            }
             let credentials: Data = { requestId: row?.requestId };
             if (row?.requestId) {
                 const child = await ledger.lookup(row.requestId);
@@ -386,6 +430,7 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             if (!result.replayed && result.writeExecuted !== false) writeExecuted = true;
             if (tool === 'fs' && ['unknown','committed'].includes(result.transactionState)) {
                 if (result.transactionState === 'committed') row.status = 'committed';
+                if (stage === 'relations' && !result.replayed) await client.requestWrite('/api/sqlite/flushTransaction', {});
                 return reconcile(row);
             }
             if (result.isError || result.success === false || result.partialFailure || result.partial || result.pendingVerification
@@ -396,12 +441,14 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
             if (tool === 'provenance') {
                 const event = result.event;
                 if (!event?.blockId || !event.verification?.status) throw Error('事件缺少可核对的登记回执。');
-                if (event.verification.status !== 'verified') {
-                    const expected = [...new Set<string>([...atomIds, ...event.verification.referencedSessionBlockIds])];
-                    const refs = await readProvenanceEventReferences(client, new Map([[event.blockId,expected]]));
-                    if (!expected.every(key => refs.get(event.blockId)?.has(key))) throw Error('事件引用仍待核验，暂停推进投影。');
-                }
                 row.id = event.blockId;
+                if (event.verification.status !== 'verified') {
+                    row.status = result.transactionState;
+                    row.verification = 'pending';
+                    row.sessionIds = event.verification.referencedSessionBlockIds;
+                    await verifyEvent(row);
+                }
+                row.verification = 'verified';
             }
             if (tool === 'timeline') {
                 if (!result.snapshotId || result.nodes?.length !== targetIds.length) throw Error('恢复点回执不完整。');
@@ -469,7 +516,16 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         if (entryUpdates.length) {
             await step('entries','block',update);
         }
-        if (progress) await step('event','provenance',{ ...progress, action:'record_event', projectId, projectBlockId:hub, targetAtomIds:atomIds });
+        if (progress) {
+            receipt.relationIds ??= relationStage ? await inspectBatch(relationStage, relationBatch) : [];
+            const eventTargetIds = [...new Set<string>([...atomIds, ...receipt.relationIds])];
+            if (eventTargetIds.length !== atomIds.length + links.length) throw Error('事件目标块重复，停止登记。');
+            if (stages.some(row => row.stage === 'event') &&
+                hashWriteState(previous?.result?.eventTargetIds ?? atomIds) !== hashWriteState(eventTargetIds))
+                throw Error('旧事件目标与本批原子和关系清单不符，请先核对并保留原事件。');
+            receipt.eventTargetIds = eventTargetIds;
+            await step('event','provenance',{ ...progress, action:'record_event', projectId, projectBlockId:hub, targetAtomIds:eventTargetIds });
+        }
         for (const [i,item] of projections.entries()) await step('projection-' + i,'project',item);
 
         // 只对本次实际新增的稳定块计数。续接时沿用写前保存的清单，不能把已落盘的部分算成存量。
@@ -480,6 +536,8 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         };
         const checkedAtoms = await verifyBatch(atomStage, batch);
         const checkedLinks = relationStage ? await verifyBatch(relationStage, relationBatch) : { added: [], verified: [], existing: [] };
+        if (progress && hashWriteState(receipt.relationIds) !== hashWriteState(checkedLinks.existing))
+            throw Error('关系清单与登记事件不一致，停止验收。');
         receipt.relationIds = checkedLinks.existing;
         if (atomView) {
             const view = await readAtomView();
@@ -526,6 +584,8 @@ export async function compileMilestone(client: SiYuanClient, perm: PermissionMan
         return { ...createJsonResult({ action, success: false, ...(preview ? { validateOnly:true, ready:false, preflightState:'blocked' }
             : { requestId, receiptQuery: receiptQuery(requestId), lastConfirmedStage, stages, ...receipt }),
             writeExecuted: saving ? null : false, transactionState: saving ? 'unknown' : 'rejected',
+            ...(relationErrors.length ? { relationErrors, allowedDirections: Object.fromEntries(
+                [...new Set(relationErrors.map(issue => issue.kind))].map(kind => [kind, knowledgeRelationMatrix()[kind]])) } : {}),
             error: { code: saving ? 'milestone_incomplete' : 'invalid_arguments', message: error instanceof Error ? error.message : String(error) } }), isError:true };
     }
 }

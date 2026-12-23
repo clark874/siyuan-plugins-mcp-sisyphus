@@ -50,6 +50,21 @@ describe('思源文献库', () => {
         });
     });
 
+    it('跨可读目录定位题名片段，不把未标记正文当成已核定证据', async () => {
+        const { client, permissions, request } = fixture();
+        request.mockResolvedValueOnce([
+            { id: catalog, box, root_id: catalog, av_id: avID, title: '文献库' },
+            { id: block, box, root_id: block, av_id: block, title: '其他库' },
+        ]);
+        vi.mocked(avHandlers.extractAvRowLookup).mockReturnValueOnce({ rows: [] } as never);
+        const result = await callLiteratureTool(client, { action: 'find_evidence', titleContains: '文甲', query: '结果' },
+            buildDefaultToolConfig().literature, permissions);
+        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({
+            status: 'found', catalog: { catalogBlockId: block },
+            evidence: [{ roleBasis: 'unmarked', locator: { pdfPageStatus: 'unchecked' } }],
+        });
+    });
+
     it('精确书目不存在时结束查找', async () => {
         const { client, permissions, request } = fixture();
         const result = await callLiteratureTool(client, { action: 'find_evidence', doi: '10.1234/missing', query: '结果', semantic: true, rerank: true },

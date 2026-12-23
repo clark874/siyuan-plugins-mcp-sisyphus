@@ -218,6 +218,39 @@ describe('search tool filtering', () => {
         expect(sourcesOnly).not.toHaveProperty('negativeResultScope');
     });
 
+    it('本地先例查询覆盖后续项目路径，按原范围续查且不调用向量服务', async () => {
+        const paths = Array.from({ length: 401 }, (_, i) => ({ box: 'allowed', path: '/p' + (i + 1) + '.sy' }));
+        const target = { ...paths[104], id: '20261101000000-source1', type: 'p', content: '起点变化' };
+        const request = vi.fn(async (endpoint: string, body: { stmt: string; paths: string[] }) => {
+            if (endpoint === '/api/search/fullTextSearchBlock') {
+                return { blocks: body.paths.includes('allowed/p105.sy') ? [target] : [] };
+            }
+            const stmt = body.stmt;
+            if (stmt.includes('prior_art_project_paths')) {
+                const after = Number(stmt.match(/'\/p(\d+)\.sy'/)?.[1] ?? 0);
+                return paths.slice(after, after + 101);
+            }
+            if (stmt.includes('FROM blocks WHERE id IN')) return [target];
+            if (stmt.includes('namespace_trust_metadata')) return [
+                { block_id: target.id, name: 'custom-verification-status', value: 'source-checked' },
+            ];
+            return [];
+        });
+        const perm = { reload: async () => {}, canRead: () => true, getAll: () => ({}) };
+        const search = async (projectPathCursor?: string, query = '起点变化') => parseResult(await callSearchTool(
+            createMockClient({ request }), { action: 'knowledge', retrievalMode: 'prior_art', localOnly: true,
+                projectId: 'research', namespaceMode: 'off', query, projectPathCursor },
+            buildDefaultToolConfig().search, perm as never));
+        const first = await search();
+        expect(first).toMatchObject({ partial: true, dataEgress: false, externalCost: false, priorArt: {
+            sourceCheckedPrecedents: [{ id: target.id }], scope: { searchedProjectPathCount: 400, projectPathWindowTruncated: true },
+        } });
+        const next = first.priorArt.scope.nextProjectPathCursor;
+        expect(await search(next)).toMatchObject({ priorArt: { scope: { searchedProjectPathCount: 1, projectPathWindowTruncated: false } } });
+        expect((await search(next, '其他问题')).error.message).toContain('游标无效');
+        expect(request.mock.calls.some(([url]) => url === '/api/search/semanticSearchBlock')).toBe(false);
+    });
+
     it('跨项目检索保留被引历史段落的待核身份，并按可读窗口翻页', async () => {
         const id = '20261101000000-test001';
         const request = vi.fn(async (_endpoint: string, { stmt }: { stmt: string }) => {

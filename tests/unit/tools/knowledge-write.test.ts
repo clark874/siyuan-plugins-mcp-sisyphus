@@ -358,3 +358,60 @@ describe('知识原子批量追加', () => {
         expect(env.write).toHaveBeenCalledTimes(1);
     });
 });
+
+it('编译事件包含原子和关系，关系反查延迟仅续验，重试不写第二次', async () => {
+    const env = fixture();
+    const projectId = 'audit', eventId = '20261121123000-evt0001', sessionId = '20261121123000-ses0001';
+    const args = { action: 'compile_milestone', projectId, milestone: '三项', path: PATH,
+        atoms: ['甲', '乙'].map(itemKey => ({ ...atom(itemKey), itemKey })),
+        relations: [{ fromId: '$甲', toId: '$乙', kind: 'derived-from', evidence: '来自先前记录。' }],
+        progress: { eventId: '三项', operation: '编译', workstream: '主线', occurredAt: '2026-01-01T00:00:00Z',
+            sourceSession: { provider: 'codex', captureMethod: 'explicit', sessionId } } };
+    let journal = '{"version":1,"entries":[]}', indexed: string[] = [], events = 0;
+    env.attributes.set(DOC, {});
+    env.client.getBaseUrl = () => '隔离';
+    env.client.readFile = async key => key === PROJECT_SOURCE_REGISTRY_PATH
+        ? JSON.stringify({ schemaVersion: 1, projects: [{ projectId, hubBlockId: DOC, bindings: {} }] }) : journal;
+    env.client.writeFile = async (_, data) => { journal = String(data); };
+    const signer = new WritePreflightSigner(() => Buffer.alloc(32));
+    const read = env.read.getMockImplementation()!, write = env.write.getMockImplementation()!;
+    env.write.mockImplementation(async (endpoint, input) => {
+        if (endpoint !== '/api/sqlite/flushTransaction') await write(endpoint, input);
+    });
+    env.read.mockImplementation(async (endpoint, input) => {
+        if (endpoint === '/api/block/getDocInfo') return { id: DOC, rootID: DOC, name: '目录' };
+        const stmt = String(input?.stmt);
+        if (stmt.includes('expected.column1')) return indexed.map(def_block_id => ({ block_id: eventId, def_block_id }));
+        if (stmt.includes('FROM refs')) return [...env.children.keys()].slice(0,2).map(def_block_id => ({ def_block_id }));
+        if (stmt.includes('AS atom_type')) return [...env.children.keys()].map(id => ({ id, box: NOTEBOOK, atom_type: 'evidence' }));
+        return read(endpoint, input);
+    });
+    const call = async (extra: object) => payload(await compileMilestone(env.client, env.permMgr, buildDefaultToolConfig(),
+        { ...args, ...extra }, new WriteSafetyLedger(env.client), signer, async (tool, input) => {
+            if (input.validateOnly) {
+                const state = tool === 'fs' ? (await readKnowledgeFsWriteState(env.client, env.permMgr, input)).summary : undefined;
+                return { preflightState: 'ready', credentials: { requestId: tool }, ...state };
+            }
+            if (tool === 'fs') await handleKnowledgeFsWrite({ ...env, rawArgs: input });
+            if (tool === 'provenance') {
+                events++;
+                indexed = [...input.targetAtomIds.slice(0, 2), sessionId];
+                env.attributes.set(eventId, { 'custom-provenance-project-id': projectId, 'custom-provenance-event-id': '三项', 'custom-progress-workstream': '主线',
+                    'custom-provenance-target-atom-ids': JSON.stringify(input.targetAtomIds) });
+                return { transactionState: 'committed', event: { blockId: eventId, verification: {
+                    status: 'committed_but_verification_deferred', referencedSessionBlockIds: [sessionId] } } };
+            }
+            return { transactionState: 'committed', snapshotId: '隔离', nodes: [DOC] };
+        }));
+    const bad = await call({ validateOnly: true, relations: [{ ...args.relations[0], fromId: '$无' },
+        { ...args.relations[0], kind: 'supports' }] });
+    expect(bad.relationErrors).toMatchObject([{ index: 0, field: 'fromId' }, { index: 1, field: 'kind' }]);
+    const plan = await call({ validateOnly: true });
+    expect(plan.error?.message).toBeUndefined();
+    const waiting = await call(plan.credentials);
+    expect(waiting.error?.message).toContain('事件引用仍待核验');
+    expect(waiting.eventTargetIds).toEqual([...plan.atomIds, ...waiting.relationIds]);
+    indexed.push(waiting.relationIds[0]);
+    expect(await call(plan.credentials)).toMatchObject({ transactionState: 'committed', writeExecuted: false });
+    expect(events).toBe(1);
+});

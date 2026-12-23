@@ -1303,7 +1303,9 @@ export const SearchKnowledgeSchema = z.object({
             compileStatus: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1).max(50)]).optional(),
         }).strict().optional(),
     }).strict().optional().describe('按已登记的项目知识 AV 和结构化字段限定候选；query 此时用于说明查询意图，返回绑定块供回读。'),
-    retrievalMode: z.enum(['auto', 'hybrid', 'semantic', 'prior_art']).optional().describe('默认 auto 保留本地精确直达；hybrid 合并关键词与向量候选；semantic 跳过关键词；prior_art 用 query 传拟议主张，核查范围内已有且有执行或证据核验记录的块，会调用已配置的向量服务。'),
+    localOnly: z.boolean().optional().describe('prior_art 设为 true 时只查本机关键词和命名锚点，不调用向量或精排。'),
+    projectPathCursor: z.string().min(1).max(16384).optional().describe('项目 prior_art 按 priorArt.scope.nextProjectPathCursor 续查，用相同查询和范围继续。'),
+    retrievalMode: z.enum(['auto', 'hybrid', 'semantic', 'prior_art']).optional().describe('默认 auto 保留本地精确直达；hybrid 合并关键词与向量候选；semantic 跳过关键词；prior_art 用 query 传拟议主张，核查范围内已有且有执行或证据核验记录的块，默认调用已配置的向量服务，localOnly=true 可关闭。'),
     dedupe: z.boolean().optional().describe('默认折叠召回窗口中正文相同的普通块，保留各来源块 ID。设为 false 可查看独立命中。'),
     includeContext: z.boolean().optional().describe('补齐前20个候选的同级相邻块、文档标题与块定位，默认 false；精排时自动补齐。'),
     includeRelations: z.boolean().optional().describe('按需返回已展示命中的一跳知识关系，含入边和出边，最多50条，默认 false。'),
@@ -1319,6 +1321,12 @@ export const SearchKnowledgeSchema = z.object({
     namespaceMode: z.enum(["auto", "off"]).optional().describe("Namespace resolution mode. auto (default) probes readable name/alias anchors before semantic search; off is a diagnostic baseline for retrieval evaluation."),
     lexicalFirst: z.boolean().optional().describe("Set false to skip the local lexical pre-check and always use the embedding index; intended for retrieval-evaluation baselines. Default true: when a local keyword full-text block contains every query token, it is returned without data egress."),
 }).superRefine((v, ctx) => {
+    if (v.localOnly && (v.retrievalMode !== 'prior_art' || v.rerank)) {
+        ctx.addIssue({ code: 'custom', path: ['localOnly'], message: '本地检索用于 prior_art，不能同时启用外部精排。' });
+    }
+    if (v.projectPathCursor && (!v.projectId || v.retrievalMode !== 'prior_art')) {
+        ctx.addIssue({ code: 'custom', path: ['projectPathCursor'], message: '续查项目路径须指定 prior_art 与原项目。' });
+    }
     const fields = !v.intent ? ['query'] : v.intent === 'reuse_opportunity' ? ['problem', 'projectId']
         : v.intent === 'asset_links' ? ['assetPath'] : [];
     for (const field of fields) if (!v[field as keyof typeof v]) {

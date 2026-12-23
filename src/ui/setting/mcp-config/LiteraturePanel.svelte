@@ -97,7 +97,7 @@
     }
 
     function confirmBatch() {
-        confirm("执行文献入库", "将按当前设置写入思源和 Zotero。已启用的 NotebookLM 上传和自动翻译也会执行。请先运行预检并核对目标。", () => void runBatch(true));
+        confirm("执行文献入库", "清单中 localOnly 为 true 时只写入思源。其他批次同时写入 Zotero 并执行已启用的上传和翻译。请先预检并核对目标。", () => void runBatch(true));
     }
 </script>
 

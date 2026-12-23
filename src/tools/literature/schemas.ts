@@ -98,6 +98,7 @@ export const LiteratureFindEvidenceSchema = z.object({
     documentId: SiYuanId.optional(),
     doi: TextCriterion.optional(),
     title: TextCriterion.optional().describe('精确题名'),
+    titleContains: TextCriterion.optional().describe('题名片段，仅定位候选，不能替代精确标识'),
     zoteroKey: z.string().trim().regex(/^[A-Z0-9]{8}$/i).optional(),
     author: TextCriterion.optional(),
     year: z.number().int().min(1000).max(9999).optional(),

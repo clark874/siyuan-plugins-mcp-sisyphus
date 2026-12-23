@@ -283,11 +283,11 @@ function decode(value: string): string {
     });
 }
 
-function signature(dom: string) {
+function signature(dom: string, paragraphId: string) {
     const body = dom.match(/<div\b[^>]*\bcontenteditable="true"[^>]*>([\s\S]*?)<\/div>/)?.[1];
-    if (body === undefined || /<(?!\/?span\b)[^>]+>/i.test(body)) throw new Error('导图管理正文包含非生成内容，停止同步。');
+    if (body === undefined || /<(?!\/?span\b)[^>]+>/i.test(body)) throw new Error('导图段落 ' + paragraphId + ' 存在无法识别的正文结构，已保留原内容并停止同步。');
     const refs = [...body.matchAll(/<span\b([^>]*)>/g)].flatMap((match) => {
-        if (!/data-type="block-ref"/.test(match[1])) throw new Error('导图管理正文已被人工修改，停止同步。');
+        if (!/data-type="block-ref"/.test(match[1])) throw new Error('导图段落 ' + paragraphId + ' 出现非引用标记，请核查格式或人工修改，停止同步。');
         const id = match[1].match(/data-id="([^"]+)"/)?.[1];
         return id ? [id] : [];
     });
@@ -394,7 +394,11 @@ export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionM
     const reads = new PromiseLimitPool<void>(6);
     for (const [id, children] of Object.entries(expected)) reads.add(async () => {
         const actual = (await blockApi.getChildBlocks(client, id)).map((row) => row.id);
-        if (JSON.stringify(actual) !== JSON.stringify(children)) throw new Error('导图结构已被人工修改，停止同步。');
+        if (JSON.stringify(actual) !== JSON.stringify(children)) {
+            const mismatch = children.findIndex((child, i) => child !== actual[i]);
+            const i = mismatch < 0 ? children.length : mismatch;
+            throw new Error(`导图节点 ${id} 的第 ${i + 1} 个子块不符，预期 ${children[i] || '无'}，实际 ${actual[i] || '无'}，停止同步。`);
+        }
         // 根块正文不参与增量写入；其自定义属性顺序由内核渲染，不能作为稳定预检状态。
         plan.actual[id] = { children: actual, ...(id === rootId ? {} : { dom: doms[id] }) };
     });
@@ -402,12 +406,15 @@ export async function readMindmapPlan(client: SiYuanClient, permMgr: PermissionM
     await reads.awaitAll();
     for (const node of plan.previous.nodes) {
         const dom = doms[node.paragraphId!];
-        const actual = signature(dom);
+        const actual = signature(dom, node.paragraphId!);
         const desired = desiredByKey.get(node.key);
         // 内核会刷新引用锚文本；仅接受同一来源的当前生成文本，其他人工改写仍停止。
         const refreshedSource = node.sourceId && desired?.sourceId === node.sourceId && actual.label === desired.label;
         if ((!refreshedSource && actual.label !== node.label.trim()) || JSON.stringify(actual.refs) !== JSON.stringify(node.sourceId ? [node.sourceId] : [])) {
-            throw new Error('导图管理正文已被人工修改，停止同步。');
+            const difference = !refreshedSource && actual.label !== node.label.trim()
+                ? `标签与生成值不符，预期 ${node.label.trim().length} 字符，实际 ${actual.label.length} 字符`
+                : `引用不符，预期 ${node.sourceId || '无'}，实际 ${actual.refs.slice(0, 3).join('、') || '无'}`;
+            throw new Error(`导图段落 ${node.paragraphId} 的${difference}，请核查引用刷新或人工修改，停止同步。`);
         }
         plan.actual[node.paragraphId!] = { children: [], dom };
     }
@@ -485,7 +492,7 @@ export async function executeMindmapPlan(client: SiYuanClient, plan: MindmapPlan
             const doms = await blockApi.getBlockDOMs(client, changed.map(node => node.paragraphId!));
             for (const node of changed) {
                 const dom = doms[node.paragraphId!];
-                const actual = dom && signature(dom);
+                const actual = dom && signature(dom, node.paragraphId!);
                 if (!actual || actual.label !== node.label.trim() || JSON.stringify(actual.refs) !== JSON.stringify(node.sourceId ? [node.sourceId] : [])) {
                     throw new Error('导图引用正文回读不一致，未推进管理记录；请核对原节点，不要新建副本。');
                 }

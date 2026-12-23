@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import * as searchApi from '../../api/search';
-import { retrieveKnowledgeCandidates, attachKnowledgeContext, rerankKnowledgeCandidates } from './retrieval';
+import { PROJECT_PATH_WINDOW, retrieveKnowledgeCandidates, attachKnowledgeContext, rerankKnowledgeCandidates } from './retrieval';
 import { keywordSearchWithFallback, possibleDuplicateIds, searchCoverage, textDuplicates } from './result-quality';
 import { redactText } from '../../shared/text-security';
 import { normalizeAnchorToken } from '../../core/attribute-governance';
@@ -210,7 +211,7 @@ async function loadReadableAnchorNamespace(
     parsed: SearchKnowledgeArgs,
 ): Promise<{ rows: AnchorNamespaceRow[]; permissionFilteredCount: number; complete: boolean }> {
     await permMgr.reload();
-    const rawRows = await searchApi.querySQL(client, [
+    const { rows: rawRows, kernelTruncated } = await searchApi.querySQLWithMeta(client, [
         '/* namespace_probe */ SELECT id, root_id, box, path, hpath, type, subtype, name, alias, updated',
         'FROM blocks',
         "WHERE (COALESCE(name, '') != '' OR COALESCE(alias, '') != '')",
@@ -223,7 +224,7 @@ async function loadReadableAnchorNamespace(
             .filter((row): row is AnchorNamespaceRow => !!row && typeof row === 'object' && !Array.isArray(row))
             .filter((row) => namespaceRowInRequestedScope(row, parsed)),
         permissionFilteredCount: filtered.removedCount,
-        complete: rawRows.length < 10000,
+        complete: !kernelTruncated && rawRows.length < 10000,
     };
 }
 
@@ -549,7 +550,7 @@ async function checkAnchors(
 }
 
 const LEXICAL_PROBE_PAGE_SIZE = 8;
-const PRIOR_ART_PROJECT_PATH_LIMIT = 100;
+const PRIOR_ART_PROJECT_WINDOWS = 4;
 type SearchClient = Parameters<ToolActionHandler>[0]['client'];
 type SearchPermissions = Parameters<ToolActionHandler>[0]['permMgr'];
 
@@ -588,20 +589,53 @@ async function projectPathsForPriorArt(client: SearchClient, permMgr: SearchPerm
         return `(${column} IN (${sqlStringList([prefix, `${parent}.sy`])})
             OR instr(${column}, '${escapeSqlString(parent)}/')=1)`;
     });
-    const rows = await searchApi.querySQL(client, `
-        /* prior_art_project_paths */ SELECT DISTINCT b.box,b.path FROM attributes project JOIN blocks b ON b.id=project.block_id
+    const base = `SELECT DISTINCT b.box,b.path FROM attributes project JOIN blocks b ON b.id=project.block_id
         WHERE project.name IN ('custom-source-project-id','custom-knowledge-project-id') AND project.value='${escapeSqlString(args.projectId)}'
         AND ${atomProjectCondition(args.projectId, 'b.id')} ${excludedNotebookCondition(permMgr, 'b.box')}
         ${args.notebooks?.length ? `AND b.box IN (${sqlStringList(args.notebooks)})` : ''}
-        ${scopePaths.length ? `AND (${scopePaths.join(' OR ')})` : ''}
-        ORDER BY b.box,b.path LIMIT ${PRIOR_ART_PROJECT_PATH_LIMIT + 1}
-    `) as AnchorNamespaceRow[];
-    return {
-        paths: rows.slice(0, PRIOR_ART_PROJECT_PATH_LIMIT)
-            .filter(row => row?.box && row.path && permMgr.canRead(String(row.box)) && knowledgePathInRequestedScope(row, args))
-            .map(row => `${row.box}${row.path}`),
-        hasMore: rows.length > PRIOR_ART_PROJECT_PATH_LIMIT,
-    };
+        ${scopePaths.length ? `AND (${scopePaths.join(' OR ')})` : ''}`;
+    // 游标只记录查询边界。每次仍以当前权限、项目归属和请求范围重新过滤。
+    const scope = createHash('sha256').update(JSON.stringify([
+        base, args.query, args.types, args.subTypes, args.localOnly, Object.entries(permMgr.getAll?.() ?? {}).sort(),
+    ])).digest('hex');
+    let after: string[] = [];
+    if (args.projectPathCursor) {
+        try {
+            const cursor = JSON.parse(Buffer.from(args.projectPathCursor, 'base64url').toString());
+            if (cursor.scope !== scope || typeof cursor.box !== 'string' || !cursor.box ||
+                typeof cursor.path !== 'string' || !cursor.path.startsWith('/')) throw Error();
+            after = [cursor.box, cursor.path];
+        } catch {
+            throw Error('项目检索游标无效或查询、权限已变化，请从首窗重查。');
+        }
+    }
+    const paths: string[] = [];
+    let hasMore = false;
+    let remaining: number | undefined;
+    for (let window = 0; window < PRIOR_ART_PROJECT_WINDOWS; window++) {
+        const page = await searchApi.querySQLWithMeta(client, `
+            /* prior_art_project_paths */ SELECT box,path,COUNT(*) OVER() AS remaining FROM (${base})
+            ${after.length ? `WHERE (box,path) > (${sqlStringList(after)})` : ''}
+            ORDER BY box,path LIMIT ${PROJECT_PATH_WINDOW + 1}`);
+        const rows = page.rows.slice(0, PROJECT_PATH_WINDOW) as AnchorNamespaceRow[];
+        hasMore = page.kernelTruncated || page.rows.length > PROJECT_PATH_WINDOW;
+        const last = rows[rows.length - 1];
+        if (!last) {
+            if (hasMore) throw Error('项目路径查询被截断，无法取得续查边界。');
+            remaining = 0;
+            break;
+        }
+        const readable = rows.filter(row => row?.box && row.path && permMgr.canRead(String(row.box)) && knowledgePathInRequestedScope(row, args));
+        paths.push(...readable.map(row => `${row.box}${row.path}`));
+        remaining = typeof last.remaining === 'number' && rows.length === readable.length ? Math.max(0, last.remaining - rows.length) : undefined;
+        if (!hasMore) break;
+        if (!readable.includes(last) || (after[0] === last.box && after[1] === last.path)) {
+            throw Error('项目路径范围发生变化，请重新查询。');
+        }
+        after = [String(last.box), String(last.path)];
+    }
+    return { paths, hasMore, remaining, nextProjectPathCursor: hasMore
+        ? Buffer.from(JSON.stringify({ scope, box: after[0], path: after[1] })).toString('base64url') : undefined };
 }
 
 const priorWarningTypes = new Set(['warning', 'constraint', 'boundary']);
@@ -1066,6 +1100,19 @@ async function knowledgeSearch(
     }
     const data = candidates.slice(0, pageSize).map((item, index) => ({ ...item, deduplicatedRank: index + 1 }));
     const priorArtGroups = trust ? await groupPriorArt(client, permMgr, parsed, uniqueCandidates, trust, candidates, pageSize) : undefined;
+    const coverage = priorArtGroups ? {
+        moreProjectPaths: !!projectScope?.hasMore,
+        continuedFromCursor: !!parsed.projectPathCursor,
+        namespaceIncomplete: !namespace.namespaceScanComplete,
+        channelFailure: 'partial' in semantic.metadata && !!semantic.metadata.partial,
+        keywordTruncated: 'keywordWindow' in semantic.metadata && !!semantic.metadata.keywordWindow?.truncated,
+        groupTruncated: Object.values(priorArtGroups.groupTruncated).some(Boolean),
+        relationIncomplete: priorArtGroups.relationWindow.status !== 'read' || !!priorArtGroups.relationWindow.hasMore
+            || !!priorArtGroups.relationWindow.hasUnresolvedLegacy,
+        supersessionIncomplete: priorArtGroups.supersessionWindow.status !== 'read' || !!priorArtGroups.supersessionWindow.hasMore,
+        claimDiagnosticsPartial: !!priorArtGroups.claimDiagnosticsPartial,
+        resultTruncated: candidates.length > data.length,
+    } : undefined;
     const priorArtResults = priorArtGroups ? [
         ...priorArtGroups.precedents, ...priorArtGroups.sourceCheckedPrecedents, ...priorArtGroups.warnings, ...priorArtGroups.decisions,
         ...(priorArtGroups.pendingArchive ?? []),
@@ -1081,6 +1128,7 @@ async function knowledgeSearch(
         data,
         ...searchCoverage(parsed.query, [...data, ...priorArtResults.map(row => ({ name: row.name, content: row.preview }))]),
         duplicatesCollapsed,
+        ...(coverage ? { coverage, ...(Object.values(coverage).some(Boolean) ? { partial: true } : {}) } : {}),
         ...(priorArt ? { priorArt: {
             reviewedWindow: uniqueCandidates.length,
             recordedVerifiedCandidates: eligible.length,
@@ -1088,7 +1136,10 @@ async function knowledgeSearch(
             sourceCheckedBasis: '此组仅登记了来源核对，尚缺执行或证据核验。',
             scope: {
                 projectId: parsed.projectId, notebooks: parsed.notebooks, paths: parsed.paths,
-                ...(projectScope ? { searchedProjectPathCount: projectScope.paths.length, projectPathWindowTruncated: projectScope.hasMore } : {}),
+                ...(projectScope ? {
+                    searchedProjectPathCount: projectScope.paths.length, projectPathWindowTruncated: projectScope.hasMore,
+                    remainingProjectPathCount: projectScope.remaining, nextProjectPathCursor: projectScope.nextProjectPathCursor,
+                } : {}),
             },
             noveltyEstablished: false,
             ...priorArtGroups,
@@ -1103,14 +1154,15 @@ async function knowledgeSearch(
         showing: data.length,
         truncated: candidates.length > data.length,
         permissionFilteredCount: permissionFilteredCount + blockRowsPermission.removedCount + namespace.permissionFilteredCount,
-        dataEgress: !projectScope || projectScope.paths.length > 0,
-        externalCost: !projectScope || projectScope.paths.length > 0,
-        retrievalProtocol: hybrid
+        dataEgress: !parsed.localOnly && (!projectScope || projectScope.paths.length > 0 || !!parsed.rerank),
+        externalCost: !parsed.localOnly && (!projectScope || projectScope.paths.length > 0 || !!parsed.rerank),
+        retrievalProtocol: parsed.localOnly ? ['namespace_probe', 'keyword_recall', 'reference_collapse'] : hybrid
             ? ['namespace_probe', 'keyword_recall', 'semantic_discovery', 'reciprocal_rank_fusion', 'reference_collapse']
             : namespace.seeds.length > 0
             ? ['namespace_probe', 'namespace_seed', 'semantic_discovery', 'reference_collapse', 'named_atom_confirmation', 'related_document_expansion']
             : ['namespace_probe', 'semantic_discovery', 'reference_collapse', 'named_atom_confirmation', 'related_document_expansion'],
-        hint: priorArt ? '这是指定范围内的既有成果候选。请回读原块及核验凭据，再比较主张、假设与适用范围。空结果不足以支持新颖性结论。'
+        hint: projectScope?.hasMore ? '项目范围尚未查完。保持查询条件，用 priorArt.scope.nextProjectPathCursor 作为 projectPathCursor 继续。'
+            : priorArt ? '匹配强度只反映词项覆盖。请按组回读原块和核验凭据，空结果不足以支持新颖性结论。'
             : 'Semantic results are candidates, not evidence. Read the returned block by stable ID and verify its source/verification attributes before reuse.',
     });
 }

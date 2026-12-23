@@ -120,3 +120,33 @@ it('关账核验超过内核默认返回上限的事件引用，并拒绝真正�
     indexed = targets.slice(0, -1);
     await expect(close()).rejects.toThrow('知识事件反查引用尚未完整');
 });
+
+it('关系替代仅显示候选，显式说明理由后复核实体，原边已落盘时拒绝销账', async () => {
+    const first = { kind: 'relation', key: '旧', state: 'pending', fromId: target, toId: reuse, relationKind: 'supports' };
+    const replacement = { ...first, key: '新', state: 'verified', relationKind: 'derived-from', targetId: wrong };
+    const batch = { batchId: 'batch', workstream: '主线', phase: 'relations', nextStep: '核对替代',
+        sources: [{ key: '稿', revision: '一', disposition: 'compiled' }], atomIds: [], relationIds: [wrong] };
+    const ledger = (op: object) => ({ [KNOWLEDGE_UPDATE_ATTR]: JSON.stringify({ version: 1, projectId: 'audit', covered: [],
+        pending: { ...batch, operations: [op, replacement] } }) });
+    const stored = ledger(first);
+    let indexed = [wrong];
+    const client = createMockClient({ request: vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
+        if (endpoint === '/api/attr/getBlockAttrs') return data?.id === hub ? stored : {
+            'custom-relation-from-id': target, 'custom-relation-to-id': reuse, 'custom-relation-kind': 'derived-from' };
+        if (endpoint !== '/api/query/sql') throw new Error(endpoint);
+        const stmt = String(data?.stmt);
+        if (stmt.includes('SELECT DISTINCT f.block_id')) return indexed.map(id => ({ id }));
+        if (stmt.includes('FROM refs')) return [target,reuse].map(def_block_id => ({ def_block_id }));
+        if (stmt.includes('AS atom_type')) return [wrong,target,reuse].map(id => ({ id, box: notebook, atom_type: 'evidence' }));
+        if (stmt.includes('originId')) return [];
+        return [{ id: wrong, box: notebook, path: '/' + hub + '.sy', root_id: hub }];
+    }) });
+    expect(await readKnowledgeUpdateLedger(client, hub, 'audit')).toMatchObject({
+        pendingOperations: [{ key: '旧' }], relationReconciliation: [{ candidates: [{ key: '新' }] }], requiresSemanticReview: true,
+    });
+    const next = ledger({ ...first, state: 'voided', replacementKey: '新', replacementTargetId: wrong, voidReason: '两项均为证据，核定为派生关系。' });
+    const replace = () => validateKnowledgeUpdateMutation(client, createMockPermissionManager(), hub, next, stored);
+    await expect(replace()).resolves.toBeUndefined();
+    indexed = [wrong,hub];
+    await expect(replace()).rejects.toThrow('停止替代');
+});

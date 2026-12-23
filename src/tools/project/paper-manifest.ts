@@ -17,6 +17,9 @@ export const PaperManifestSchema = z.object({
     projectId: z.string().trim().min(1).max(256),
     paperKey: z.string().trim().regex(PAPER_KEY).optional(),
     paperKeys: z.array(z.string().trim().regex(PAPER_KEY)).min(1).max(100).optional(),
+    compact: z.boolean().optional().describe('仅返回逐稿统计、范围、警告和核查队列一页，省略证明图和长正文'),
+    taskOffset: z.number().int().nonnegative().optional(),
+    taskLimit: z.number().int().min(1).max(50).optional(),
     autonomous: z.boolean().optional().describe('随工作线返回逐项证据任务与复审进度'),
     proof: z.boolean().optional().describe('单列证明责任与限制，保留原披露口径'),
     auditWorkstream: z.string().trim().min(1).max(256).optional(),
@@ -203,9 +206,27 @@ export async function paperManifest(client: SiYuanClient, permissions: Permissio
     const answer = args.paperKey ? results[0] : { action: args.action, projectId: args.projectId,
         partial: results.some(x => x.partial), papers: results,
         reviewIds: [...new Set(results.flatMap(x => x.warnings.filter(w => w.rule === 'paper_evidence_review').flatMap(w => w.ids)))] };
-    if (!args.auditWorkstream) return answer;
     const ids=args.autonomous?new Set(results.flatMap(x=>x.warnings.filter(w=>w.rule==='paper_evidence_review').flatMap(w=>w.ids))):undefined;
-    return { ...answer, audit: await inspectMath(client, permissions, data, args,ids) };
+    const audit = args.auditWorkstream ? await inspectMath(client, permissions, data, args, ids) : undefined;
+    if (!args.compact) return audit ? { ...answer, audit } : answer;
+    const start = args.taskOffset ?? 0;
+    const end = start + (args.taskLimit ?? 10);
+    const tasks = [audit?.queue, audit?.semanticQueue].flatMap((q, index) =>
+        (q?.tasks ?? []).map(({ id, key, paper, state, gaps, sourceId }) =>
+            ({ queue: index ? 'semantic' : 'evidence', id, key, paper, state, gaps, sourceId })));
+    return { action: args.action, projectId: args.projectId, compact: true, partial: answer.partial,
+        papers: results.map(row => ({
+            paperKey: row.paperKey, partial: row.partial, coverage: row.coverage,
+            primary: row.primaryClaims.length, reused: row.reusedClaims.length, disclosures: row.disclosures.length,
+            warnings: [...new Set(row.warnings.map(w => w.rule))].map(rule =>
+                ({ rule, count: row.warnings.filter(w => w.rule === rule).length })),
+        })),
+        ...(audit && { audit: { workstream: audit.workstream, atoms: audit.atoms, relations: audit.relations,
+            coverage: audit.coverage, populated: audit.populated, statuses: audit.statuses,
+            evidence: audit.queue?.counts, semantic: audit.semanticQueue?.counts,
+            unmatched: (audit.queue?.unmatched.length ?? 0) + (audit.semanticQueue?.unmatched.length ?? 0),
+            total: tasks.length, tasks: tasks.slice(start, end), nextTaskOffset: end < tasks.length ? end : null } }),
+        detail: '按 nextTaskOffset 续取核查项，完整主张、证据和证明图使用 compact=false。' };
 }
 
 export async function lintPaperClaims(client: SiYuanClient, permissions: PermissionManager,

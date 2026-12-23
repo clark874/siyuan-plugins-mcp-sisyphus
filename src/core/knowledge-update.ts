@@ -42,20 +42,34 @@ const DocumentOperation = OperationBase.extend({
     path: z.string().startsWith('/').max(1000),
     voidReason: z.string().trim().min(1).max(500).optional(),
 }).strict();
+const RelationOperation = OperationBase.extend({
+    kind: z.literal('relation'),
+    fromId: BlockId,
+    toId: BlockId,
+    relationKind: z.string().trim().min(1).max(64),
+    state: DocumentOperation.shape.state,
+    voidReason: DocumentOperation.shape.voidReason,
+    replacementKey: OperationBase.shape.key.optional(),
+    replacementTargetId: BlockId.optional(),
+}).strict();
 const Operation = z.discriminatedUnion('kind', [
-    DocumentOperation,
+    DocumentOperation, RelationOperation,
     OperationBase.extend({ kind: z.literal('catalog'), sourceKey: SourceKey }).strict(),
-    OperationBase.extend({
-        kind: z.literal('relation'),
-        fromId: BlockId,
-        toId: BlockId,
-        relationKind: z.string().trim().min(1).max(64),
-    }).strict(),
 ]);
 const VoidedDocument = DocumentOperation.omit({ targetId: true }).extend({
     state: z.literal('voided'),
     voidReason: z.string().trim().min(1).max(500),
 });
+
+const VoidedOperation = z.discriminatedUnion('kind', [
+    VoidedDocument,
+    RelationOperation.omit({ targetId: true }).extend({
+        state: z.literal('voided'),
+        voidReason: VoidedDocument.shape.voidReason,
+        replacementKey: OperationBase.shape.key,
+        replacementTargetId: BlockId,
+    }),
+]);
 
 const LedgerSchema = z.object({
     version: z.literal(1),
@@ -63,7 +77,7 @@ const LedgerSchema = z.object({
     covered: z.array(PendingSource.refine(source => source.disposition !== 'pending', '已覆盖来源必须有处理结果。')),
     voidedOperations: z.array(z.object({
         batchId: z.string().trim().min(1).max(128),
-        operation: VoidedDocument,
+        operation: VoidedOperation,
     }).strict()).optional(),
     pending: z.object({
         batchId: z.string().trim().min(1).max(128),
@@ -88,19 +102,28 @@ const LedgerSchema = z.object({
     }
     const operations = ledger.pending?.operations ?? [];
     const sourceKeys = new Set(ledger.pending?.sources.map(source => source.key));
-    if (new Set(operations.map(operation => operation.key)).size !== operations.length
+    const replacements = operations.flatMap(item => item.kind === 'relation' && item.replacementTargetId ? [item.replacementTargetId] : []);
+    if (new Set(replacements).size !== replacements.length
+        || new Set(operations.map(operation => operation.key)).size !== operations.length
         || operations.some(operation => operation.state === 'verified' && !operation.targetId
-            || operation.kind === 'document' && (operation.state === 'voided'
-                ? !operation.voidReason || Boolean(operation.targetId) : operation.voidReason !== undefined)
+            || operation.state === 'voided' && !VoidedOperation.safeParse(operation).success
+            || operation.state !== 'voided' && ('voidReason' in operation && operation.voidReason !== undefined
+                || operation.kind === 'relation' && (operation.replacementKey || operation.replacementTargetId))
             || 'sourceKey' in operation && !sourceKeys.has(operation.sourceKey)
             || operation.kind === 'relation' && operation.fromId === operation.toId)) {
-        ctx.addIssue({ code: 'custom', message: '待办键、来源和关系端点须有效。已核验操作须有目标，作废文档操作须有理由且无目标。' });
+        ctx.addIssue({ code: 'custom', message: '待办键、来源和关系端点须有效。已核验操作须有目标，作废须有理由且无目标，关系替代须明确且唯一。' });
     }
 });
 
 type KnowledgeUpdateLedger = z.infer<typeof LedgerSchema>;
 type Pending = NonNullable<KnowledgeUpdateLedger['pending']>;
 type PendingOperation = z.infer<typeof Operation>;
+
+type Relation = z.infer<typeof RelationOperation>;
+function replacementCandidates(plan: Relation, operations: PendingOperation[]) {
+    return operations.filter((other): other is Relation => other.kind === 'relation' && other.state === 'verified'
+        && other.fromId === plan.fromId && other.toId === plan.toId && other.relationKind !== plan.relationKind);
+}
 
 function sameSourceRevision(left: string | undefined, right: string): boolean {
     const sha = /^(?:sha256:)?([a-f0-9]{64})$/i;
@@ -121,7 +144,13 @@ export async function readKnowledgeUpdateLedger(client: SiYuanClient, hubBlockId
     if (raw === undefined) return { status: 'not_started' as const, hubBlockId, coveredCount: 0 };
     try {
         const ledger = parseLedger(raw, projectId);
+        const operations = ledger.pending?.operations ?? [];
+        // 仅读取原账本。端点相同不代表证据含义相同，不能在快照中直接销账。
+        const relationReconciliation = operations.flatMap(item => item.kind === 'relation' && item.state === 'pending'
+            ? [{ key: item.key, kind: item.relationKind, hasTarget: Boolean(item.targetId),
+                candidates: replacementCandidates(item, operations).map(op => ({ key: op.key, kind: op.relationKind })) }] : []);
         return {
+            ...(relationReconciliation.length ? { relationReconciliation, requiresSemanticReview: true } : {}),
             status: ledger.pending ? 'pending' as const : 'ready' as const,
             hubBlockId,
             coveredCount: ledger.covered.length,
@@ -148,6 +177,10 @@ export async function readKnowledgeUpdateLedger(client: SiYuanClient, hubBlockId
 function operationDefinition(operation: PendingOperation) {
     const { state: _state, targetId: _id, ...definition } = operation;
     if ('voidReason' in definition) delete definition.voidReason;
+    if (definition.kind === 'relation') {
+        delete definition.replacementKey;
+        delete definition.replacementTargetId;
+    }
     return JSON.stringify(definition);
 }
 
@@ -162,7 +195,7 @@ function operationsToVerify(previous: Pending | undefined, next: Pending): Pendi
             || old.state === 'verified' && 'sourceKey' in old
                 && next.sources.find(source => source.key === old.sourceKey)?.sourceBlockId !== old.targetId
             || old.state === 'verified' && item.state !== 'verified'
-            || old.state === 'voided' && (item.state !== 'voided' || item.voidReason !== old.voidReason)) {
+            || old.state === 'voided' && JSON.stringify(item) !== JSON.stringify(old)) {
             throw new Error('续接时须保留待办定义、既有目标和回读状态。');
         }
     }
@@ -172,12 +205,33 @@ function operationsToVerify(previous: Pending | undefined, next: Pending): Pendi
     return operations.filter(operation => operation.state === 'verified' && before.get(operation.key)?.state !== 'verified');
 }
 
+// 提交替代和关闭批次时均要核对原计划没有落盘，不能以改账覆盖既有实体。
+async function verifyRelationVoid(client: SiYuanClient, item: Relation, previous: Pending) {
+    const matches = replacementCandidates(item, previous.operations ?? []);
+    if (matches.length !== 1 || matches[0].key !== item.replacementKey || matches[0].targetId !== item.replacementTargetId)
+        throw new Error('须指定同批已核验、同向同端点且唯一的异类关系。');
+    const rows = await querySQL(client, `
+        SELECT DISTINCT f.block_id AS id FROM attributes f
+        JOIN attributes t ON t.block_id=f.block_id AND t.name='custom-relation-to-id'
+        JOIN attributes k ON k.block_id=f.block_id AND k.name='custom-relation-kind'
+        WHERE f.name='custom-relation-from-id' AND f.value='${item.fromId}' AND t.value='${item.toId}'
+        LIMIT 2`) as { id: string }[];
+    if (rows.length !== 1 || rows[0].id !== item.replacementTargetId)
+        throw new Error('原关系可能已写入、索引未就绪或候选不唯一，停止替代。');
+    return matches[0];
+}
+
 async function verifyNewVoids(client: SiYuanClient, permMgr: PermissionManager, projectId: string,
     previous: Pending, next: Pending, covered: KnowledgeUpdateLedger['covered']) {
     for (const item of next.operations ?? []) {
-        if (item.kind !== 'document' || item.state !== 'voided') continue;
+        if (item.state !== 'voided') continue;
         const prior = previous.operations?.find(operation => operation.key === item.key);
         if (prior?.state !== 'pending') continue;
+        if (item.kind === 'relation') {
+            const replacement = await verifyRelationVoid(client, item, previous);
+            await verifyOperations(client, permMgr, projectId, next, [replacement]);
+            continue;
+        }
         const sourceId = next.sources.find(source => source.key === item.sourceKey)?.sourceBlockId;
         const correct = previous.operations?.find(operation => operation.kind === 'document'
             && operation.state === 'verified' && operation.sourceKey === item.sourceKey && operation.targetId === sourceId);
@@ -282,7 +336,7 @@ export async function validateKnowledgeUpdateMutation(
     const closing = pending && !next.pending;
     const archived = prior?.voidedOperations ?? [];
     const closedVoids = closing ? pending.operations?.flatMap(operation => operation.state === 'voided'
-        ? [{ batchId: pending.batchId, operation: VoidedDocument.parse(operation) }] : []) ?? [] : [];
+        ? [{ batchId: pending.batchId, operation: VoidedOperation.parse(operation) }] : []) ?? [] : [];
     if (JSON.stringify(next.voidedOperations ?? []) !== JSON.stringify([...archived, ...closedVoids])) {
         throw new Error('关账须把本批作废操作原样追加到 voidedOperations，并保留此前作废记录。');
     }
@@ -305,6 +359,9 @@ export async function validateKnowledgeUpdateMutation(
     }
     if (pending.operations?.length) await verifyOperations(client, permMgr, next.projectId, pending,
         pending.operations.filter(operation => operation.state === 'verified'));
+    for (const item of pending.operations ?? []) {
+        if (item.kind === 'relation' && item.state === 'voided') await verifyRelationVoid(client, item, pending);
+    }
     const finished = new Map(pending.sources.map(source => [source.key, JSON.stringify(source)]));
     if (pending.sources.some(source => nextCovered.get(source.key) !== finished.get(source.key))
         || next.covered.some(source => priorCovered.get(source.key) !== nextCovered.get(source.key) && finished.get(source.key) !== nextCovered.get(source.key))) {

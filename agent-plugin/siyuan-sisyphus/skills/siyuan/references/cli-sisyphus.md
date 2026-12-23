@@ -56,7 +56,7 @@ siyuan-sisyphus system bootstrap --playbook '<id>' --json
 | 保存指定全文或普通文档编辑 | 用 [Create and Edit SiYuan Content](cli-create-edit.md) 保存正文和来源；外部网页差量使用 [思源知识摄取与差量编译](cli-knowledge-ingest.md)。用户明确只保存时报告资料层结果 |
 | 查项目知识类型、核验状态或待编译材料 | 优先从项目快照发现知识 AV，经 [Operate SiYuan Databases](cli-database.md) 或知识检索限定候选，再回读绑定块和按需读取有向关系 |
 | 接续项目、更新进度、交接或收尾 | [思源多 Agent 项目协调](cli-project-coordinator.md)；自然语言授权有效，四个命令只是快捷入口。明确只更新进度时按指定范围处理 |
-| 查读文献、全文入库及三端接续 | [Read Zotero Literature](cli-literature-source.md)；先 AV 和全文，再按缺口用 Zotero／NotebookLM／Jev；开放式文献发现仍交独立学术技能 |
+| 查读文献、全文入库及三端接续 | [原文库与文献来源](cli-literature-source.md)；先 AV 和全文，再按缺口用 Zotero／NotebookLM／Jev；开放式文献发现仍交独立学术技能 |
 | 论文精读教学 | 仅此时读取 [教学规程](references/paper-teaching.md) 与其正负例，保留卡内完整讲解 |
 
 安装包中的相对参考链接对应实时资源 skill://siyuan/references/<文件名>；无法直接读相对链接时按此 URI 读取。
@@ -65,7 +65,9 @@ siyuan-sisyphus system bootstrap --playbook '<id>' --json
 
 ## Agent 自主核查
 
-科研核验按录入契约末节执行。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
+查旧成果先用 search.knowledge 的 retrievalMode=prior_art、projectId 和 localOnly=true。检查 priorArt.scope、各通道截断和核验分组，按 nextProjectPathCursor 作为 projectPathCursor 续查。只取 data 会漏掉来源核对组与限制。查已有论文或原文段落优先走 literature.find_evidence，需要本机回页时按文献规程使用 sisyphus-literature。项目没有返回目录时再查可读全局目录。
+
+科研核验按录入契约末节执行。快速核对用 project.paper_manifest 传 compact=true、taskOffset 和 taskLimit，按 audit.nextTaskOffset 继续。完整裁决和证据图回读完整清单。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
 
 ## 已授权更新的完成条件
 

@@ -2,12 +2,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { finalizeLiteratureIngest, writeLiteratureRecord } from './finalize-literature-ingest.mjs';
 import { ensureZoteroItem } from './register-literature-zotero.mjs';
-import { synchronizeCatalogCells } from './sync-literature-catalog.mjs';
+import { projectRecord, synchronizeCatalogCells } from './sync-literature-catalog.mjs';
 import { translateLiterature } from './translate-literature.mjs';
 import { mcpConnection } from './tag-literature-roles.mjs';
 import { assertMarkdownTablesMatch } from './pandoc-grid-table.mjs';
@@ -138,10 +139,13 @@ function validate(project, manifest) {
     const hashes = new Set(), titles = new Set(), dois = new Set(), keys = new Set(), docs = new Set();
     for (const row of manifest.papers) {
         if (row.sourceVersion !== undefined && (typeof row.sourceVersion !== 'string' || !row.sourceVersion.trim() || row.sourceVersion.length > 512 || /[\r\n]/.test(row.sourceVersion))) throw Error('正文版本须为非空单行文本');
+        if (row.workId !== undefined && (typeof row.workId !== 'string' || !row.workId.trim() || row.workId.length > 512 || /[\r\n]/.test(row.workId))) throw Error('作品编号须为非空单行文本');
         const title = row.siyuanTitle ?? row.zoteroItem?.title;
         const doi = normalizeDoi(row.zoteroItem?.DOI);
-        if (!row.zoteroItem?.title?.trim() || typeof title !== 'string' || !title.trim() || title.length > 512 || /[\r\n]/.test(title)
+        if (typeof row.zoteroItem?.title !== 'string' || !row.zoteroItem.title.trim() || typeof title !== 'string' || !title.trim() || title.length > 512 || /[\r\n]/.test(title)
             || typeof row.sourcePath !== 'string' || !path.isAbsolute(row.sourcePath) || path.extname(row.sourcePath).toLowerCase() !== '.md'
+            || row.pdfSha256 !== undefined && (typeof row.pdfSha256 !== 'string' || !shaPattern.test(row.pdfSha256))
+            || row.pdfPath !== undefined && (!row.pdfSha256 || typeof row.pdfPath !== 'string' || !path.isAbsolute(row.pdfPath) || path.extname(row.pdfPath).toLowerCase() !== '.pdf')
             || !shaPattern.test(row.sourceSha256) || row.documentId && !idPattern.test(row.documentId)
             || row.zoteroKey && !/^[A-Z0-9]{8}$/.test(row.zoteroKey) || row.sourceId && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(row.sourceId)) throw Error('批次论文格式无效');
         if ((row.adoptUploadPath !== undefined || row.adoptUploadSha256 !== undefined) &&
@@ -157,13 +161,38 @@ function validate(project, manifest) {
     }
 }
 
-export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zoteroConfig, receiptFile, execute = false,
+function localFields(row) {
+    const projected = projectRecord(row.zoteroItem);
+    delete projected['Zotero 键'];
+    if (row.sourceVersion) projected['正文版本'] = row.sourceVersion;
+    projected.DOI = normalizeDoi(projected.DOI);
+    if (projected.DOI && !/^10\.\d{4,9}\/\S+$/.test(projected.DOI)) throw Error('本地书目 DOI 格式无效');
+    if (Object.values(projected).some(value => typeof value !== 'string')) throw Error('本地书目字段应为文本');
+    return Object.fromEntries(Object.entries(projected).filter(([, value]) => value.trim()));
+}
+
+export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zoteroConfig, receiptFile, execute = false, localOnly = false,
     call, ensure = ensureZoteroItem, upload, translate = translateLiterature }) {
+    if (manifest.localOnly !== undefined && typeof manifest.localOnly !== 'boolean') throw Error('localOnly 须为布尔值');
+    localOnly ||= manifest.localOnly === true;
+    if (localOnly) {
+        // 只在本机登记，清单不能通过已有的云端或翻译配置触发外部操作。
+        project = { name: project.name, siyuan: project.siyuan };
+        if (Array.isArray(manifest.papers)) manifest = { ...manifest, papers: manifest.papers.map(row => {
+            if (row.metadata && row.zoteroItem) throw Error('本地书目只填 metadata 或 zoteroItem 之一');
+            return { ...row, zoteroItem: row.metadata ?? row.zoteroItem };
+        }) };
+    }
     validate(project, manifest);
     const sourceBodies = [];
     for (const row of manifest.papers) {
         const bytes = await readFile(row.sourcePath);
         if (digest(bytes) !== row.sourceSha256) throw Error('源 Markdown 已变化：' + row.sourcePath);
+        if (row.pdfPath) {
+            const hash = createHash('sha256');
+            for await (const chunk of createReadStream(row.pdfPath)) hash.update(chunk);
+            if (hash.digest('hex') !== row.pdfSha256) throw Error('PDF 哈希与登记值不一致');
+        }
         const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         const diagnostics = lintMarkdown(source);
         const issue = diagnostics.find(diagnostic => diagnostic.severity === 'error');
@@ -178,7 +207,7 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
     const cloudTarget = project.notebooklm;
     const scopeHash = digest(JSON.stringify({ siyuan: [notebook, parentID, avID],
         notebooklm: cloudTarget ? [cloudTarget.notebookId, cloudTarget.notebookTitle, cloudTarget.profile] : null,
-        gateway: [mcpSettings.host, mcpSettings.port], zotero: zoteroConfig.baseUrl }));
+        gateway: [mcpSettings.host, mcpSettings.port], ...(localOnly ? { localOnly, project: project.name } : { zotero: zoteroConfig.baseUrl }) }));
     const receipt = await loadReceipt(receiptFile) ?? { version: 1, scopeHash, papers: {} };
     if (receipt.version !== 1 || receipt.scopeHash !== scopeHash) throw Error('收据绑定不同项目、网关或文库');
     const persist = async () => { if (execute) await save(receiptFile, receipt); };
@@ -187,7 +216,8 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
     const initial = await call('av', { action: 'get', id: project.siyuan.avID });
     const cols = new Map(initial.av?.keyValues?.map(column => [column.key.name, column]) ?? []);
     const primary = [...cols.values()].find(column => column.key.type === 'block');
-    if (!primary || ['题名', '原文哈希', 'Zotero 键'].some(name => cols.get(name)?.key.type !== 'text')) throw Error('AV 缺少绑定主键或必要文本列');
+    const required = localOnly ? ['题名', '原文哈希'] : ['题名', '原文哈希', 'Zotero 键'];
+    if (!primary || required.some(name => cols.get(name)?.key.type !== 'text')) throw Error('AV 缺少绑定主键或必要文本列');
     if (initial.av.keyValues.length !== cols.size) throw Error('AV 存在重名列');
     const cell = (name, rowID) => cols.get(name)?.values?.find(value => value.blockID === rowID)?.text?.content ?? '';
     const prepared = [];
@@ -200,10 +230,30 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
         if (!body.trim() || normalizeText(body).length < 48) throw Error('正文太短：' + row.sourcePath);
         const entry = receipt.papers[row.sourceSha256] ?? {};
         const matches = (primary.values ?? []).filter(v => cell('原文哈希', v.blockID) === row.sourceSha256
-            || row.documentId && v.block?.id === row.documentId || row.zoteroKey && cell('Zotero 键', v.blockID) === row.zoteroKey
+            || (row.documentId || entry.documentId) && v.block?.id === (row.documentId || entry.documentId)
+            || row.zoteroKey && cell('Zotero 键', v.blockID) === row.zoteroKey
             || row.zoteroItem.DOI && normalizeDoi(cell('DOI', v.blockID)) === normalizeDoi(row.zoteroItem.DOI));
-        if (matches.length > 1 || matches.some(v => !idPattern.test(v.block?.id) || cell('原文哈希', v.blockID) !== row.sourceSha256)) throw Error('AV 已登记该身份的另一版本或重复行');
+        if (matches.length > 1 || matches.some(v => !idPattern.test(v.block?.id) || cell('原文哈希', v.blockID) !== row.sourceSha256
+            && !(entry.documentId === v.block.id && entry.bodyDigest && !entry.avVerified && !cell('原文哈希', v.blockID)))) {
+            throw Error('AV 已登记该身份的另一版本或重复行');
+        }
         const bound = matches[0];
+        if (localOnly && row.zoteroKey && (!bound || cell('Zotero 键', bound.blockID) !== row.zoteroKey)) throw Error('本地模式不能新登记未经核验的 Zotero 键');
+        const metadata = { ...(localOnly ? localFields(row) : {}), ...(row.pdfSha256 ? { PDF哈希: row.pdfSha256 } : {}),
+            ...(row.workId ? { 作品编号: row.workId } : {}) };
+        const doi = normalizeDoi(row.zoteroItem.DOI);
+        const version = row.sourceVersion ?? metadata['正文版本'];
+        if (entry.doi && doi && entry.doi !== doi || entry.sourceVersion && version && entry.sourceVersion !== version
+            || entry.pdfSha256 && row.pdfSha256 && entry.pdfSha256 !== row.pdfSha256
+            || entry.workId && row.workId && entry.workId !== row.workId) throw Error('收据与本次书目或版本冲突');
+        for (const [name, value] of Object.entries({ ...metadata, '正文版本': version })) {
+            if (!value) continue;
+            if (cols.has(name) && cols.get(name).key.type !== 'text') throw Error('目录字段须是文本列：' + name);
+            const previous = bound && cell(name, bound.blockID);
+            if (previous && previous !== value && (name !== 'DOI' || normalizeDoi(previous) !== doi)) {
+                throw Error('目录书目或版本冲突，请先核对：' + name);
+            }
+        }
         const documentId = entry.documentId ?? row.documentId ?? bound?.block?.id;
         const zoteroKey = entry.zoteroKey ?? row.zoteroKey ?? (bound ? cell('Zotero 键', bound.blockID) : '') ?? '';
         if ([entry.documentId, row.documentId, bound?.block?.id].some(id => id && id !== documentId)
@@ -212,29 +262,36 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
         Object.assign(entry, { documentId, zoteroKey: zoteroKey || undefined, avDocumentId: bound?.block?.id });
         const checked = { ...row, documentId, zoteroKey: entry.zoteroKey };
         await intakeDocument(call, project, checked, body, entry, persist, false);
-        const plan = await ensure(zoteroConfig, { ...checked, createRequested: entry.zoteroCreateRequested }, { execute: false });
+        const plan = localOnly ? { key: entry.zoteroKey ?? null }
+            : await ensure(zoteroConfig, { ...checked, createRequested: entry.zoteroCreateRequested }, { execute: false });
         if (plan.key && bound && cell('Zotero 键', bound.blockID) && cell('Zotero 键', bound.blockID) !== plan.key) throw Error('已登记的 Zotero 键不一致');
-        prepared.push({ row: checked, body, entry, plan });
+        prepared.push({ row: checked, body, entry, plan, metadata });
     }
-    if (!execute) return { mode: '预览', papers: prepared.map(({ row, entry, plan }) => ({ sourcePath: row.sourcePath,
+    if (!execute) return { mode: '预览', localOnly, papers: prepared.map(({ row, entry, plan, metadata }) => ({ sourcePath: row.sourcePath,
+        sourceSha256: row.sourceSha256, sourceVersion: row.sourceVersion ?? metadata['正文版本'], pdfSha256: row.pdfSha256,
+        pdfHashChecked: Boolean(row.pdfPath), workId: row.workId,
+        operation: entry.documentId ? entry.avDocumentId ? '回读已绑定正文' : '绑定已有正文' : '新增正文',
         documentId: entry.documentId ?? null, zoteroKey: plan.key, cloudRequested: Boolean(project.notebooklm), translationRequested: project.translation?.mode === 'automatic' })) };
 
     const sources = [], outcomes = [];
-    for (const { row, body, entry, plan } of prepared) {
+    for (const { row, body, entry, plan, metadata } of prepared) {
         receipt.papers[row.sourceSha256] = entry;
-        Object.assign(entry, { sourcePath: row.sourcePath, title: row.zoteroItem.title, doi: normalizeDoi(row.zoteroItem.DOI) });
+        Object.assign(entry, { sourcePath: row.sourcePath, title: row.zoteroItem.title, doi: normalizeDoi(row.zoteroItem.DOI) || entry.doi,
+            sourceVersion: row.sourceVersion ?? metadata['正文版本'] ?? entry.sourceVersion,
+            pdfSha256: row.pdfSha256 ?? entry.pdfSha256, pdfHashChecked: Boolean(row.pdfPath), workId: row.workId ?? entry.workId });
         try {
             const documentId = await intakeDocument(call, project, row, body, entry, persist, true);
-            const registered = await ensure(zoteroConfig, { ...row, zoteroKey: entry.zoteroKey ?? plan.key ?? undefined, createRequested: entry.zoteroCreateRequested }, {
+            const registered = localOnly ? { data: row.zoteroItem } : await ensure(zoteroConfig, { ...row, zoteroKey: entry.zoteroKey ?? plan.key ?? undefined, createRequested: entry.zoteroCreateRequested }, {
                 execute: true, checkpoint: async key => { entry.zoteroKey = key; await persist(); },
                 beforeCreate: async () => { entry.zoteroCreateRequested = true; await persist(); },
             });
-            if (!registered.key || !registered.data) throw Error('未确认 Zotero 条目');
+            if (!localOnly && (!registered.key || !registered.data)) throw Error('未确认 Zotero 条目');
             const current = await call('av', { action: 'get', id: avID });
             const titleColumn = current.av.keyValues.find(column => column.key.name === '题名');
             const boundRow = current.av.keyValues.find(column => column.key.type === 'block')?.values?.find(value => value.block?.id === documentId)?.blockID;
             const currentTitle = titleColumn?.values?.find(value => value.blockID === boundRow)?.text?.content;
-            const fields = { '题名': currentTitle || registered.data.title, '原文哈希': row.sourceSha256, 'Zotero 键': registered.key,
+            const fields = { '题名': currentTitle || registered.data.title, '原文哈希': row.sourceSha256, ...metadata,
+                ...(localOnly ? {} : { 'Zotero 键': registered.key }),
                 '来源MD绝对路径': row.sourcePath, '全文状态': '转换全文已回读；学术证据未自动核定',
                 ...(project.name ? { '所属项目': project.name } : {}), ...(manifest.batchId ? { '导入批次': manifest.batchId } : {}) };
             for (const name of Object.keys(fields)) {
@@ -242,7 +299,8 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
                 if (column) {
                     // 入库元信息只补空，不覆盖已有项目、批次、路径或更强的人工核定状态。
                     const existing = column.values?.find(value => value.blockID === boundRow)?.text?.content;
-                    if (existing && !['原文哈希', 'Zotero 键'].includes(name)) fields[name] = existing;
+                    if (existing && name === 'DOI' && normalizeDoi(existing) === normalizeDoi(fields[name])) fields[name] = existing;
+                    if (existing && !Object.hasOwn(metadata, name) && !['原文哈希', 'Zotero 键'].includes(name)) fields[name] = existing;
                     continue;
                 }
                 await writeLiteratureRecord(call, 'av', { action: 'add_column', avID, keyName: name, keyType: 'text' }, async () => {
@@ -253,9 +311,9 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
             const result = await finalizeLiteratureIngest(call, { documentId, avID, fields }, true);
             entry.rowID = result.rowID;
             entry.avDocumentId = documentId;
-            entry.catalogSync ??= {};
+            if (!localOnly) entry.catalogSync ??= {};
             await persist();
-            await synchronizeCatalogCells({ avID, records: [{ documentId, zoteroKey: registered.key, sourceVersion: row.sourceVersion }],
+            if (!localOnly) await synchronizeCatalogCells({ avID, records: [{ documentId, zoteroKey: registered.key, sourceVersion: row.sourceVersion }],
                 readAv: () => call('av', { action: 'get', id: avID }),
                 readItems: async () => {
                     const latest = await ensure(zoteroConfig, { ...row, zoteroKey: registered.key }, { execute: false });
@@ -272,7 +330,8 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
             const sourceId = entry.sourceId ?? row.sourceId;
             sources.push({ documentId, sourcePath: row.sourcePath, sourceSha256: row.sourceSha256, ...(sourceId ? { sourceId } : {}),
                 ...(row.adoptUploadPath ? { adoptUploadPath: row.adoptUploadPath, adoptUploadSha256: row.adoptUploadSha256 } : {}) });
-            outcomes.push({ sourceSha256: row.sourceSha256, documentId, rowID: entry.rowID, zoteroKey: entry.zoteroKey, local: '已回读' });
+            outcomes.push({ sourceSha256: row.sourceSha256, documentId, rowID: entry.rowID, zoteroKey: entry.zoteroKey, local: '已回读',
+                workId: entry.workId, sourceVersion: entry.sourceVersion, pdfSha256: entry.pdfSha256, pdfHashChecked: entry.pdfHashChecked });
         } catch (error) {
             if (error.code === 'zotero_not_created') entry.zoteroCreateRequested = false;
             entry.localState = '待对账';
@@ -313,7 +372,7 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
     }
     const complete = outcomes.every(item => item.local === '已回读' && !item.translationError)
         && (!project.notebooklm || cloud?.pending === 0 && !cloud.error);
-    return { mode: '执行', complete, outcomes, ...(cloud ? { cloud } : {}) };
+    return { mode: '执行', localOnly, complete, outcomes, ...(cloud ? { cloud } : {}) };
 }
 
 function serviceEnvironment(...hiddenKeys) {
@@ -351,6 +410,7 @@ function parse(argv) {
     for (let i = 0; i < argv.length; i += 1) {
         const flag = argv[i];
         if (flag === '--execute') options.execute = true;
+        else if (flag === '--local-only') options.localOnly = true;
         else if (flag === '--desktop') options.desktop = true;
         else if (flag === '--check-runtime') options.checkRuntime = true;
         else if (['--project', '--manifest', '--mcp-settings', '--zotero-config', '--receipt', '--python', '--profile'].includes(flag) && argv[i + 1]) options[flag.slice(2)] = argv[++i];
@@ -358,8 +418,8 @@ function parse(argv) {
     }
     if (options.checkRuntime && (!options.desktop || options.execute)) throw Error('运行环境检查只支持桌面只读模式');
     if (!options.checkRuntime && (!options.manifest || !options.receipt)) throw Error('须指定批次清单与项目收据');
-    if (!options.desktop && (!options['mcp-settings'] || !options.profile && (!options.project || !options['zotero-config']))) {
-        throw Error('须指定思源连接配置，并选择文献设置或原项目与 Zotero 配置');
+    if (!options.desktop && (!options['mcp-settings'] || !options.profile && !options.project)) {
+        throw Error('须指定思源连接配置，并选择文献设置或项目配置');
     }
     if ((options.desktop || options.profile) && (options.project || options['zotero-config'])) throw Error('不能混用两个项目配置来源');
     return options;
@@ -369,6 +429,7 @@ async function main(argv) {
     const options = parse(argv);
     let project, mcpSettings, zoteroConfig, cloudEnvironment;
     const manifest = options.checkRuntime ? null : await json(options.manifest);
+    const localOnly = options.localOnly || manifest?.localOnly === true;
     if (options.desktop || options.profile) {
         let profile;
         if (options.desktop) {
@@ -383,12 +444,14 @@ async function main(argv) {
             console.log(JSON.stringify(await checkLocalRuntime(profile, { checkManual: true })));
             return;
         }
-        if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(zotero?.apiKeyEnv ?? '')) throw Error('Zotero 密钥环境变量名无效');
-        if (zotero.apiKeyEnv === translation?.apiKeyEnv) throw Error('Zotero 与翻译模型的密钥变量不能相同');
-        await checkLocalRuntime(profile, { requireZotero: true });
-        cloudEnvironment = serviceEnvironment(zotero.apiKeyEnv, translation?.apiKeyEnv);
-        zoteroConfig = { baseUrl: zotero.baseUrl, apiKey: process.env[zotero.apiKeyEnv] };
-        delete process.env[zotero.apiKeyEnv];
+        if (!localOnly) {
+            if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(zotero?.apiKeyEnv ?? '')) throw Error('Zotero 密钥环境变量名无效');
+            if (zotero.apiKeyEnv === translation?.apiKeyEnv) throw Error('Zotero 与翻译模型的密钥变量不能相同');
+            await checkLocalRuntime(profile, { requireZotero: true });
+            cloudEnvironment = serviceEnvironment(zotero.apiKeyEnv, translation?.apiKeyEnv);
+            zoteroConfig = { baseUrl: zotero.baseUrl, apiKey: process.env[zotero.apiKeyEnv] };
+            delete process.env[zotero.apiKeyEnv];
+        }
         project = { siyuan, translation, ...(profile.projectName ? { name: profile.projectName } : {}), ...(notebooklm?.enabled ? { notebooklm: {
             notebookTitle: notebooklm.notebookTitle,
             ...(notebooklm.notebookId ? { notebookId: notebooklm.notebookId } : {}),
@@ -396,7 +459,11 @@ async function main(argv) {
         } } : {}) };
         options.python ??= notebooklm?.python;
     } else {
-        [project, mcpSettings, zoteroConfig] = await Promise.all([options.project, options['mcp-settings'], options['zotero-config']].map(json));
+        [project, mcpSettings] = await Promise.all([options.project, options['mcp-settings']].map(json));
+        if (!localOnly) {
+            if (!options['zotero-config']) throw Error('请提供 Zotero 配置或显式选择 --local-only');
+            zoteroConfig = await json(options['zotero-config']);
+        }
     }
     const receiptFile = path.resolve(options.receipt);
     const lockFile = receiptFile + '.lock';
@@ -415,7 +482,7 @@ async function main(argv) {
                 child.on('exit', code => code === 0 ? resolve() : reject(Error('NotebookLM 上传或回读未完成')));
             });
         };
-        const result = await ingestLiteratureBatch({ project, manifest, mcpSettings, zoteroConfig, receiptFile, execute: options.execute, call, upload });
+        const result = await ingestLiteratureBatch({ project, manifest, mcpSettings, zoteroConfig, receiptFile, execute: options.execute, localOnly, call, upload });
         console.log(JSON.stringify(result, null, 2));
         if (result.complete === false) process.exitCode = 1;
     } finally {

@@ -15,6 +15,8 @@ interface RetrievalArgs {
     types?: Record<string, boolean>;
     subTypes?: Record<string, boolean>;
     candidateSize?: number;
+    localOnly?: boolean;
+    projectId?: string;
     retrievalMode?: 'auto' | 'hybrid' | 'semantic' | 'prior_art';
 }
 
@@ -35,6 +37,35 @@ async function retrieveHybridSemantic(client: SiYuanClient, params: Parameters<t
     }
 }
 
+// 项目词项按路径分窗，向量请求仍只发一次。各窗轮流贡献候选，避免只保留旧资料。
+export const PROJECT_PATH_WINDOW = 100;
+async function keywordWindows(client: SiYuanClient, permMgr: PermissionManager, args: RetrievalArgs,
+    paths: string[] | undefined, candidateSize: number) {
+    const windows = args.projectId && paths?.length
+        ? Array.from({ length: Math.ceil(paths.length / PROJECT_PATH_WINDOW) },
+            (_, i) => paths.slice(i * PROJECT_PATH_WINDOW, (i + 1) * PROJECT_PATH_WINDOW))
+        : [paths];
+    const results = await Promise.allSettled(windows.map(window => keywordSearchWithFallback(client,
+        { query: args.query, paths: window, page: 1, pageSize: candidateSize, types: args.types },
+        result => !!filterFullTextSearchResultByPermission(result, permMgr).blocks?.length,
+        true, args.retrievalMode === 'prior_art' ? priorArtKeywordTokens : undefined)));
+    const failedWindows = results.flatMap((outcome, i) => outcome.status === 'rejected' ? [i + 1] : []);
+    if (!args.projectId && results[0].status === 'rejected') throw results[0].reason;
+    const pages = results.flatMap(outcome => outcome.status === 'fulfilled' ? [outcome.value] : []);
+    const blocks: unknown[] = [];
+    const cap = args.projectId ? Math.min(100, candidateSize * windows.length) : Infinity;
+    const max = Math.max(0, ...pages.map(page => page.result.blocks?.length ?? 0));
+    for (let i = 0; i < max; i++) {
+        for (const page of pages) if (page.result.blocks?.[i]) blocks.push(page.result.blocks[i]);
+    }
+    const truncated = blocks.length > cap || pages.some(({ result }) =>
+        result.pageCount > 1 || result.matchedBlockCount > result.blocks?.length);
+    return {
+        result: { blocks: blocks.slice(0, cap) }, fallback: pages.find(page => page.fallback)?.fallback,
+        window: { count: windows.length, failedWindows, truncated },
+    };
+}
+
 /** 两路召回共享授权及范围过滤，只融合真实块 ID，不把相似度当作证据状态。 */
 export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr: PermissionManager, args: RetrievalArgs, candidateSize: number) {
     const paths = args.paths?.flatMap((path) => !args.notebooks?.length ? [path]
@@ -46,10 +77,8 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
     const hybrid = args.retrievalMode === 'hybrid' || args.retrievalMode === 'prior_art';
     const semanticParams = { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types, subTypes: args.subTypes };
     const [semantic, keyword] = await Promise.allSettled([
-        hybrid ? retrieveHybridSemantic(client, semanticParams) : searchApi.semanticSearchBlock(client, semanticParams),
-        hybrid ? keywordSearchWithFallback(client, { query: args.query, paths, page: 1, pageSize: candidateSize, types: args.types },
-            result => !!filterFullTextSearchResultByPermission(result, permMgr).blocks?.length,
-            true, args.retrievalMode === 'prior_art' ? priorArtKeywordTokens : undefined) : Promise.resolve(null),
+        args.localOnly ? Promise.resolve(null) : hybrid ? retrieveHybridSemantic(client, semanticParams) : searchApi.semanticSearchBlock(client, semanticParams),
+        hybrid ? keywordWindows(client, permMgr, args, paths, candidateSize) : Promise.resolve(null),
     ]);
     const semanticTimedOut = semantic.status === 'rejected'
         && semantic.reason instanceof Error && /timeout/i.test(semantic.reason.message);
@@ -59,9 +88,10 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
     let filteredCount = 0;
     const channelCandidateCounts = { semantic: 0, keyword: 0 };
     const keywordFallback = keyword.status === 'fulfilled' ? keyword.value?.fallback : undefined;
+    const keywordWindow = keyword.status === 'fulfilled' ? keyword.value?.window : undefined;
     const keywordResult = keyword.status === 'fulfilled' ? { ...keyword, value: keyword.value?.result } : keyword;
     for (const [name, outcome] of [['semantic', semantic], ['keyword', keywordResult]] as const) {
-        if (!hybrid && name === 'keyword') continue;
+        if ((!hybrid && name === 'keyword') || (args.localOnly && name === 'semantic')) continue;
         if (outcome.status === 'rejected') {
             diagnostics[name] = name === 'semantic' && semanticTimedOut ? 'timeout_degraded'
                 : outcome.reason instanceof Error && /timeout/i.test(outcome.reason.message) ? 'timeout' : 'error';
@@ -70,7 +100,7 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
         const raw = outcome.value ?? { blocks: [] };
         const result = filterFullTextSearchResultByPermission(raw, permMgr);
         filteredCount += result.filteredOutBlockCount ?? 0;
-        diagnostics[name] = 'ok';
+        diagnostics[name] = name === 'keyword' && keywordWindow?.failedWindows.length ? 'window_failed' : 'ok';
         const seen = new Set<string>();
         (result.blocks ?? []).forEach((value, index) => {
             const block = value as Candidate;
@@ -100,7 +130,8 @@ export async function retrieveKnowledgeCandidates(client: SiYuanClient, permMgr:
             channelCandidateCounts,
             ...(keywordFallback ? { keywordFallback } : {}),
             ...(Object.values(diagnostics).some((state) => state !== 'ok') ? { partial: true } : {}),
-            ...(hybrid ? { fusion: 'reciprocal_rank', fusionConstant: 60 } : {}),
+            ...(args.retrievalMode === 'prior_art' ? { localOnly: !!args.localOnly, keywordWindow } : {}),
+            ...(hybrid && !args.localOnly ? { fusion: 'reciprocal_rank', fusionConstant: 60 } : {}),
         },
     };
 }

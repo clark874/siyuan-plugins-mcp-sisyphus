@@ -48,8 +48,16 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
     const pending = (code: string, id?: string) => unverified.push({ code, id });
     const rows = async (stmt: string, scope: string) => {
         const found: Record<string, string>[] = [];
-        for (let offset = 0; offset < 3000; offset += 60) {
+        for (let offset = 0; offset < 3000 || scope === 'references'; offset += 60) {
             const page = await querySQLWithMeta(client, stmt + ' LIMIT 60 OFFSET ' + offset);
+            if (offset && page.rows.length && scope === 'references') {
+                const row = page.rows[0] as Record<string, string>;
+                const previous = found[found.length - 1];
+                if (row.id < previous.id || (row.id === previous.id && row.target <= previous.target)) {
+                    pending('references_window_changed');
+                    return found;
+                }
+            }
             found.push(...page.rows as Record<string, string>[]);
             if (page.kernelTruncated || page.rows.length < 60) {
                 if (page.kernelTruncated) pending(scope + '_truncated');
@@ -157,6 +165,7 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
     }
     const reuseReadiness = { atoms: atoms.size, withProjectId: 0, withOriginalSource: 0, withConditions: 0, withReusablePart: 0,
         withNonInheritable: 0, withProofOrScript: 0, unreadable: 0, basis: '按可读属性及来源关联统计。证明或脚本定位按登记路径文件名或证明原子的来源范围识别，未验证内容。' };
+    const sourceBasis = { explicit: 0, byPath: 0, scopedReference: 0, mentionOnly: 0, invalidId: 0, outsideArchive: 0, absent: 0 };
     let compiledAtoms = 0;
     for (const id of atoms) {
         const a = attrs[id];
@@ -164,11 +173,22 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
         if (a['custom-verification-stale'] === 'true') report('atom_stale', id);
         // 显式来源优先，禁止同路径旧资料或正文中的普通提及替代失效的来源编号。
         const source = a['custom-source-id']?.trim();
-        const matched = source ? [...archives].filter(s => s === source) : sources.filter(s => refs.some(r => r.id === id && r.target === s));
-        if (!source && !matched.length && paths(id)) {
-            const byPath = sources.filter(s => paths(s) === paths(id));
-            if (byPath.length === 1) matched.push(byPath[0]);
-            else if (byPath.length > 1) pending('ambiguous_source_path', id);
+        const matched: string[] = [];
+        if (source) {
+            if (archives.has(source)) { matched.push(source); sourceBasis.explicit++; }
+            else if (blockId.test(source)) sourceBasis.outsideArchive++;
+            else sourceBasis.invalidId++;
+        } else {
+            const links = sources.filter(s => refs.some(r => r.id === id && r.target === s));
+            const byPath = paths(id) ? sources.filter(s => paths(s) === paths(id)) : [];
+            if (byPath.length === 1) { matched.push(byPath[0]); sourceBasis.byPath++; }
+            else if (links.length === 1 && a['custom-source-range']?.trim() && !paths(id)) {
+                matched.push(links[0]); sourceBasis.scopedReference++;
+            } else {
+                if (byPath.length > 1) pending('ambiguous_source_path', id);
+                if (links.length) sourceBasis.mentionOnly++;
+                else sourceBasis.absent++;
+            }
         }
         matched.forEach(s => { if (sources.includes(s)) compiled.add(s); });
         if (matched.length) compiledAtoms++;
@@ -234,7 +254,7 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
     }
     return { action: args.action, projectId, confirmedIssues, unverified, reuseReadiness,
         ...(args.includeLocalDelta && { localDelta: localDelta ? { ...localDelta, counts, truncated } : { partial: true, unavailable: true } }),
-        coverage: { files, fileBasis: 'registered_manifest', sources: sources.length, sourceEntries: sourceEntries.length,
+        coverage: { files, sourceBasis, referenceRows: refs.length, referencesComplete: !unverified.some(i => i.code.startsWith('references_')), fileBasis: 'registered_manifest', sources: sources.length, sourceEntries: sourceEntries.length,
             catalogRows, atoms: atoms.size, compiledSources: compiled.size, compiledAtoms, hubIndirectReferences: indirect.size,
             relations: edges.length, hubDirectReferences: entry.size, projectionDiagnostics: diagnostics.length, scope: 'readable_project_blocks' },
         repairPlan: [...new Set(confirmedIssues.map(i => i.code))].map(code => ({ code, ids: confirmedIssues.filter(i => i.code === code).map(i => i.id),
