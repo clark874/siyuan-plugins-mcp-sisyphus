@@ -11,7 +11,7 @@ compatibility: "优先使用已连接的 SiYuan Sisyphus MCP；无 MCP 时按随
 命中后按 blockId 回读原文、标题、邻段和截断范围。roleBasis 为 unmarked 表示缺少标注，stale 表示指纹已变。sourceSha256 是登记来源指纹，不一定是 PDF。原件核对优先使用本机已安装的 sisyphus-literature 命令，未安装时可使用接入包中的 python3 scripts/literature-files.py。本机默认清单为用户主目录下的 literature/index.json。仅限本机，不经 MCP 发送原件和本机路径。
 
 - 本机重名用 find --source-sha256 完整指纹，或用 --pdf-sha256、--source-version 缩小范围。存在歧义时不直接核页。从思源正文号回到原件用 find --document-id 文档号 --quote 原文片段。也可用 find --doi 标识、find --title 题名片段、find --text 原文词组 或 find --filename 文件名片段。用参数数组传递引文，切勿拼接成可执行命令。仅得到文件候选时检查哈希及书目。书目未命中再查文件名。
-- 核页需 pdftotext。normalized_page 是规范化整段所在的文件页，fragment_only 仅为局部定位。印刷页码、符号、脚注和公式须回原件核定。无文本层、版本未知或定位冲突时保留缺口。用 literature.get_citations 反查思源使用记录，区分目录引用与实质证据。
+- 核页需 pdftotext。normalized_page 是规范化整段所在的文件页，normalized_span 为相邻两页首尾连续匹配，ordered_fragments 为至少两处同序片段，仍须回看原页。fragment_only 仅为局部定位。印刷页码、符号、脚注和公式须回原件核定。无文本层、版本未知或定位冲突时保留缺口。用 literature.get_citations 反查思源使用记录，区分目录引用与实质证据。
 - 授权管理原文时按指定目录 scan 目录，按批次 register 清单文件，默认只预览，核对后加 --execute。扫描只登记本地位置及指纹。跨目录用 pair 只读查找正文候选。核对来源、版本、附件与项目归属后再组批，含歧义的保留待核。相同内容复用文件，保留不同版本和旧路径，不移动原件。普通查读不写库。
 - 本地导入优先使用接入包的 ingest-literature-batch.mjs --local-only 或清单顶层 localOnly=true，关闭 Zotero、NotebookLM、自动翻译。papers 每条提供 metadata.title、可选 metadata.DOI、sourcePath、sourceSha256、有据的 workId 与 sourceVersion。核对 PDF 时同传 pdfPath、pdfSha256。预检查看 htmlTables 和表格提示，仅导入副本转换可核对的 HTML 文本表。预检后执行，回读思源正文与 AV。将返回的 documentId 按 sourceSha256 回填本机批次，再 register。旧联动模式只在需要且已授权时显式使用。探索新文献按学术检索规程，核验书目使用 citation-check。
 

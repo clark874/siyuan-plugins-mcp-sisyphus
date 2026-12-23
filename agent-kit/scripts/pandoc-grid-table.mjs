@@ -89,7 +89,10 @@ function pipeTable(html) {
             if (/&(?!(?:amp|lt|gt|quot|apos|nbsp);)[a-z][a-z0-9]+;|&#(?:0*124|x0*7c);|&amp;#?\w+;|\x60/i.test(cell[3])) return;
             const value = cell[3].trim().replace(/(?<!\\)\$[^$]+\$|(?<!\\)[|*$_~]/g, text => text.length > 1
                 ? text.replace(/\\?\|/g, bar => bar.length === 2 ? '\\Vert{}' : '\\vert{}') : '\\' + text);
-            grid[index][column] = value + (rowspan * colspan > 1 ? ' 〔合并' + rowspan + '行' + colspan + '列〕' : '');
+            // 思源会在序列化时把格尾反斜杠加倍。用不可见连接符隔开表格分隔符。
+            const safe = value.replace(/(?:\\|&#(?:0*92|x0*5c);)+$/i, tail =>
+                tail.replace(/\\/g, '&#92;') + '\u034f');
+            grid[index][column] = safe + (rowspan * colspan > 1 ? ' 〔合并' + rowspan + '行' + colspan + '列〕' : '');
             column += colspan;
         }
         if (!end || row.slice(end).trim()) return;

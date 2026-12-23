@@ -131,14 +131,33 @@ def locate(pdf, quote):
     whole = [i for i, page in enumerate(pages, 1) if q in page]
     if whole:
         return dict(status='normalized_page' if len(whole) == 1 else 'multiple_pages', filePages=whole)
-    hits = set()
-    for length in (160, 100, 60, 40):
-        for start in range(0, min(len(q), 2000)-length+1, 10):
-            match = [i for i, page in enumerate(pages, 1) if q[start:start+length] in page]
-            if len(match) == 1:
-                hits.add(match[0])
-        if hits:
-            return dict(status='fragment_only', filePages=sorted(hits), chars=length)
+    # 直接检查相邻页边界，避免跨页切点受片段步长限制。
+    spans = []
+    for i, (left, right) in enumerate(zip(pages, pages[1:]), 1):
+        tail = left[-(len(q)-20):]
+        if len(tail) >= 20 and len(right) >= 20 and q in tail + right[:len(q)-20]:
+            spans.append(i)
+    if spans:
+        hits = sorted({page for i in spans for page in (i, i+1)})
+        return dict(status='normalized_span' if len(spans) == 1 else 'multiple_pages', filePages=hits)
+    # 每个片段只能命中一个文件页。页码保留并集，证据强度仅计不重叠的同序片段。
+    anchors, hits = [], set()
+    for start in sorted({*range(0, len(q)-39, 10), len(q)-40}):
+        part = q[start:start+40]
+        matches = [(i, page.find(part)) for i, page in enumerate(pages, 1) if part in page]
+        if len(matches) == 1:
+            page, pos = matches[0]
+            hits.add(page)
+            if not anchors or start >= anchors[-1][0]+40:
+                anchors.append((start, page, pos))
+    if anchors:
+        ordered = all(p < r or (p == r and x+40 <= y)
+                      for (_, p, x), (_, r, y) in zip(anchors, anchors[1:]))
+        if (ordered and len(anchors) >= 2 and max(hits)-min(hits) <= 1
+                and hits == {page for _, page, _ in anchors}):
+            return dict(status='ordered_fragments', filePages=sorted(hits), matchedChars=40*len(anchors),
+                        quoteChars=len(q), fragments=len(anchors))
+        return dict(status='fragment_only', filePages=sorted(hits), chars=40)
     return dict(status='unmatched')
 
 
