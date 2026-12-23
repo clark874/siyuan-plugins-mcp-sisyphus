@@ -68,6 +68,11 @@ def scan(files, roots):
     return dict(scanned=len(seen), skipped=skipped[:10], skippedCount=len(skipped))
 
 
+def same_record(old, row):
+    # 仅允许在其他信息完全不变时，为原先没有 PDF 的正文补配经核验的文件。
+    return old == row or ('pdf' not in old and 'pdf' in row and dict(old, pdf=row['pdf']) == row)
+
+
 def register(db, manifest):
     for r in manifest['papers']:
         meta = r.get('metadata') or r.get('zoteroItem') or {}
@@ -93,17 +98,19 @@ def register(db, manifest):
         # 先在本机登记、再回填思源文档号。只接纳完全一致的未绑定项。
         original = db['papers'].get(row['source'])
         if doc and original:
-            if original != dict(row, documentId=''):
+            if not same_record(original, dict(row, documentId='')):
                 raise ValueError('未绑定正文的版本或归属不符，请先核对')
             del db['papers'][row['source']]
         if not doc:
             bound = [p for p in db['papers'].values() if p['source'] == row['source'] and p['documentId']]
             if bound:
-                if len(bound) == 1 and dict(bound[0], documentId='') == row:
+                if len(bound) == 1 and same_record(dict(bound[0], documentId=''), row):
+                    if 'pdf' in row:
+                        bound[0]['pdf'] = row['pdf']
                     continue
                 raise ValueError('该正文已有文档号，请按文档号复核')
         old = db['papers'].get(key)
-        if old and old != row:
+        if old and not same_record(old, row):
             raise ValueError('登记冲突，须核实版本和归属，既有记录保持不变')
         db['papers'][key] = row
 
@@ -145,10 +152,91 @@ def verified_path(paths, expected, extension):
     return None
 
 
+def pair(db, by_hash):
+    """只在本机生成候选，任何配对都不自动改动原件或登记关系。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from shutil import which
+    if not which('pdftotext'):
+        raise ValueError('配对需要本机 pdftotext')
+    registered = {p['source'] for p in db['papers'].values() if p.get('pdf')}
+    rows, anchors, pdfs, unavailable = {}, {}, [], []
+    for sha, paths in by_hash.items():
+        if any(p.lower().endswith('.pdf') for p in paths):
+            pdfs.append(sha)
+        if sha in registered or not any(p.lower().endswith('.md') for p in paths):
+            continue
+        path = verified_path(by_hash, sha, '.md')
+        row = rows[sha] = dict(sourcePath=path, sourceSha256=sha, matches=[])
+        try:
+            body = compact(Path(path).read_text(encoding='utf-8')) if path else ''
+        except (OSError, UnicodeError):
+            body = ''
+        row['chars'] = len(body)
+        if len(body) < 1200:
+            row['status'] = 'too_short' if path and body else 'unreadable'
+            continue
+        # 正文分十二段，每段取两个探针。同一段最多计一次，不按文件名推断。
+        for j in range(24):
+            start = len(body) * (2*j+1) // 48 - 24
+            sample = body[start:start+48]
+            if len(set(sample)) < 10:
+                continue
+            # 每隔十六字符查一次索引，命中后仍须核对完整的四十八字符。
+            for off in range(16):
+                anchors.setdefault(sample[off:off+16], []).append((sha, j//2, sample, off))
+
+    def inspect(sha):
+        path = verified_path(by_hash, sha, '.pdf')
+        if not path:
+            return sha, 'unreadable', {}
+        try:
+            raw = subprocess.run(['pdftotext', '-enc', 'UTF-8', path, '-'], check=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
+            text = compact(raw.stdout.decode('utf-8', 'replace'))
+        except (subprocess.SubprocessError, OSError):
+            return sha, 'extraction_failed', {}
+        if not text:
+            return sha, 'no_text', {}
+        hits = {}
+        for i in range(0, len(text)-15, 16):
+            for source, zone, sample, off in anchors.get(text[i:i+16], ()):
+                if i >= off and text.startswith(sample, i-off):
+                    hits.setdefault(source, {}).setdefault(zone, i-off)
+        matches = {}
+        for source, zones in hits.items():
+            if len(zones) < 2:
+                continue
+            pos = [zones[z] for z in sorted(zones)]
+            strong = (len(zones) >= 6 and len({z//4 for z in zones}) == 3
+                      and all(a < b for a, b in zip(pos, pos[1:]))
+                      and pos[-1] - pos[0] >= len(text)*.5
+                      and .72 <= rows[source]['chars']/len(text) <= 1.38)
+            matches[source] = dict(pdfPath=path, pdfSha256=sha, zones=len(zones),
+                                   pdfChars=len(text), strong=strong)
+        return sha, None, matches
+
+    if anchors:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for sha, error, matches in pool.map(inspect, pdfs):
+                if error:
+                    unavailable.append(dict(pdfSha256=sha, reason=error))
+                for source, match in matches.items():
+                    rows[source]['matches'].append(match)
+    for row in rows.values():
+        matches = row['matches']
+        matches.sort(key=lambda m: -m['zones'])
+        row.setdefault('status', 'unmatched' if not matches else 'ambiguous' if len(matches) > 1
+                       else 'candidate' if matches[0]['strong'] else 'review')
+    return dict(readOnly=True, pdfs=len(pdfs), inspected=len(pdfs) if anchors else 0,
+                unavailable=unavailable, candidates=list(rows.values()))
+
+
 def find(db, args):
     by_hash = {}
     for path, info in db['files'].items():
         by_hash.setdefault(info['sha256'], []).append(path)
+    if args.action == 'pair':
+        return pair(db, by_hash)
     if args.filename:
         matches = [dict(path=p, sha256=v['sha256']) for p, v in db['files'].items()
                    if norm(args.filename) in norm(Path(p).name)]
@@ -156,7 +244,17 @@ def find(db, args):
     ids = [p for p in db['papers'].values() if (not args.doi or doi(args.doi) == p['doi'])
            and (not args.document_id or p['documentId'] == args.document_id)
            and (not args.title or norm(args.title) in norm(p['title']))
+           and (not args.source_sha256 or p['source'] == args.source_sha256.lower())
+           and (not args.pdf_sha256 or p.get('pdf') == args.pdf_sha256.lower())
+           and (not args.source_version or p['version'] == args.source_version.strip())
            and (not args.project or norm(args.project) in [norm(t) for t in p['projects']])]
+    # 先选本再取证，不能用某版本缺词或缺文件推断另一版本就是目标。
+    unique = len(ids) == 1 and bool(args.document_id or args.doi or args.title or args.source_sha256
+                                   or args.pdf_sha256 or args.source_version)
+    if args.quote and ids and not unique:
+        return dict(status='ambiguous', count=len(ids), papers=ids[args.offset:args.offset+args.limit],
+                    nextOffset=args.offset + args.limit if args.offset + args.limit < len(ids) else None,
+                    hint='请按完整 --source-sha256 或 --document-id 选定唯一正文再核页')
     omitted = 0
     if args.text:
         results = []
@@ -178,9 +276,6 @@ def find(db, args):
                     break
         ids = results
     out = []
-    unique = len(ids) == 1 and (args.document_id or args.doi or args.title)
-    if args.quote and not unique:
-        raise ValueError('请用文档编号或书目限定唯一正文后再核页')
     for row in ids[args.offset:args.offset+args.limit]:
         item = dict(row)
         for kind in ('source', 'pdf'):
@@ -216,8 +311,9 @@ def main():
             cmd.add_argument('roots', type=Path, nargs='+')
         else:
             cmd.add_argument('manifest', type=Path)
+    sub.add_parser('pair', help='跨目录核对正文，只输出配对候选')
     cmd = sub.add_parser('find')
-    for field in ('doi', 'document-id', 'title', 'project', 'filename', 'quote', 'text'):
+    for field in ('doi', 'document-id', 'title', 'project', 'filename', 'quote', 'text', 'source-sha256', 'pdf-sha256', 'source-version'):
         cmd.add_argument('--'+field)
     cmd.add_argument('--offset', type=int, default=0)
     cmd.add_argument('--limit', type=int, default=10)
@@ -229,12 +325,19 @@ def main():
     db = json.loads(before) if before is not None else dict(schema=1, papers={}, files={})
     if db['schema'] != 1:
         raise ValueError('清单版本或路径不支持')
-    if args.action == 'find':
+    if args.action in ('find', 'pair'):
         if before is None:
             raise ValueError('本机尚未建立清单')
-        if not (0 < args.limit <= 100 and args.offset >= 0) or (args.filename and any(
-                (args.doi, args.document_id, args.title, args.project, args.quote, args.text))):
-            raise ValueError('分页或文件名组合条件无效')
+        if args.action == 'find':
+            for value in (args.source_sha256, args.pdf_sha256):
+                if value is not None and not re.fullmatch('[a-fA-F0-9]{64}', value):
+                    ap.error('选本必须提供完整的 64 位十六进制 SHA-256')
+            if args.source_version is not None and not args.source_version.strip():
+                ap.error('正文版本不能为空')
+            if not (0 < args.limit <= 100 and args.offset >= 0) or (args.filename and any(
+                    (args.doi, args.document_id, args.title, args.project, args.quote, args.text,
+                     args.source_sha256, args.pdf_sha256, args.source_version))):
+                ap.error('分页或文件名组合条件无效')
         result = find(db, args)
     else:
         result = {}

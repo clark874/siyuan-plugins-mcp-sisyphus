@@ -53,6 +53,90 @@ export function findPandocGridTableLine(markdown) {
     return found?.kind === 'Pandoc 网格表格' ? found.line : null;
 }
 
+// 只接收可逐格核对的文本表。未识别的标签、属性和重叠区域原样交给入库预检拒绝。
+function pipeTable(html) {
+    const rows = [], spans = /\s+(rowspan|colspan)\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/gi;
+    const rest = html.replace(/<\/?(?:thead|tbody|tfoot)\s*>/gi, '').replace(/<tr\s*>([\s\S]*?)(?:<\/tr\s*>|$)/gi, (_, row) => {
+        rows.push(row);
+        return '';
+    });
+    if (rest.trim() || !rows.length) return;
+    const grid = rows.map(() => []);
+    let width = 0;
+    for (const [index, row] of rows.entries()) {
+        const cells = /<(td|th)\b([^<>]*)>((?:[^<\r\n]|<br\s*\/?>)*)<\/\1\s*>/gi;
+        let column = 0, end = 0;
+        for (const cell of row.matchAll(cells)) {
+            if (row.slice(end, cell.index).trim() || cell[2].replace(spans, '').trim()) return;
+            end = cell.index + cell[0].length;
+            const size = {};
+            for (const [_, key, a, b, c] of cell[2].matchAll(spans)) {
+                const name = key.toLowerCase();
+                if (name in size) return;
+                size[name] = Number(a ?? b ?? c);
+            }
+            const { rowspan = 1, colspan = 1 } = size;
+            while (grid[index][column] !== undefined) column++;
+            width = Math.max(width, column + colspan);
+            if (!rowspan || !colspan || index + rowspan > rows.length || width * rows.length > 100000) return;
+            for (let i = index; i < index + rowspan; i++) {
+                for (let j = column; j < column + colspan; j++) {
+                    if (grid[i][j] !== undefined) return;
+                    grid[i][j] = '';
+                }
+            }
+            // 思源导出行内公式会去掉竖线前的转义符，改用等价的 TeX 命令。
+            if (/&(?!(?:amp|lt|gt|quot|apos|nbsp);)[a-z][a-z0-9]+;|&#(?:0*124|x0*7c);|&amp;#?\w+;|\x60/i.test(cell[3])) return;
+            const value = cell[3].trim().replace(/(?<!\\)\$[^$]+\$|(?<!\\)[|*$_~]/g, text => text.length > 1
+                ? text.replace(/\\?\|/g, bar => bar.length === 2 ? '\\Vert{}' : '\\vert{}') : '\\' + text);
+            grid[index][column] = value + (rowspan * colspan > 1 ? ' 〔合并' + rowspan + '行' + colspan + '列〕' : '');
+            column += colspan;
+        }
+        if (!end || row.slice(end).trim()) return;
+    }
+    const lines = grid.map(row => '| ' + Array.from({ length: width }, (_, j) => row[j] ?? '〔原表缺格〕').join(' | ') + ' |');
+    lines.splice(1, 0, '|' + '---|'.repeat(width));
+    return '\n' + lines.join('\n') + '\n';
+}
+
+/** 仅转换文献导入副本。原件与登记指纹保持一致，普通 Markdown 写入仍沿用原检查。 */
+export function convertLiteratureTables(markdown) {
+    let count = 0, figureTables = 0;
+    const lines = tableLines(markdown);
+    const result = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        // 仅隔离转换器紧接图像输出的折叠估读表，不能当成论文原表。
+        if (!line.code && /^!\[\]\(images\/[a-f0-9]{64}\.jpg\)$/.test(line.source)
+            && lines[i + 1]?.source === '' && lines[i + 2]?.source === '<details>'
+            && /^<summary>(boxplot|contour|heatmap|line)<\/summary>$/.test(lines[i + 3]?.source)) {
+            let end = i + 4;
+            while (end < lines.length && /^(?:\|.*\|\s*)?$/.test(lines[end].source)) end++;
+            const table = lines.slice(i + 4, end).map(item => item.source).join('\n');
+            if (lines[end]?.source === '</details>' && readMarkdownTables(table).length === 1) {
+                result.push(line.source, '', '〔图像附属估读表未纳入正文，参见原始 PDF〕');
+                figureTables++;
+                i = end;
+                continue;
+            }
+        }
+        if (!line.code && /^\s*<table\s*>/i.test(line.source)) {
+            let end = i;
+            while (end < lines.length && !lines[end].code && !/<\/table\s*>/i.test(lines[end].source)) end++;
+            const table = lines.slice(i, end + 1).map(item => item.source).join('\n').trim();
+            const converted = /<\/table\s*>$/i.test(table) && pipeTable(table.replace(/^<table\s*>|<\/table\s*>$/gi, ''));
+            if (converted) {
+                result.push(converted);
+                count++;
+                i = end;
+                continue;
+            }
+        }
+        result.push(line.source);
+    }
+    return { markdown: count || figureTables ? result.join('\n') : markdown, count, figureTables };
+}
+
 function tableCells(line) {
     let text = line.trim();
     const start = line.length - line.trimStart().length + Number(text.startsWith('|'));

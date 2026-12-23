@@ -73,6 +73,30 @@ describe('思源文献库', () => {
         expect(request.mock.calls.every(([endpoint]) => endpoint === '/api/query/sql')).toBe(true);
     });
 
+    it('超时只重查原范围的两个子窗，续读内核后页并回报恢复结果', async () => {
+        const { permissions, request } = fixture();
+        vi.mocked(avHandlers.extractAvRowLookup).mockReturnValueOnce({ rows: [
+            { rowID: 'row', sourceBlockID: doc }, { rowID: 'row2', sourceBlockID: catalog },
+        ] } as never);
+        const search = vi.fn(async (endpoint: string, args: { stmt?: string; paths?: string[]; page?: number }) => {
+            if (args.stmt?.includes("type='d'")) return [{ id: doc, path, box }, { id: catalog, path: '/乙.sy', box }];
+            if (endpoint !== '/api/search/fullTextSearchBlock') return request(endpoint, args);
+            if (args.paths!.length === 2) throw Error('Request timeout after 5000ms');
+            if (args.paths![0] === box + '/乙.sy') return { pageCount: 0, blocks: [] };
+            return { pageCount: 2, blocks: [{ id: args.page === 1 ? catalog : block }] };
+        });
+        const result = await callLiteratureTool(createMockClient({ request: search }),
+            { action: 'find_evidence', query: '结果' }, buildDefaultToolConfig().literature, permissions);
+        expect(search.mock.calls.flatMap(([, a]) => a.paths ? [[a.paths, a.page]] : [])).toEqual([
+            [[box + path, box + '/乙.sy'], 1], [[box + path], 1], [[box + path], 2], [[box + '/乙.sy'], 1],
+        ]);
+        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({
+            partial: false, evidence: [{ blockId: block }],
+            retrieval: { lexicalFailures: 0, lexicalRetries: 1, lexicalRecovered: 1, lexicalIssues: { timeout: 1 },
+                failedDocuments: [], recallMayHaveMore: false },
+        });
+    });
+
     it('六篇十八块全部进入分批精排，输出可翻页且批次失败保留召回顺序', async () => {
         const documents = Array.from({ length: 6 }, (_, i) => ({
             id: `20261105000000-doc000${i}`, box, path: `/论文${i}.sy`, content: `论文${i}`, updated: '20261105000000',

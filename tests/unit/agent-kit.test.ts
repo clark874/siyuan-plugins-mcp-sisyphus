@@ -416,7 +416,11 @@ it('本地原文预览与续接不调用外部服务，版本冲突时先停止'
 });
 
 it('落库表格逐格验收保留符号并拒绝数值变更或表格拆段', async () => {
-    const { assertMarkdownTablesMatch, findUnsupportedTable } = await import(path.join(root, 'agent-kit/scripts/pandoc-grid-table.mjs'));
+    const { convertLiteratureTables, assertMarkdownTablesMatch, findUnsupportedTable } = await import(path.join(root, 'agent-kit/scripts/pandoc-grid-table.mjs'));
+    const html = convertLiteratureTables('<table><tr><th>指标</th><th>值</th></tr><tr><td rowspan="2">甲</td><td>−1</td></tr><tr><td>2</td></tr></table>');
+    expect(html.count).toBe(1);
+    expect(assertMarkdownTablesMatch(html.markdown, '| 指标 | 值 |\n|---|---|\n| 甲 〔合并2行1列〕 | −1 |\n| | 2 |')).toBe(1);
+    expect(convertLiteratureTables('<table><tr><td>&#124;</td></tr></table>').count).toBe(0);
     const source = '| **变量** | 效应 |\n|---|---|\n| 水支出 | −0.505\\*<br />\\<0.001 |';
     const stored = '| **变量** | {: style="text-align:center;"}效应 |\n|---|---|\n| 水支出 | {: style="text-align:center;"}−0.505\\*<br />\\<0.001 |\n{: id="20261112000000-aaaaaaa"}';
     expect(assertMarkdownTablesMatch(source, stored)).toBe(1);

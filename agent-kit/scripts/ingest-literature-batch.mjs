@@ -11,7 +11,7 @@ import { ensureZoteroItem } from './register-literature-zotero.mjs';
 import { projectRecord, synchronizeCatalogCells } from './sync-literature-catalog.mjs';
 import { translateLiterature } from './translate-literature.mjs';
 import { mcpConnection } from './tag-literature-roles.mjs';
-import { assertMarkdownTablesMatch } from './pandoc-grid-table.mjs';
+import { assertMarkdownTablesMatch, convertLiteratureTables } from './pandoc-grid-table.mjs';
 import { lintMarkdown } from './markdown-lint.mjs';
 
 const runLocal = promisify(execFile);
@@ -193,15 +193,15 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
             for await (const chunk of createReadStream(row.pdfPath)) hash.update(chunk);
             if (hash.digest('hex') !== row.pdfSha256) throw Error('PDF 哈希与登记值不一致');
         }
-        const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        const { markdown: source, count: htmlTables, figureTables } = convertLiteratureTables(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
         const diagnostics = lintMarkdown(source);
         const issue = diagnostics.find(diagnostic => diagnostic.severity === 'error');
         if (issue) {
             const counts = 'expectedColumns' in issue ? `预期 ${issue.expectedColumns} 列，实际 ${issue.actualColumns} 列。` : '';
-            throw Object.assign(Error(`警告：${issue.hint}（${row.sourcePath}，原始 Markdown 第 ${issue.line} 行第 ${issue.column} 列）。整批停止录入。${counts}\n${issue.snippet}`),
+            throw Object.assign(Error(`警告：${issue.hint}（${row.sourcePath}，${htmlTables || figureTables ? '转换后' : '原始'} Markdown 第 ${issue.line} 行第 ${issue.column} 列）。整批停止录入。${counts}\n${issue.snippet}`),
                 { sourcePath: row.sourcePath, diagnostics });
         }
-        sourceBodies.push({ row, source });
+        sourceBodies.push({ row, source, htmlTables, figureTables });
     }
     const { notebook, parentID, avID } = project.siyuan;
     const cloudTarget = project.notebooklm;
@@ -222,7 +222,7 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
     const cell = (name, rowID) => cols.get(name)?.values?.find(value => value.blockID === rowID)?.text?.content ?? '';
     const prepared = [];
     // 先检查整个清单的已登记身份，再产生任何外部写入。
-    for (const { row, source } of sourceBodies) {
+    for (const { row, source, htmlTables, figureTables } of sourceBodies) {
         if (row.adoptUploadPath && digest(await readFile(row.adoptUploadPath)) !== row.adoptUploadSha256) throw Error('历史上传副本已变化');
         const body = source
             .replace(/!\[([^\]]*)\]\([^)]*\)/g, '[原文图像位置：$1；参见原始 PDF]')
@@ -265,18 +265,18 @@ export async function ingestLiteratureBatch({ project, manifest, mcpSettings, zo
         const plan = localOnly ? { key: entry.zoteroKey ?? null }
             : await ensure(zoteroConfig, { ...checked, createRequested: entry.zoteroCreateRequested }, { execute: false });
         if (plan.key && bound && cell('Zotero 键', bound.blockID) && cell('Zotero 键', bound.blockID) !== plan.key) throw Error('已登记的 Zotero 键不一致');
-        prepared.push({ row: checked, body, entry, plan, metadata });
+        prepared.push({ row: checked, body, entry, plan, metadata, htmlTables, figureTables });
     }
-    if (!execute) return { mode: '预览', localOnly, papers: prepared.map(({ row, entry, plan, metadata }) => ({ sourcePath: row.sourcePath,
+    if (!execute) return { mode: '预览', localOnly, papers: prepared.map(({ row, entry, plan, metadata, htmlTables, figureTables }) => ({ sourcePath: row.sourcePath, htmlTables, figureTables,
         sourceSha256: row.sourceSha256, sourceVersion: row.sourceVersion ?? metadata['正文版本'], pdfSha256: row.pdfSha256,
         pdfHashChecked: Boolean(row.pdfPath), workId: row.workId,
         operation: entry.documentId ? entry.avDocumentId ? '回读已绑定正文' : '绑定已有正文' : '新增正文',
         documentId: entry.documentId ?? null, zoteroKey: plan.key, cloudRequested: Boolean(project.notebooklm), translationRequested: project.translation?.mode === 'automatic' })) };
 
     const sources = [], outcomes = [];
-    for (const { row, body, entry, plan, metadata } of prepared) {
+    for (const { row, body, entry, plan, metadata, htmlTables, figureTables } of prepared) {
         receipt.papers[row.sourceSha256] = entry;
-        Object.assign(entry, { sourcePath: row.sourcePath, title: row.zoteroItem.title, doi: normalizeDoi(row.zoteroItem.DOI) || entry.doi,
+        Object.assign(entry, { sourcePath: row.sourcePath, htmlTables, figureTables, title: row.zoteroItem.title, doi: normalizeDoi(row.zoteroItem.DOI) || entry.doi,
             sourceVersion: row.sourceVersion ?? metadata['正文版本'] ?? entry.sourceVersion,
             pdfSha256: row.pdfSha256 ?? entry.pdfSha256, pdfHashChecked: Boolean(row.pdfPath), workId: row.workId ?? entry.workId });
         try {

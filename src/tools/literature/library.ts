@@ -140,23 +140,64 @@ function weave<T>(left: T[], right: T[]) {
 }
 
 async function lexicalIds(client: SiYuanClient, terms: string[], papers: Paper[], pageSize: number) {
-    const results = [];
+    const scores = new Map<string, number>();
     const failedDocuments = new Set<string>();
-    // 全库路径过多时按文档分窗，避免放宽到整个笔记本。失败只影响所在窗口。
+    const issues: Record<string, number> = {};
+    const deadline = Date.now() + 24000;
+    let retries = 0, recovered = 0, failed = 0;
+
+    async function read(part: Paper[], query: string, retry = true): Promise<{ ids: Set<string>; complete: boolean }> {
+        const ids = new Set<string>();
+        const paths = pathsFor(part);
+        let reason = 'page_limit';
+        let expected = false;
+        for (let page = 1; page <= 8; page++) {
+            if (Date.now() >= deadline) { reason = 'time_limit'; break; }
+            try {
+                const data = await fullTextSearchBlock(client, { query, paths, page, pageSize });
+                if (!Array.isArray(data?.blocks)) { reason = 'invalid_response'; break; }
+                const before = ids.size;
+                const hits = kernelIds(data);
+                hits.forEach(id => ids.add(id));
+                // 思源按文档分组时一页可展开超过 pageSize 个块，页数优先于块数。
+                const more = Number.isFinite(data.pageCount) ? page < data.pageCount
+                    : Number.isFinite(data.matchedBlockCount) ? ids.size < data.matchedBlockCount : undefined;
+                if (ids.size === before && (expected || more || hits.length)) { reason = 'page_stalled'; break; }
+                if (!(more ?? hits.length >= pageSize)) return { ids, complete: true };
+                expected = more === true;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : '';
+                reason = /timeout/i.test(message) ? 'timeout' : /^HTTP error: 4/.test(message) ? 'request_denied'
+                    : message.startsWith('SiYuan API error:') ? 'kernel_error' : 'request_failed';
+                break;
+            }
+        }
+        // 不回显内核原始错误。只对失败的词项缩窗一次，保留已取得的页，按块去重。
+        issues[reason] = (issues[reason] ?? 0) + 1;
+        if (retry && !['request_denied', 'page_limit', 'time_limit'].includes(reason) && Date.now() < deadline) {
+            retries++;
+            const half = Math.ceil(part.length / 2);
+            let complete = true;
+            for (let i = 0; i < part.length; i += half) {
+                const child = await read(part.slice(i, i + half), query, false);
+                child.ids.forEach(id => ids.add(id));
+                complete &&= child.complete;
+            }
+            if (complete) recovered++;
+            return { ids, complete };
+        }
+        failed++;
+        part.forEach(doc => failedDocuments.add(doc.documentId));
+        return { ids, complete: false };
+    }
+
     for (let i = 0; i < papers.length; i += 25) {
         const part = papers.slice(i, i + 25);
-        const paths = pathsFor(part);
-        const batch = await Promise.allSettled(terms.map(query => fullTextSearchBlock(client, { query, paths, page: 1, pageSize })));
-        if (batch.some(item => item.status === 'rejected')) part.forEach(doc => failedDocuments.add(doc.documentId));
-        results.push(...batch);
+        const batch = await Promise.all(terms.map(query => read(part, query)));
+        for (const { ids } of batch) [...ids].forEach((id, rank) => scores.set(id, (scores.get(id) ?? 0) + 1 / (61 + rank)));
     }
-    const scores = new Map<string, number>();
-    for (const data of results) if (data.status === 'fulfilled') kernelIds(data.value)
-        .forEach((id, rank) => scores.set(id, (scores.get(id) ?? 0) + 1 / (61 + rank)));
     return { failedDocuments: [...failedDocuments], ids: [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id),
-        failed: results.filter(outcome => outcome.status === 'rejected').length,
-        pageTruncated: results.some(outcome => outcome.status === 'fulfilled' &&
-            (kernelIds(outcome.value).length >= pageSize || Number(outcome.value?.matchedBlockCount) > kernelIds(outcome.value).length)) };
+        failed, retries, recovered, issues };
 }
 
 export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMgr, rawArgs }) => {
@@ -171,7 +212,7 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
             retrieval: { ...payload.retrieval, roleScheme: literatureRoleScheme } });
     if (!catalogs.length) return result(args.catalogBlockId ? 'catalog_not_found' : 'catalog_missing', { catalogs: [] });
     const doi = args.doi ?? (args.query && /^10\.\d{4,9}\/\S+$/.test(doiOf(args.query)) ? args.query : undefined);
-    const exact = Boolean(args.documentId || doi || args.title || args.zoteroKey);
+    const exact = Boolean(args.documentId || doi || args.title || args.zoteroKey || args.sourceSha256 || args.pdfSha256 || args.sourceVersion);
     const limit = args.limit ?? 20;
     const offset = args.offset ?? 0;
     if (catalogs.length > 1 && !exact && !project && !args.titleContains) return result('catalog_selection_required', { catalogs });
@@ -186,6 +227,9 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
             && (!args.documentId || paper.documentId === args.documentId)
             && (!doi || doiOf(paper.doi) === doiOf(doi))
             && (!args.title || normalized(paper.title) === normalized(args.title))
+            && (!args.sourceSha256 || paper.sourceSha256 === args.sourceSha256.toLowerCase())
+            && (!args.pdfSha256 || paper.pdfSha256 === args.pdfSha256.toLowerCase())
+            && (!args.sourceVersion || paper.version.trim() === args.sourceVersion)
             && (!args.titleContains || normalized(paper.title).includes(normalized(args.titleContains)))
             && (!args.zoteroKey || normalized(paper.zoteroKey) === normalized(args.zoteroKey))
             && (!args.author || normalized(paper.author).includes(normalized(args.author)))
@@ -309,10 +353,12 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
         catalog, papers: papers.filter(paper => (exact || outputDocuments.has(paper.documentId)) && permMgr.canRead(paper.box)).map(publicPaper), evidence,
         offset, totalCandidates: ranked.length, hasMore, nextOffset: hasMore ? offset + limit : null,
         partial: Boolean(lexicalFailures) || semanticIncomplete || rerankPartial || readbackIncomplete,
-        retrieval: { semantic: vectorStatus, ...(vectorCoverage ? { vectorCoverage } : {}), rerank, lexicalFailures, failedDocuments: initial.failedDocuments,
+        retrieval: { semantic: vectorStatus, ...(vectorCoverage ? { vectorCoverage } : {}), rerank, lexicalFailures,
+            failedDocuments: initial.failedDocuments.filter(id => permMgr.canRead(byDocument.get(id)!.box)),
+            lexicalRetries: initial.retries, lexicalRecovered: initial.recovered, lexicalIssues: initial.issues,
             candidateCount: candidates.length, filteredByContentRole: scoped.length - candidates.length,
             candidateDocuments: new Set(candidates.map(row => row.root_id)).size,
             inspectedDocuments: outputDocuments.size, scopeDocuments: byDocument.size, pageSize,
-            recallMayHaveMore: initial.pageTruncated || vectorPageTruncated,
+            recallMayHaveMore: Boolean(lexicalFailures) || vectorPageTruncated,
             paginationScope: 'recalled_candidates', coverage: 'bounded_retrieval_pages' } });
 };
