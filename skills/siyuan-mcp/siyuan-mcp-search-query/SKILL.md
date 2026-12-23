@@ -8,7 +8,7 @@ compatibility: "优先使用已连接的 SiYuan Sisyphus MCP；无 MCP 时按随
 
 Search to identify candidates, read the target by ID or path, and only then edit. Use explicit pagination for repeatable results.
 
-撰写新颖性主张前，先用 `search.knowledge(retrievalMode="prior_art")` 核查已有成果。`query` 写拟议主张，`notebooks` 或 `paths` 限定项目。回读核验状态、凭据、接替关系及原块，比较假设和范围。该模式按配置访问向量服务，覆盖召回窗口内有核验凭据的块，空结果不足以建立新颖性结论。
+撰写新颖性主张前，先用 `search.knowledge(retrievalMode="prior_art")` 核查已有成果。`query` 写拟议主张，`notebooks` 或 `paths` 限定项目。回读核验状态、凭据、接替关系及原块，比较假设和范围。该模式按配置访问向量服务，覆盖召回窗口内有核验凭据的块，空结果不足以建立新颖性结论。查看 priorArt.unverifiedLeads 定位未核验原文，不得视为已验证结论。项目完整性检查用 sourceReview 按原因分组，普通提及不可代替原始来源。
 
 跨文档全文定位用 `search.fulltext`，Markdown 原行匹配用 `fs.search`。多词关键词首窗为空时可回退到字面词元 OR。检查 `matchedTokens`、`unmatchedTokens`、`confidence` 与 `keywordFallback`，把未命中写成查询结果；必要时换核心术语、别名或缩减限定条件。需要逐条检查重复正文时设 `dedupe=false`。
 

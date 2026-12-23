@@ -53,7 +53,7 @@ project.snapshot 的默认摘要用于发现当前状态、工作线和来源入
 
 ## Agent 自主核查
 
-查旧成果先用 search.knowledge 的 retrievalMode=prior_art、projectId 和 localOnly=true。检查 priorArt.scope、各通道截断和核验分组，按 nextProjectPathCursor 作为 projectPathCursor 续查。只取 data 会漏掉来源核对组与限制。查已有论文或原文段落优先走 literature.find_evidence，需要本机回页时按文献规程使用 sisyphus-literature。项目没有返回目录时再查可读全局目录。
+查旧成果先用 search.knowledge 的 retrievalMode=prior_art、projectId 和 localOnly=true。分别回读 priorArt.precedents（执行或证据核验）、sourceCheckedPrecedents（仅核来源）和 unverifiedLeads（待核原文线索）。不要用待核线索证明先例。检查 priorArt.scope、各通道截断和核验分组，按 nextProjectPathCursor 作为 projectPathCursor 续查。只取 data 会漏掉来源核对组与限制。查已有论文或原文段落优先走 literature.find_evidence，需要本机回页时按文献规程使用 sisyphus-literature。项目没有返回目录时再查可读全局目录。
 
 科研核验按录入契约末节执行。快速核对用 project.paper_manifest 传 compact=true、taskOffset 和 taskLimit，按 audit.nextTaskOffset 继续。完整裁决和证据图回读完整清单。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
 
@@ -100,7 +100,7 @@ name 是确定地址，必须读到承担回答的正文；标题锚点、数据
 命中后按 blockId 回读原文、标题、邻段和截断范围。roleBasis 为 unmarked 表示缺少标注，stale 表示指纹已变。sourceSha256 是登记来源指纹，不一定是 PDF。原件核对优先使用本机已安装的 sisyphus-literature 命令，未安装时可使用接入包中的 python3 scripts/literature-files.py。本机默认清单为用户主目录下的 literature/index.json。仅限本机，不经 MCP 发送原件和本机路径。
 
 - 本机重名用 find --source-sha256 完整指纹，或用 --pdf-sha256、--source-version 缩小范围。存在歧义时不直接核页。从思源正文号回到原件用 find --document-id 文档号 --quote 原文片段。也可用 find --doi 标识、find --title 题名片段、find --text 原文词组 或 find --filename 文件名片段。用参数数组传递引文，切勿拼接成可执行命令。仅得到文件候选时检查哈希及书目。书目未命中再查文件名。
-- 核页需 pdftotext。normalized_page 是规范化整段所在的文件页，normalized_span 为相邻两页首尾连续匹配，ordered_fragments 为至少两处同序片段，仍须回看原页。fragment_only 仅为局部定位。印刷页码、符号、脚注和公式须回原件核定。无文本层、版本未知或定位冲突时保留缺口。用 literature.get_citations 反查思源使用记录，区分目录引用与实质证据。
+- 核页需 pdftotext。normalized_page 是规范化整段所在的文件页，normalized_span 为相邻两页首尾连续匹配，ordered_fragments 为至少两处同序片段，仍须回看原页。formulaExcluded 为真时仅匹配公式周围的文字，公式未核。fragment_only 仅为局部定位。印刷页码、符号、脚注和公式须回原件核定。无文本层、版本未知或定位冲突时保留缺口。用 literature.get_citations 反查思源使用记录，区分目录引用与实质证据。
 - 授权管理原文时按指定目录 scan 目录，按批次 register 清单文件，默认只预览，核对后加 --execute。扫描只登记本地位置及指纹。跨目录用 pair 只读查找正文候选。核对来源、版本、附件与项目归属后再组批，含歧义的保留待核。相同内容复用文件，保留不同版本和旧路径，不移动原件。普通查读不写库。
 - 本地导入优先使用接入包的 ingest-literature-batch.mjs --local-only 或清单顶层 localOnly=true，关闭 Zotero、NotebookLM、自动翻译。papers 每条提供 metadata.title、可选 metadata.DOI、sourcePath、sourceSha256、有据的 workId 与 sourceVersion。核对 PDF 时同传 pdfPath、pdfSha256。预检查看 htmlTables 和表格提示，仅导入副本转换可核对的 HTML 文本表。预检后执行，回读思源正文与 AV。将返回的 documentId 按 sourceSha256 回填本机批次，再 register。旧联动模式只在需要且已授权时显式使用。探索新文献按学术检索规程，核验书目使用 citation-check。
 
@@ -898,7 +898,7 @@ SQL 结果是待审查候选，不是语义裁决。被引用、入度高或正�
         defaultPrompt: 'Use $NAME to find and query the requested SiYuan knowledge.',
         body: `Search to identify candidates, read the target by ID or path, and only then edit. Use explicit pagination for repeatable results.
 
-撰写新颖性主张前，先用 \`search.knowledge(retrievalMode="prior_art")\` 核查已有成果。\`query\` 写拟议主张，\`notebooks\` 或 \`paths\` 限定项目。回读核验状态、凭据、接替关系及原块，比较假设和范围。该模式按配置访问向量服务，覆盖召回窗口内有核验凭据的块，空结果不足以建立新颖性结论。
+撰写新颖性主张前，先用 \`search.knowledge(retrievalMode="prior_art")\` 核查已有成果。\`query\` 写拟议主张，\`notebooks\` 或 \`paths\` 限定项目。回读核验状态、凭据、接替关系及原块，比较假设和范围。该模式按配置访问向量服务，覆盖召回窗口内有核验凭据的块，空结果不足以建立新颖性结论。查看 priorArt.unverifiedLeads 定位未核验原文，不得视为已验证结论。项目完整性检查用 sourceReview 按原因分组，普通提及不可代替原始来源。
 
 跨文档全文定位用 \`search.fulltext\`，Markdown 原行匹配用 \`fs.search\`。多词关键词首窗为空时可回退到字面词元 OR。检查 \`matchedTokens\`、\`unmatchedTokens\`、\`confidence\` 与 \`keywordFallback\`，把未命中写成查询结果；必要时换核心术语、别名或缩减限定条件。需要逐条检查重复正文时设 \`dedupe=false\`。
 

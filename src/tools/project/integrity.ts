@@ -17,7 +17,16 @@ export const AuditIntegritySchema = z.object({
     sourcePaths: z.array(z.string().min(1)).max(200).optional().describe('需要归档的清单相对路径。省略时仅检查登记的核心文件。'),
 });
 
-type Issue = { code: string; id?: string };
+const sourceReview = {
+    invalidId: '核对旧来源键与正式块号，不按同名路径替换。',
+    outsideArchive: '核对来源块所属项目及归档角色，不覆盖现有编号。',
+    ambiguousPath: '同路径有多个版本，核对原件指纹和适用范围。',
+    mentionOnly: '回读引用及原文范围，区分普通提及与证据。',
+    manifest: '按来源清单核对文件、版本和原文范围。',
+    pathOnly: '将文件路径和指纹与登记的原文逐项比对。',
+    absent: '追查编译事件和原始材料，未找到前保留待核。',
+};
+type Issue = { code: string; id?: string; reason?: keyof typeof sourceReview };
 const blockId = /^\d{14}-[a-z0-9]{7}$/;
 const ids = (values: string[]) => values.filter(id => blockId.test(id)).map(id => "'" + id + "'").join(',') || 'NULL';
 
@@ -166,6 +175,7 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
     const reuseReadiness = { atoms: atoms.size, withProjectId: 0, withOriginalSource: 0, withConditions: 0, withReusablePart: 0,
         withNonInheritable: 0, withProofOrScript: 0, unreadable: 0, basis: '按可读属性及来源关联统计。证明或脚本定位按登记路径文件名或证明原子的来源范围识别，未验证内容。' };
     const sourceBasis = { explicit: 0, byPath: 0, scopedReference: 0, mentionOnly: 0, invalidId: 0, outsideArchive: 0, absent: 0 };
+    const unresolved = new Map<keyof typeof sourceReview, number>();
     let compiledAtoms = 0;
     for (const id of atoms) {
         const a = attrs[id];
@@ -174,10 +184,13 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
         // 显式来源优先，禁止同路径旧资料或正文中的普通提及替代失效的来源编号。
         const source = a['custom-source-id']?.trim();
         const matched: string[] = [];
+        let reason: keyof typeof sourceReview = 'absent';
         if (source) {
             if (archives.has(source)) { matched.push(source); sourceBasis.explicit++; }
-            else if (blockId.test(source)) sourceBasis.outsideArchive++;
-            else sourceBasis.invalidId++;
+            else {
+                reason = blockId.test(source) ? 'outsideArchive' : 'invalidId';
+                sourceBasis[reason]++;
+            }
         } else {
             const links = sources.filter(s => refs.some(r => r.id === id && r.target === s));
             const byPath = paths(id) ? sources.filter(s => paths(s) === paths(id)) : [];
@@ -186,13 +199,19 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
                 matched.push(links[0]); sourceBasis.scopedReference++;
             } else {
                 if (byPath.length > 1) pending('ambiguous_source_path', id);
+                // 线索仅供人工复核，不改变归档关联、编译计数或证据等级。
+                reason = byPath.length > 1 ? 'ambiguousPath' : links.length ? 'mentionOnly'
+                    : a['custom-source-manifest']?.trim() ? 'manifest' : paths(id) ? 'pathOnly' : 'absent';
                 if (links.length) sourceBasis.mentionOnly++;
                 else sourceBasis.absent++;
             }
         }
         matched.forEach(s => { if (sources.includes(s)) compiled.add(s); });
         if (matched.length) compiledAtoms++;
-        else pending('atom_source_unresolved', id);
+        else {
+            unverified.push({ code: 'atom_source_unresolved', id, reason });
+            unresolved.set(reason, (unresolved.get(reason) ?? 0) + 1);
+        }
         if (source && blockId.test(source) && !archives.has(source)
             && await client.requestRead('/api/block/checkBlockExist', { id: source }) === false) report('source_missing', id);
         if (!entry.has(id) && !indirect.has(id)) pending('hub_reachability_unverified', id);
@@ -254,6 +273,7 @@ export async function auditIntegrity(client: SiYuanClient, perm: PermissionManag
     }
     return { action: args.action, projectId, confirmedIssues, unverified, reuseReadiness,
         ...(args.includeLocalDelta && { localDelta: localDelta ? { ...localDelta, counts, truncated } : { partial: true, unavailable: true } }),
+        sourceReview: [...unresolved].map(([reason, count]) => ({ reason, count, next: sourceReview[reason] })),
         coverage: { files, sourceBasis, referenceRows: refs.length, referencesComplete: !unverified.some(i => i.code.startsWith('references_')), fileBasis: 'registered_manifest', sources: sources.length, sourceEntries: sourceEntries.length,
             catalogRows, atoms: atoms.size, compiledSources: compiled.size, compiledAtoms, hubIndirectReferences: indirect.size,
             relations: edges.length, hubDirectReferences: entry.size, projectionDiagnostics: diagnostics.length, scope: 'readable_project_blocks' },

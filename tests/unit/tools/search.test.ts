@@ -198,6 +198,7 @@ describe('search tool filtering', () => {
             priorArt: {
                 scope: { projectId: 'research', searchedProjectPathCount: 1 },
                 recordedVerifiedCandidates: 2, recordedSourceCheckedCandidates: 2, excludedUnverified: 2, noveltyEstablished: false,
+                unverifiedLeads: [{ id: draft.id, reviewRequired: true }],
                 precedents: [{ id: verified.id }, { id: executed.id }],
                 sourceCheckedPrecedents: [{ id: sourceChecked.id, verificationStatus: 'source-checked' }],
                 warnings: [{ id: warning.id, viaRelation: [{ fromId: verified.id, relationBlockId: relationId }] }],

@@ -647,7 +647,7 @@ function hasVerifiedPriorEvidence(metadata?: AnchorTrustMetadata): boolean {
 }
 
 function hasRecordedPriorCheck(metadata?: AnchorTrustMetadata): boolean {
-    return metadata?.verificationStatus === 'source-checked' || hasVerifiedPriorEvidence(metadata);
+    return !metadata?.verificationStale && (metadata?.verificationStatus === 'source-checked' || hasVerifiedPriorEvidence(metadata));
 }
 
 function priorArtSummary(row: AnchorNamespaceRow & AnchorTrustMetadata, viaRelation?: Array<{ fromId: string; relationBlockId: string }>) {
@@ -722,6 +722,17 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
         const metadata = trust.get(readStringField(row, 'id'));
         return isPriorArtArchivePending(metadata?.sourceArchiveState) ? [priorArtSummary({ ...row, ...metadata })] : [];
     });
+    // 线索沿用已过滤的候选窗口，不参与先例排序、证据覆盖或置信度。
+    const leads = matches.flatMap(row => {
+        const metadata = trust.get(readStringField(row, 'id'));
+        if (readStringField(row, 'type') === 'av' || hasRecordedPriorCheck(metadata)
+            || isPriorArtArchivePending(metadata?.sourceArchiveState)) return [];
+        return [{
+            ...priorArtSummary({ ...row, ...metadata }),
+            reviewRequired: true,
+            reason: metadata?.verificationStale ? 'stale' : metadata?.verificationStatus ? 'insufficient_evidence' : 'unchecked',
+        }];
+    });
     const claimCheck = await findPriorArtDuplicateClaims(client, permMgr, matches.flatMap(row => {
         const id = readStringField(row, 'id');
         const info = trust.get(id);
@@ -734,12 +745,16 @@ async function groupPriorArt(client: SearchClient, permMgr: SearchPermissions, a
         sourceCheckedPrecedents: sourceCheckedPage.map(summarizePrecedent),
         recordedSourceCheckedCandidates: sourceChecked.length,
         excludedUnverified: matches.length - recorded.length,
+        unverifiedLeads: leads.slice(0, pageSize),
+        unverifiedLeadCount: leads.length,
+        leadBasis: '待核线索仅供定位原块，回读来源并核实适用范围前不可作为已验证先例。',
         warnings: warnings.slice(0, pageSize),
         decisions: activeDecisions.slice(0, pageSize),
         ...(pendingArchive.length && { pendingArchive: pendingArchive.slice(0, pageSize) }),
         ...(claimCheck.findings.length && { claimDiagnostics: claimCheck.findings.slice(0, pageSize) }),
         ...(claimCheck.complete === false || claimCheck.findings.length > pageSize ? { claimDiagnosticsPartial: true } : {}),
         groupTruncated: {
+            unverifiedLeads: leads.length > pageSize,
             precedents: verifiedPrecedents.length > pageSize,
             sourceCheckedPrecedents: sourceCheckedPrecedents.length > pageSize,
             warnings: warnings.length > pageSize,
@@ -1162,6 +1177,7 @@ async function knowledgeSearch(
             ? ['namespace_probe', 'namespace_seed', 'semantic_discovery', 'reference_collapse', 'named_atom_confirmation', 'related_document_expansion']
             : ['namespace_probe', 'semantic_discovery', 'reference_collapse', 'named_atom_confirmation', 'related_document_expansion'],
         hint: projectScope?.hasMore ? '项目范围尚未查完。保持查询条件，用 priorArt.scope.nextProjectPathCursor 作为 projectPathCursor 继续。'
+            : priorArtGroups?.unverifiedLeadCount ? '另有待核线索，见 priorArt.unverifiedLeads。置信度不含这些线索，不能据此判定新颖性。'
             : priorArt ? '匹配强度只反映词项覆盖。请按组回读原块和核验凭据，空结果不足以支持新颖性结论。'
             : 'Semantic results are candidates, not evidence. Read the returned block by stable ID and verify its source/verification attributes before reuse.',
     });

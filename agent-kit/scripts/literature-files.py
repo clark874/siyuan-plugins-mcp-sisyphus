@@ -149,6 +149,11 @@ def locate(pdf, quote):
             page, pos = matches[0]
             hits.add(page)
             if not anchors or start >= anchors[-1][0]+40:
+                # 同页重复短语可能先出现在引文以外，寻找前一片段之后的首次出现。
+                if anchors and page == anchors[-1][1] and pos < anchors[-1][2]+40:
+                    pos = pages[page-1].find(part, anchors[-1][2]+40)
+                    if pos < 0:
+                        pos = matches[0][1]
                 anchors.append((start, page, pos))
     if anchors:
         ordered = all(p < r or (p == r and x+40 <= y)
@@ -158,6 +163,23 @@ def locate(pdf, quote):
             return dict(status='ordered_fragments', filePages=sorted(hits), matchedChars=40*len(anchors),
                         quoteChars=len(q), fragments=len(anchors))
         return dict(status='fragment_only', filePages=sorted(hits), chars=40)
+    # 公式转写可割断正文。仅在相邻文字均可独立核对时给出片段提示，不确认公式。
+    parts = [compact(s) for s in re.split(r'\$[^$\n]+\$', text)]
+    parts = [s for s in parts if len(s) >= 24]
+    if len(parts) >= 2:
+        page, end = None, 0
+        for part in parts:
+            matches = [i for i, p in enumerate(pages, 1) if part in p]
+            if len(matches) != 1 or page not in (None, matches[0]):
+                break
+            page = matches[0]
+            pos = pages[page-1].find(part)
+            if pos < end or pages[page-1].find(part, pos+1) >= 0:
+                break
+            end = pos + len(part)
+        else:
+            return dict(status='ordered_fragments', filePages=[page], matchedChars=sum(map(len, parts)),
+                        quoteChars=len(q), fragments=len(parts), formulaExcluded=True)
     return dict(status='unmatched')
 
 

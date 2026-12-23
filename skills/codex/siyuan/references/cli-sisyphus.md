@@ -65,7 +65,7 @@ siyuan-sisyphus system bootstrap --playbook '<id>' --json
 
 ## Agent 自主核查
 
-查旧成果先用 search.knowledge 的 retrievalMode=prior_art、projectId 和 localOnly=true。检查 priorArt.scope、各通道截断和核验分组，按 nextProjectPathCursor 作为 projectPathCursor 续查。只取 data 会漏掉来源核对组与限制。查已有论文或原文段落优先走 literature.find_evidence，需要本机回页时按文献规程使用 sisyphus-literature。项目没有返回目录时再查可读全局目录。
+查旧成果先用 search.knowledge 的 retrievalMode=prior_art、projectId 和 localOnly=true。分别回读 priorArt.precedents（执行或证据核验）、sourceCheckedPrecedents（仅核来源）和 unverifiedLeads（待核原文线索）。不要用待核线索证明先例。检查 priorArt.scope、各通道截断和核验分组，按 nextProjectPathCursor 作为 projectPathCursor 续查。只取 data 会漏掉来源核对组与限制。查已有论文或原文段落优先走 literature.find_evidence，需要本机回页时按文献规程使用 sisyphus-literature。项目没有返回目录时再查可读全局目录。
 
 科研核验按录入契约末节执行。快速核对用 project.paper_manifest 传 compact=true、taskOffset 和 taskLimit，按 audit.nextTaskOffset 继续。完整裁决和证据图回读完整清单。project.paper_manifest 传 autonomous=true、proof=true、auditWorkstream 及主报键，读取 audit.queue。用 project.record_review 登记进度、复核依据与下一步。先核对来源差量。除授权红线外自主复查和接续，未证内容保留缺口。只读审阅不写入。
 
