@@ -1486,10 +1486,11 @@ async function handleRender({ client, permMgr, rawArgs }: ToolHandlerContext): P
         : typeof renderedView.pageCount === 'number'
             ? renderedView.pageCount as number
             : computeRenderPageCount(renderedView, total, pageSize);
+    const isChart = responseObj.viewType === 'chart' || renderedView.viewType === 'chart' || isRecord(renderedView.chart);
     const isTableLayout = Array.isArray(renderedView.columns)
         || renderedView.viewType === 'table'
         || responseObj.viewType === 'table';
-    const table = isTableLayout ? buildAvTableView(renderedView, rows, total) : undefined;
+    const table = isTableLayout && !isChart ? buildAvTableView(renderedView, rows, total) : undefined;
     const {
         rows: _ignoredRows,
         cards: _ignoredCards,
@@ -1514,7 +1515,7 @@ async function handleRender({ client, permMgr, rawArgs }: ToolHandlerContext): P
     const tableCoversRows = avTableProjectionCoversRows(rows, table);
     // 紧凑单元格投影不包含父子关系，树形行须保留原生层级信息。
     const hasHierarchy = rows.some(row => isRecord(row) && row.hierarchy !== undefined);
-    const includeRawRows = parsed.verbose === true || hasHierarchy || (rows.length > 0 && (!table || !tableCoversRows));
+    const includeRawRows = !isChart && (parsed.verbose === true || hasHierarchy || (rows.length > 0 && (!table || !tableCoversRows)));
     const treeGroups = Array.isArray(rawGroups) ? rawGroups.filter(group => isRecord(group) && isRecord(group.nested)) : [];
     const hasNextPage = treeGroups.length > 0 ? treeGroups.some(group => {
         const paging = (group as Record<string, unknown>).nested as Record<string, unknown>;
@@ -1522,6 +1523,9 @@ async function handleRender({ client, permMgr, rawArgs }: ToolHandlerContext): P
         const size = typeof paging.pageSize === 'number' ? paging.pageSize : pageSize;
         return currentPage < computeRenderPageCount({ nested: paging }, 0, size);
     }) : page < kernelPageCount;
+    const activeView = Array.isArray(responseObj.views)
+        ? responseObj.views.find(v => isRecord(v) && v.id === (responseObj.viewID ?? parsed.viewID)) : undefined;
+    const rootsOnly = activeView?.subItemsFilterRootsOnly === true || renderedView.subItemsFilterRootsOnly === true;
     const payload = {
         ...(includeRawRows ? { data: rows } : {}),
         total,
@@ -1530,6 +1534,15 @@ async function handleRender({ client, permMgr, rawArgs }: ToolHandlerContext): P
         pageCount: kernelPageCount,
         hasNextPage,
         ...restResponse,
+        // 图表统计的是筛选后的行集，内核不返回明细，也不按行数分页。
+        ...(isChart ? {
+            rowFormat: 'aggregate_only', page: 1, pageCount: 1, hasNextPage: false,
+            rowScopeHint: '仅返回图表汇总。total 是当前视图行数，多选分组可能重复计数。读取明细请指定表格视图的 viewID。',
+        } : (nestedPaging || treeGroups.length || hasHierarchy || rootsOnly) ? {
+            ...(rootsOnly ? { filterScope: 'roots_only' } : {}),
+            rowScopeHint: (rootsOnly ? '视图筛选只判断顶层条目，子项不一定匹配。' : '') +
+                'hasNextPage 只反映根分页，折叠或分页的子项可能未返回。请检查 hierarchy 与 nested.childPaging。',
+        } : {}),
         avID: effectiveAvID,
         id: effectiveAvID,
         ...(table ? { table } : {}),

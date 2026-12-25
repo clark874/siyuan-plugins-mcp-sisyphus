@@ -452,6 +452,9 @@ interface IResReadDirItem {
 }
 
 interface IReqExportMdContent {
+    refMode?: number;
+    embedMode?: number;
+    yfm?: boolean;
     id: string;
 }
 

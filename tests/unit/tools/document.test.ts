@@ -27,6 +27,21 @@ describe('document tool extended actions', () => {
     });
 });
 
+it('仅向原生导出透传已校验的单次选项，保留零和关闭值', async () => {
+    const id = '20240601010101-abcdefg';
+    const request = vi.fn(async (endpoint: string) => {
+        if (endpoint === '/api/query/sql') return [{ id, root_id: id, box: 'nb', path: '/' + id + '.sy', type: 'd' }];
+        if (endpoint === '/api/notebook/lsNotebooks') return { notebooks: [{ id: 'nb', closed: false }] };
+        if (endpoint === '/api/export/exportMdContent') return { hPath: '/测试', content: '正文' };
+        throw Error(endpoint);
+    });
+    const options = { id, refMode: 2, embedMode: 0, yfm: false };
+    const result = await callDocumentTool(createMockClient({ request }), { action: 'export_markdown', ...options },
+        buildDefaultToolConfig().document, { canRead: () => true, reload: vi.fn(), get: () => 'rwd' } as never);
+    expect(parseResult(result)).toMatchObject({ id, content: '正文' });
+    expect(request).toHaveBeenCalledWith('/api/export/exportMdContent', options);
+});
+
 describe('document.reorder', () => {
     it('applies a complete sibling order and switches the notebook to custom sort mode', async () => {
         let orderedPaths: string[] = [];

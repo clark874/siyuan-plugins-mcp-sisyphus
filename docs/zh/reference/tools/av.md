@@ -104,3 +104,7 @@ siyuan av add-rows --av-id <attribute-view-id> --primary-key-texts "Plain text r
 ## 视图维护
 
 使用 `view_get` 传 `avID` 与真实载体 `blockID` 查看可用视图，再指定 `viewID` 核对字段与 `revision`。用 `view_configure` 每次预检并执行一项操作。筛选、排序、分组和布局需携带回读修订值。共享视图的修改需要所有可定位镜像有写权限，载体可见性仅影响当前数据库块。逐项回读核对。
+
+## 思源 3.9.1 图表与树形视图
+
+用 `view_configure` 的 `create` 或 `set_layout` 操作指定 `layout: "chart"`。建议新建独立视图，保留原表格。统计字段和图表样式在思源界面设置。`render` 返回 `rowFormat: "aggregate_only"` 时读取 `view.chartPoints`，不能把缺少明细当作空表，也不能把多选分组之和当作独立论文数。需要明细时指定表格视图 ID。树形筛选返回 `filterScope: "roots_only"` 时，子项可能不符合筛选条件，需单独核查层级和分页。

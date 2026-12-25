@@ -40,6 +40,19 @@ function fixture() {
 }
 
 describe('思源文献库', () => {
+    it('目录按分页前绑定统计，保留同一正文的多行和未绑定缺口', async () => {
+        const { client, permissions } = fixture();
+        vi.mocked(avHandlers.extractAvRowLookup).mockReturnValueOnce({ rows: [
+            { rowID: 'row', sourceBlockID: doc }, { rowID: 'row2', sourceBlockID: doc }, { rowID: 'row3' },
+        ] } as never);
+        const result = await callLiteratureTool(client, { action: 'find_evidence', limit: 1 },
+            buildDefaultToolConfig().literature, permissions);
+        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({ hasMore: true, summary: {
+            inventory: { rowCount: 3, unbound: 1 }, matchingRows: 2, distinctDocuments: 1,
+            gaps: { doi: { count: 1 } }, distributions: { notebookLMStatus: { missing: 2 } },
+        } });
+    });
+
     it('通过目录绑定定位论文，返回回读的正文和出处', async () => {
         const { client, permissions } = fixture();
         const result = await callLiteratureTool(client, { action: 'find_evidence', doi: 'https://doi.org/10.1234/TEST', query: '结果' },

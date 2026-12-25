@@ -2577,12 +2577,25 @@ describe('av tool', () => {
         });
     });
 
+    it('图表保留汇总值且不生成空表和虚假分页', async () => {
+        const avApi = await import('@/api/av');
+        const chartPoints = [{ name: '已读', value: 21 }];
+        vi.mocked(avApi.renderAttributeView).mockResolvedValue({
+            viewType: 'chart', view: { columns: [], rows: [], rowCount: 21, chart: { type: 'bar' }, chartPoints },
+        });
+        const result = await callAvTool(client, { action: 'render', id: 'av-1' }, enabledActions('render'), permMgr);
+        const payload = JSON.parse(result.content[0].text);
+        expect(payload).toMatchObject({ rowFormat: 'aggregate_only', total: 21, pageCount: 1, hasNextPage: false, view: { chartPoints } });
+        expect(payload.table).toBeUndefined();
+    });
+
     it('树形读取透传展开参数并保留父子关系', async () => {
         const avApi = await import('@/api/av');
         const hierarchy = { parentID: 'row-parent', depth: 1, childCount: 0, context: false, expanded: false };
         const nested = { expandedIDs: ['20261110000000-aaaaaaa'], childPaging: { '20261110000000-aaaaaaa': { page: 1, pageSize: 20 } } };
         vi.mocked(avApi.renderAttributeView).mockResolvedValue({
             viewType: 'table', columns: [{ id: 'title', name: '题名', type: 'text' }],
+            viewID: 'tree', views: [{ id: 'tree', subItemsFilterRootsOnly: true }],
             rows: [{ id: 'row-child', hierarchy, values: [{ key: { id: 'title' }, content: '子条目' }] }],
             rowCount: 21, nested: { page: 1, pageSize: 10, rootCount: 1, matchedCount: 21 },
         });
@@ -2590,6 +2603,7 @@ describe('av tool', () => {
         expect(avApi.renderAttributeView).toHaveBeenCalledWith(client, expect.objectContaining({ nested }));
         const payload = JSON.parse(result.content[0].text);
         expect(payload.data[0].hierarchy).toEqual(hierarchy);
+        expect(payload.filterScope).toBe('roots_only');
         expect(payload.nested).toEqual({ page: 1, pageSize: 10, rootCount: 1, matchedCount: 21 });
         expect(payload.pageCount).toBe(1);
         expect(payload.hasNextPage).toBe(false);

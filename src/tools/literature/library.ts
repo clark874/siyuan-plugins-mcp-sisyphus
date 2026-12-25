@@ -43,7 +43,7 @@ export async function discoverLiteratureLibraries(client: SiYuanClient, permMgr:
         } else if (!projects.length) {
             // 旧目录有时只在行上登记项目。候选需同时通过目录和绑定文档的权限检查。
             const rows = await readCatalog(client, permMgr, catalog);
-            if (rows?.some(item => item.projects.includes(normalized(projectId)))) {
+            if (rows?.papers.some(item => item.projects.includes(normalized(projectId)))) {
                 libraries.push({ ...catalog, association: 'row_candidate', registered: false });
             }
         }
@@ -61,7 +61,8 @@ async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, cat
         blockID: catalog.catalogBlockId, databaseBlocksOnly: true,
     });
     if (permission.denied) return null;
-    const bindings = extractAvRowLookup(permission.avData).rows.filter(row => row.sourceBlockID && idPattern.test(row.sourceBlockID));
+    const rows = extractAvRowLookup(permission.avData).rows;
+    const bindings = rows.filter(row => row.sourceBlockID && idPattern.test(row.sourceBlockID));
     if (bindings.length > 2000) throw Error('文献目录超过本次读取上限，请按集合拆分目录。');
     const cellsByRow = new Map<string, Record<string, string>>();
     for (const column of (permission.avData as { keyValues?: AvColumn[] }).keyValues ?? []) {
@@ -80,7 +81,7 @@ async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, cat
             WHERE type='d' AND id IN (${idsSql(ids.slice(start, start + 150))}) LIMIT 150`) as DocumentRow[]);
     }
     const docs = new Map(documents.filter(doc => permMgr.canRead(doc.box)).map(doc => [doc.id, doc]));
-    return bindings.flatMap(({ rowID, sourceBlockID }) => {
+    const papers = bindings.flatMap(({ rowID, sourceBlockID }) => {
         const doc = docs.get(sourceBlockID ?? '');
         if (!doc) return [];
         const cells = cellsByRow.get(rowID ?? '') ?? {};
@@ -93,15 +94,39 @@ async function readCatalog(client: SiYuanClient, permMgr: PermissionManager, cat
             title: get('题名', '标题', '论文题名', 'title') || doc.content,
             author: get('作者', 'authors', 'author'), year: get('出版年份', '年份', 'year'),
             doi: get('DOI'), zoteroKey: get('Zotero 键', 'Zotero键', 'Zotero itemKey'),
-            summary: get('摘要', '内容说明', 'abstract').slice(0, 600), topic: get('已核定专题', '主题'),
+            summary: get('摘要', '内容说明', 'abstract').slice(0, 600), topic: get('已核定专题', '主题', '专题目录'),
+            journal: get('期刊', 'journal'), zoteroStatus: get('Zotero 同步状态', 'Zotero同步状态'),
+            notebookLMStatus: get('NotebookLM 上传状态', 'NotebookLM状态'), reviewStatus: get('原文核验状态', '核验状态'),
             projects: projectKeys(get('所属项目', '项目', 'project')),
             fulltextStatus: get('全文状态'), version: get('正文版本'), sourceSha256: hash('原文哈希', '原文SHA256'),
             markdownSha256: /\.md$/i.test(get('来源MD绝对路径').trim()) ? hash('原文哈希', '原文SHA256') : undefined,
             pdfSha256: hash('PDF哈希'), workId: get('作品编号') }];
     });
+    return { papers, rowCount: rows.length, unbound: rows.length - bindings.length };
 }
 
-type Paper = NonNullable<Awaited<ReturnType<typeof readCatalog>>>[number];
+type Paper = NonNullable<Awaited<ReturnType<typeof readCatalog>>>['papers'][number];
+
+// 仅统计可读绑定，外部状态只按目录原值分组，不由键值或哈希推断。
+function catalogSummary(papers: Paper[]) {
+    const distribution = (values: string[]) => {
+        const counts = new Map<string, number>();
+        for (const value of values) if (value.trim()) counts.set(value.trim(), (counts.get(value.trim()) ?? 0) + 1);
+        const groups = [...counts].sort((a, b) => b[1] - a[1]);
+        return { top: groups.slice(0, 12).map(([value, count]) => ({ value: value.slice(0, 120), count })),
+            otherGroups: Math.max(0, groups.length - 12), missing: values.filter(v => !v.trim()).length };
+    };
+    const fields = ['year', 'journal', 'topic', 'fulltextStatus', 'zoteroStatus', 'notebookLMStatus', 'reviewStatus'] as const;
+    const gaps = ['doi', 'zoteroKey', 'fulltextStatus', 'year', 'journal', 'topic'] as const;
+    return { basis: 'matching_readable_rows', matchingRows: papers.length,
+        distinctDocuments: new Set(papers.map(p => p.documentId)).size,
+        distributions: Object.fromEntries(fields.map(key => [key, distribution(papers.map(p => p[key]))])),
+        projects: distribution(papers.flatMap(p => p.projects.length ? [...new Set(p.projects)] : [''])),
+        gaps: Object.fromEntries(gaps.map(key => {
+            const missing = papers.filter(p => !p[key].trim());
+            return [key, { count: missing.length, examples: missing.slice(0, 3).map(p => ({ rowId: p.rowId, url: p.url })) }];
+        })) };
+}
 const publicPaper = ({ path: _path, box: _box, ...paper }: Paper) => paper;
 
 async function scopedRows(client: SiYuanClient, permMgr: PermissionManager, candidates: string[], papers: Paper[]) {
@@ -219,11 +244,14 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     // 跨目录先查书目，歧义未决时不读全文。任一目录不可核实时不能断言唯一或缺失。
     const papers: Paper[] = [];
     let empty = true;
+    let inventory: { rowCount: number; unbound: number; unresolvedOrUnreadable: number } | undefined;
     for (const candidate of catalogs) {
         const registered = await readCatalog(client, permMgr, candidate).catch(() => null);
         if (!registered) return result('catalog_unavailable', { partial: true, catalogs });
-        if (registered.length) empty = false;
-        papers.push(...registered.filter(paper => (!project || paper.projects.includes(project))
+        if (registered.rowCount) empty = false;
+        if (catalogs.length === 1 && !project) inventory = { rowCount: registered.rowCount, unbound: registered.unbound,
+            unresolvedOrUnreadable: registered.rowCount - registered.unbound - registered.papers.length };
+        papers.push(...registered.papers.filter(paper => (!project || paper.projects.includes(project))
             && (!args.documentId || paper.documentId === args.documentId)
             && (!doi || doiOf(paper.doi) === doiOf(doi))
             && (!args.title || normalized(paper.title) === normalized(args.title))
@@ -239,12 +267,14 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     const catalog = matches[0] ?? catalogs[0];
     const page = { papers: papers.slice(offset, offset + limit).map(publicPaper), totalMatches: papers.length,
         evidence: [], offset, hasMore: offset + limit < papers.length, nextOffset: offset + limit < papers.length ? offset + limit : null };
+    const overview = !exact && !args.query && !args.keywords?.length
+        ? { summary: { inventory, ...catalogSummary(papers) } } : {};
     if (!papers.length) return result(empty && !exact && !args.query && !args.keywords?.length
-        ? 'catalog_empty' : 'not_found', { catalogs, papers: [], evidence: [] });
+        ? 'catalog_empty' : 'not_found', { ...overview, catalogs, papers: [], evidence: [] });
     if (exact && new Set(papers.map(paper => paper.documentId)).size > 1) return result('ambiguous', { ...page, catalogs: matches });
     if (matches.length > 1) return result('catalog_selection_required', { ...page, catalogs: matches });
     const query = doi && !args.doi ? undefined : args.query;
-    if (!query && !args.keywords?.length) return result(exact ? 'found' : 'catalog', {
+    if (!query && !args.keywords?.length) return result(exact ? 'found' : 'catalog', { ...overview,
         catalog, papers: papers.slice(offset, offset + limit).map(publicPaper), totalMatches: papers.length, evidence: [],
         offset, hasMore: offset + limit < papers.length, nextOffset: offset + limit < papers.length ? offset + limit : null,
     });

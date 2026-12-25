@@ -290,6 +290,7 @@ describe('search tool filtering', () => {
         }, buildDefaultToolConfig().search, perm as never));
         expect(result).toMatchObject({ upstream:[ids[1]], downstream:[ids[2]], restrictions:[{ kind:'refutes' }],
             partial:false, depthLimitReached:false });
+        expect(result.mermaid).toContain(`click n${ids[0]} "siyuan://blocks/${ids[0]}"`);
     });
 
     it('按目录和原子元数据分页，只返回可读块', async () => {

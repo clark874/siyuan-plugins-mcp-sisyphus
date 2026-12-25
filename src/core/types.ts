@@ -508,6 +508,9 @@ export const DocumentDuplicateSchema = z.object({
 
 export const DocumentExportMarkdownSchema = z.object({
     action: z.literal('export_markdown'),
+    refMode: z.number().int().min(2).max(4).optional().describe('块引用：2 思源块链接，3 仅锚文本，4 文内锚链接及外部脚注。省略沿用思源设置。'),
+    embedMode: z.number().int().min(0).max(1).optional().describe('嵌入块：0 原内容，1 引用格式。省略沿用思源设置。'),
+    yfm: z.boolean().optional().describe('是否包含 YAML 文档头，默认开启。'),
     id: z.string().regex(/^\d{14}-[a-z0-9]{7}$/).describe('要按思源原生导出规则读取的文档 ID。'),
 });
 

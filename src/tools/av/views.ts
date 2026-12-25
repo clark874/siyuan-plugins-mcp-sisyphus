@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { requireKernel389 } from '../../api/system';
+import { getVersion, requireKernel389 } from '../../api/system';
 import type { SiYuanClient } from '../../api/client';
 import { callOfficialMcpTool } from '../../core/official-mcp-bridge';
 import type { PermissionManager } from '../../core/permissions';
@@ -13,7 +13,7 @@ import { ensurePermissionForAvId, listVerifiedAvMirrorBlockIds } from './handler
 import { ensurePermissionForDocumentId } from '../internal/context';
 
 const nodeId = z.string().regex(/^\d{14}-[a-z0-9]{7}$/);
-const layout = z.enum(['table', 'list', 'gallery', 'kanban', 'calendar']);
+const layout = z.enum(['table', 'list', 'gallery', 'kanban', 'calendar', 'chart']);
 const filterFields = {
     column: z.union([nodeId, z.literal('')]).optional(),
     operator: z.string().max(64).optional(),
@@ -63,7 +63,7 @@ const viewConfigure = z.object({
     name: z.string().trim().min(1).max(256).optional(),
     icon: z.string().max(256).optional(),
     desc: z.string().max(4096).optional(),
-    layout: layout.optional(),
+    layout: layout.optional().describe('图表布局 chart 需思源 3.9.1，统计字段在思源界面配置。'),
     filters: z.array(filter).max(100).optional().describe('完整筛选列表，空数组清空。'),
     sorts: z.array(order).max(100).optional().describe('完整排序列表，空数组清空。'),
     group: group.optional().describe('原生分组对象，{} 清空。'),
@@ -130,8 +130,14 @@ async function readView(client: SiYuanClient, input: Scope, viewID: string): Pro
     return view;
 }
 
-async function readScopedState(client: SiYuanClient, permMgr: PermissionManager, input: Scope, change?: ViewOperation) {
-    await requireKernel389(client);
+async function readScopedState(client: SiYuanClient, permMgr: PermissionManager, input: Scope & { layout?: string }, change?: ViewOperation) {
+    if (input.layout === 'chart') {
+        const version = /^(\d+)\.(\d+)\.(\d+)(?:$|[-+])/.exec(await getVersion(client));
+        if (!version || Number(version[1]) < 3 || (Number(version[1]) === 3 &&
+            (Number(version[2]) < 9 || (Number(version[2]) === 9 && Number(version[3]) < 1)))) {
+            throw new Error('图表布局需要思源 3.9.1 或更新版本，未执行写入。');
+        }
+    } else await requireKernel389(client);
     const action = change ? 'view_configure' : 'view_get';
     const { denied, avData } = await ensurePermissionForAvId(client, permMgr, input.avID, change ? 'write' : 'read', {
         blockID: input.blockID, action, databaseBlocksOnly: true,
@@ -187,7 +193,7 @@ const configureView: ToolActionHandler = async ({ client, permMgr, rawArgs }) =>
     const matches = operation === 'set_visibility'
         ? hashWriteState(actual.visibleViewIDs) === hashWriteState(readResponse(z.object({ visibleViewIDs: z.array(nodeId) }), reported).visibleViewIDs)
         : hashWriteState(actual) === hashWriteState(readResponse(nativeViewResult, reported));
-    if (!matches || (created && before.views.some(view => view.id === resultId))) throw new Error('视图写入后的独立回读与内核结果不符。请先检查目标视图。');
+    if (!matches || (input.layout && actual.layout !== input.layout) || (created && before.views.some(view => view.id === resultId))) throw new Error('视图写入后的独立回读与内核结果不符。请先检查目标视图。');
     return createJsonResult({ ...actual, success: true, operation, ...(created ? { created: true } : {}), verification: { status: 'verified', method: 'native-view-readback' } });
 };
 

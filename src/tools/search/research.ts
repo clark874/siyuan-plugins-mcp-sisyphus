@@ -296,6 +296,7 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
     const mermaid = ['flowchart LR',
         ...nodes.map(n => `  n${n.id}["${n.label.replace(/[^\p{L}\p{N} ._-]/gu, ' ').slice(0, 44)}"]`),
         ...links.map(e => `  n${e.parent} ${knowledgeDependencyDirection(e.kind) === 'both' ? '<-->' : knowledgeDependencyDirection(e.kind) === 'related' || restrictions.has(e.kind) ? '-.->' : '-->'}|${e.kind}| n${e.child}`),
+        ...nodes.filter(n => /^\d{14}-[a-z0-9]{7}$/.test(n.id)).map(n => `  click n${n.id} "${n.url}"`),
     ].join('\n');
     return createJsonResult({
         nodes, links, mermaid, corrections: errata.entries, direction, depth, limit,

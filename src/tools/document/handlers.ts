@@ -869,7 +869,8 @@ export const DOCUMENT_ACTION_HANDLERS: Record<DocumentAction, DocumentActionHand
         return createWriteSuccessResult({ sourceId: id, ...copy, postWriteVerified: true });
     },
     export_markdown: async ({ client, permMgr, rawArgs }) => {
-        const { id } = DocumentExportMarkdownSchema.parse(rawArgs);
+        const { action: _action, ...request } = DocumentExportMarkdownSchema.parse(rawArgs);
+        const { id } = request;
         const { denied, context } = await ensurePermissionForDocumentId(client, permMgr, id, 'read');
         if (denied) return denied;
         if (context.documentId !== id) throw createSemanticError('invalid_arguments', '原生导出需要文档 ID。');
@@ -877,7 +878,7 @@ export const DOCUMENT_ACTION_HANDLERS: Record<DocumentAction, DocumentActionHand
         if (notebooks.some(notebook => !permMgr.canRead(notebook.id))) {
             throw createSemanticError('permission_denied', '原生导出可能展开跨文档引用或查询，请用 get_doc 按当前笔记本权限读取正文。');
         }
-        return createJsonResult({ id, ...await exportMdContent(client, id) });
+        return createJsonResult({ id, ...await exportMdContent(client, request) });
     },
     create: handleCreate,
     lookup: handleLookup,

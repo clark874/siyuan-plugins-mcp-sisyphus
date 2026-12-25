@@ -4,15 +4,10 @@ import type {
     IResExportMdContent,
 } from '../types/api';
 
-/**
- * Export document content as Markdown
- */
+/** 仅覆盖本次导出，省略的参数沿用内核默认行为。 */
 export async function exportMdContent(
     client: SiYuanClient,
-    id: string
+    request: IReqExportMdContent
 ): Promise<IResExportMdContent> {
-    const request: IReqExportMdContent = {
-        id,
-    };
     return client.requestRead<IResExportMdContent>('/api/export/exportMdContent', request);
 }
