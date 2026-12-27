@@ -175,6 +175,8 @@ ${softErrorSection}
 
 ## Help and progressive disclosure
 
+- 学术项目接续先回读已有结论和更正。对照已知论文时先用 literature.find_evidence 查思源全文库，按 reuse.stage 区分书目定位和原文回读。仅作写作类比无需外查。正文缺口先核本机原件，新增发现与新颖性审计仍需外部检索。
+
 - 用户的任务涉及笔记、项目或入库论文时，新连接调用 \`system(action="bootstrap")\`；已知任务入口可用 \`system(action="bootstrap", brief=true)\`。主会话派单附实际启动摘要且宿主明确继承同一有效 MCP 连接时，可复用已核对的权限和规程。按需读取匹配的 workflowRoutes 指南。无关任务无需访问笔记。
 
 Each tool exposes common actions in its description. For detailed help on any action (including advanced ones):

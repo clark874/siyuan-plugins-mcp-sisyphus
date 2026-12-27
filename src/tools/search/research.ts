@@ -275,9 +275,11 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
         const acknowledged = correctionIds.filter(key => ack.includes(key));
         const pending = correctionIds.filter(key => !ack.includes(key));
         const level = levels.get(row.id);
+        const heading = row.preview?.split(/[　\n]/u)[0]?.trim();
+        const readable = heading && /\p{Script=Han}/u.test(heading) && !/\p{Script=Han}/u.test(row.name ?? '');
         const dependency = downstream.has(row.id) && !correctionIds.includes(row.id);
         return {
-            id: row.id, url: link(row.id), projectId: clean(row.projectId), label: clean(row.name || row.preview) ?? row.id,
+            id: row.id, url: link(row.id), projectId: clean(row.projectId), label: clean((readable && heading) || row.name || row.preview) ?? row.id,
             level, atomType: clean(row.atomType), role: level === 0 ? 'root' : level === 1 ? 'direct' : level ? 'indirect' : Number(row.isEvent) ? 'event'
                 : related.some(e => (e.child === row.id || e.parent === row.id) && e.kind !== 'mention') ? 'related' : 'mention',
             ...(correctionIds.length && dependency ? { acknowledged, pending } : {}),
@@ -293,12 +295,15 @@ export async function researchImpact(client: SiYuanClient, permissions: Permissi
         upstreamCorrections.push(...result.entries);
         partial ||= result.hasMore;
     }
+    const linked = nodes.filter(n => blockId.test(n.id));
+    const graphLabel = (label: string) => label.replace(/[^\p{L}\p{N} ._-]/gu, ' ').trim().slice(0, 44);
     const mermaid = ['flowchart LR',
-        ...nodes.map(n => `  n${n.id}["${n.label.replace(/[^\p{L}\p{N} ._-]/gu, ' ').slice(0, 44)}"]`),
+        ...nodes.map(n => `  n${n.id}["${graphLabel(n.label) || n.id}"]`),
         ...links.map(e => `  n${e.parent} ${knowledgeDependencyDirection(e.kind) === 'both' ? '<-->' : knowledgeDependencyDirection(e.kind) === 'related' || restrictions.has(e.kind) ? '-.->' : '-->'}|${e.kind}| n${e.child}`),
-        ...nodes.filter(n => /^\d{14}-[a-z0-9]{7}$/.test(n.id)).map(n => `  click n${n.id} "${n.url}"`),
+        ...linked.map(n => `  click n${n.id} "${n.url}"`),
     ].join('\n');
     return createJsonResult({
+        sourceIndexMarkdown: linked.map(n => `- [${graphLabel(n.label) || n.id}](${n.url})`).join('\n'),
         nodes, links, mermaid, corrections: errata.entries, direction, depth, limit,
         upstream: upstreamIds, upstreamCorrections, downstream: [...downstream].filter(key => visible.has(key)),
         restrictions: links.filter(e => restrictions.has(e.kind)),

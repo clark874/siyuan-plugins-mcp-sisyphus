@@ -58,7 +58,7 @@ describe('思源文献库', () => {
         const result = await callLiteratureTool(client, { action: 'find_evidence', doi: 'https://doi.org/10.1234/TEST', query: '结果' },
             buildDefaultToolConfig().literature, permissions);
         expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({
-            status: 'found', papers: [{ documentId: doc, doi: '10.1234/test' }],
+            status: 'found', reuse: { stage: 'source_read_back' }, papers: [{ documentId: doc, doi: '10.1234/test' }],
             evidence: [{ documentId: doc, blockId: block, text: '直接相关的正文。', heading: '结果' }],
         });
     });
@@ -78,11 +78,19 @@ describe('思源文献库', () => {
         });
     });
 
+    it('仅按 DOI 找到目录绑定后给出原文分窗入口', async () => {
+        const { client, permissions } = fixture();
+        const result = await callLiteratureTool(client, { action: 'find_evidence', doi: '10.1234/test' },
+            buildDefaultToolConfig().literature, permissions);
+        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({ status: 'found', evidence: [],
+            reuse: { stage: 'identity_only', readDocument: { tool: 'document', operation: 'get_doc', args: { id: doc } } } });
+    });
+
     it('精确书目不存在时结束查找', async () => {
         const { client, permissions, request } = fixture();
         const result = await callLiteratureTool(client, { action: 'find_evidence', doi: '10.1234/missing', query: '结果', semantic: true, rerank: true },
             buildDefaultToolConfig().literature, permissions);
-        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({ status: 'not_found' });
+        expect(JSON.parse(result.content[0].text ?? '{}')).toMatchObject({ status: 'not_found', reuse: { stage: 'no_readback' } });
         expect(request.mock.calls.every(([endpoint]) => endpoint === '/api/query/sql')).toBe(true);
     });
 

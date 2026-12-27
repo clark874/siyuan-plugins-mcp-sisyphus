@@ -107,4 +107,6 @@ siyuan av add-rows --av-id <attribute-view-id> --primary-key-texts "Plain text r
 
 ## 思源 3.9.1 图表与树形视图
 
-用 `view_configure` 的 `create` 或 `set_layout` 操作指定 `layout: "chart"`。建议新建独立视图，保留原表格。统计字段和图表样式在思源界面设置。`render` 返回 `rowFormat: "aggregate_only"` 时读取 `view.chartPoints`，不能把缺少明细当作空表，也不能把多选分组之和当作独立论文数。需要明细时指定表格视图 ID。树形筛选返回 `filterScope: "roots_only"` 时，子项可能不符合筛选条件，需单独核查层级和分页。
+用 `view_configure` 的 `create` 或 `set_layout` 操作指定 `layout: "chart"`。建议新建独立视图，保留原表格。使用 `view_get` 读取图表的 `revision`、`chart` 与 `keys`，再用 `view_configure` 的 `set_chart` 传入 `avID`、`blockID`、`viewID`、`revision` 和完整 `chart`，预检后执行。图表类型 `type` 支持 `bar/line/pie`，`groupKeyID` 指向本库文本、单选、多选或日期列。日期单位 `dateUnit` 可为 `day/month/year`，默认按月。计算方式 `aggregate` 为 `count` 时省略或清空 `numberKeyID`，为 `sum/average` 时指定数值列 ID。内核事务不提供原子版本条件，预检后应避免并发编辑，以执行后的回读为准。
+
+`render` 返回 `rowFormat: "aggregate_only"` 时读取 `view.chartPoints`，不能把缺少明细当作空表，也不能把多选分组之和当作独立论文数。需要明细时指定表格视图 ID。树形筛选返回 `filterScope: "roots_only"` 时，子项可能不符合筛选条件，需单独核查层级和分页。

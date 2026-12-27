@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { performTransactions } from '../../api/transaction';
 import { getVersion, requireKernel389 } from '../../api/system';
 import type { SiYuanClient } from '../../api/client';
 import { callOfficialMcpTool } from '../../core/official-mcp-bridge';
@@ -41,12 +42,20 @@ const group = z.object({
     valueSource: z.enum(['stored', 'rendered']).optional(),
 }).strict();
 
+const chartSettings = z.object({
+    type: z.enum(['bar', 'line', 'pie']),
+    groupKeyID: z.union([nodeId, z.literal('')]),
+    dateUnit: z.enum(['day', 'month', 'year']),
+    aggregate: z.enum(['count', 'sum', 'average']),
+    numberKeyID: z.union([nodeId, z.literal('')]),
+}).strict();
+
 const nativeOperations = {
     create: 'view_add', duplicate: 'view_duplicate', update: 'view_update', move: 'view_move',
     move_field: 'view_field_move', set_visibility: 'view_visibility_set', set_filters: 'view_filters_set',
     set_sorts: 'view_sorts_set', set_group: 'view_group_set', set_layout: 'view_layout_set',
 } as const;
-const operation = z.enum(Object.keys(nativeOperations) as [keyof typeof nativeOperations, ...Array<keyof typeof nativeOperations>]);
+const operation = z.enum(['set_chart', ...Object.keys(nativeOperations) as Array<keyof typeof nativeOperations>]);
 type ViewOperation = z.infer<typeof operation>;
 
 const scope = {
@@ -63,7 +72,9 @@ const viewConfigure = z.object({
     name: z.string().trim().min(1).max(256).optional(),
     icon: z.string().max(256).optional(),
     desc: z.string().max(4096).optional(),
-    layout: layout.optional().describe('图表布局 chart 需思源 3.9.1，统计字段在思源界面配置。'),
+    layout: layout.optional().describe('图表布局 chart 需思源 3.9.1，统计字段用 set_chart 配置。'),
+    chart: chartSettings.extend({ groupKeyID: nodeId, dateUnit: chartSettings.shape.dateUnit.default('month'),
+        numberKeyID: chartSettings.shape.numberKeyID.default('') }).optional().describe('完整图表配置。按 groupKeyID 分组，求和与均值须提供数值列 numberKeyID。'),
     filters: z.array(filter).max(100).optional().describe('完整筛选列表，空数组清空。'),
     sorts: z.array(order).max(100).optional().describe('完整排序列表，空数组清空。'),
     group: group.optional().describe('原生分组对象，{} 清空。'),
@@ -82,6 +93,7 @@ const fieldsByOperation: Record<ViewOperation, { required: Array<keyof Configure
     set_filters: { required: ['viewID', 'revision', 'filters'] },
     set_sorts: { required: ['viewID', 'revision', 'sorts'] },
     set_group: { required: ['viewID', 'revision', 'group'] },
+    set_chart: { required: ['viewID', 'revision', 'chart'] },
     set_layout: { required: ['viewID', 'revision', 'layout'] },
 };
 const common = new Set(['action', 'avID', 'blockID', 'operation']);
@@ -130,8 +142,8 @@ async function readView(client: SiYuanClient, input: Scope, viewID: string): Pro
     return view;
 }
 
-async function readScopedState(client: SiYuanClient, permMgr: PermissionManager, input: Scope & { layout?: string }, change?: ViewOperation) {
-    if (input.layout === 'chart') {
+async function readScopedState(client: SiYuanClient, permMgr: PermissionManager, input: Scope & Pick<Configure, 'layout' | 'chart'>, change?: ViewOperation) {
+    if (input.layout === 'chart' || change === 'set_chart') {
         const version = /^(\d+)\.(\d+)\.(\d+)(?:$|[-+])/.exec(await getVersion(client));
         if (!version || Number(version[1]) < 3 || (Number(version[1]) === 3 &&
             (Number(version[2]) < 9 || (Number(version[2]) === 9 && Number(version[3]) < 1)))) {
@@ -158,7 +170,24 @@ async function readScopedState(client: SiYuanClient, permMgr: PermissionManager,
     const firstId = nodeId.safeParse((avData as { views?: Array<{ id?: string }> }).views?.[0]?.id);
     const viewID = input.viewID ?? (firstId.success ? firstId.data : undefined);
     if (!viewID) throw createSemanticError('not_found', '数据库没有可供读取的视图。');
-    return { mirrorIDs, view: await readView(client, input, viewID) };
+    const view = await readView(client, input, viewID);
+    if (view.layout === 'chart') {
+        // 原生 view_get 不返回统计配置，按视图 ID 从已核权的数据库读取并纳入预检哈希。
+        const stored = (avData as { views: Array<{ id: string; chart?: unknown }> }).views.find(v => v.id === viewID);
+        view.chart = readResponse(chartSettings, stored?.chart);
+    }
+    if (change === 'set_chart') {
+        const chart = input.chart!;
+        const keys = readResponse(z.array(z.object({ id: nodeId, type: z.string() })), view.keys);
+        const fieldType = (id: string) => keys.find(k => k.id === id)?.type;
+        if (!view.chart || !['text', 'select', 'mSelect', 'date', 'created', 'updated'].includes(fieldType(chart.groupKeyID) ?? '')) {
+            throw createSemanticError('invalid_arguments', '请指定图表视图并选择文本、单选、多选或日期分组列。');
+        }
+        if (chart.aggregate === 'count' ? chart.numberKeyID !== '' : fieldType(chart.numberKeyID) !== 'number') {
+            throw createSemanticError('invalid_arguments', '计数请留空数值列，求和与均值须指定本库数值列。');
+        }
+    }
+    return { mirrorIDs, view };
 }
 
 export async function readAvViewWriteState(client: SiYuanClient, permMgr: PermissionManager, rawArgs: Record<string, unknown>) {
@@ -184,6 +213,17 @@ const configureView: ToolActionHandler = async ({ client, permMgr, rawArgs }) =>
         throw createSemanticError('invalid_arguments', '视图版本已变化，请重新读取视图再预检。', 'stale_view_revision');
     }
     const { action: _action, operation, avID, ...fields } = input;
+    if (operation === 'set_chart') {
+        const op = { action: 'setAttrViewChart', avID, blockID: input.blockID, viewID: before.viewID };
+        await performTransactions(client, [{
+            doOperations: [{ ...op, data: input.chart }], undoOperations: [{ ...op, data: before.chart }],
+        }]);
+        const { view } = await readScopedState(client, permMgr, input);
+        if (!view.chart || hashWriteState(view.chart) !== hashWriteState(input.chart)) {
+            throw new Error('图表配置独立回读未匹配，请先核对视图，勿直接重试。');
+        }
+        return createJsonResult({ ...view, success: true, operation, verification: { status: 'verified', method: 'chart-readback' } });
+    }
     const result = await callOfficialMcpTool(client, 'database', { ...fields, id: avID, action: nativeOperations[operation] });
     if (result.isError) return result;
     const reported = readNativeData(result);

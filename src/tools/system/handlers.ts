@@ -84,7 +84,7 @@ function buildBootstrapNextCalls(
         nextCalls.push({
             tool: 'literature',
             action: 'find_evidence',
-            purpose: '查读已入库论文时，从可用文献目录定位论文及证据，并按返回的块 ID 回读原文。',
+            purpose: '对照经典论文、复核已知文献时先查可读目录，按 DOI 或题名定位，再回读原文。仅身份命中不能支持主张。',
         });
     }
     if (memoryStatus !== 'missing' && capabilities.fs.actions.read) {

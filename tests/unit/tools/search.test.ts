@@ -277,7 +277,7 @@ describe('search tool filtering', () => {
         });
         const request = vi.fn(async (_endpoint: string, { stmt }: { stmt: string }) => {
             if (stmt.includes('SELECT b.id,b.box FROM blocks')) return [{ id: ids[0], box:'ok' }];
-            if (stmt.includes('research_nodes')) return ids.map(id => ({ id, box:'ok' }));
+            if (stmt.includes('research_nodes')) return ids.map(id => ({ id, box:'ok', name:'test-id', preview:'路径定义　正文' }));
             if (stmt.includes('edge.id AS relation_id')) return [
                 edge('assumes',0,1,'theorem','assumption'), edge('specializes',2,0),
                 edge('assumes',3,1,'theorem','assumption'), edge('refutes',4,0,'counterexample'),
@@ -290,6 +290,8 @@ describe('search tool filtering', () => {
         }, buildDefaultToolConfig().search, perm as never));
         expect(result).toMatchObject({ upstream:[ids[1]], downstream:[ids[2]], restrictions:[{ kind:'refutes' }],
             partial:false, depthLimitReached:false });
+        expect(result.sourceIndexMarkdown).toContain(`[路径定义](siyuan://blocks/${ids[0]})`);
+        expect(result.mermaid).toContain('路径定义');
         expect(result.mermaid).toContain(`click n${ids[0]} "siyuan://blocks/${ids[0]}"`);
     });
 

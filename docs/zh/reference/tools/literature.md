@@ -2,6 +2,14 @@
 
 文献库是一个独立的思源笔记本。AV 保存可查询的书目与来源，每条记录绑定真实的全文文档。Sisyphus 通过只读入口将目录、论文和原文块提供给学术写作流程。
 
+## 复用已有原文
+
+接续项目先核对已有结论和更正。比较已知论文时，直接使用 DOI 或题名查可读目录，题名片段仅筛选候选。可将 DOI 和原语关键词一起传入，无需先列出全库。只有项目内查询才限定项目，不能自动放宽范围。
+
+- `reuse.stage=identity_only` 表示目录定位，将 `reuse.readDocument.operation` 作为 `action`，连同 `args` 调用 `document` 分窗阅读。也可指定 `documentId` 和 `keywords` 查段落。
+- `source_read_back` 表示已有原文块，须确认版本、上下文和主张。核证仍有效且适用范围未变才复用。公式、图表及页码按需回到本机原件。
+- `no_readback` 表示本次没有原文块。先看 `status`、`partial` 和 `reuse.scope`，检查选本、分页及目录权限。缺口明确后再补查外部来源。书目核验与新颖性审计分别执行。
+
 ## 先查目录，再查原文
 
 调用 `literature.find_evidence` 时省略检索词。若返回多库列表，选择 `catalogBlockId` 后再调用，设 `limit: 1` 即可低成本查看分页前的 `summary`。单库未指定项目时，`inventory` 统计整表行数、未绑定行及未解析或不可读行。其余统计按筛选后的可读绑定行计算，`distinctDocuments` 按文档 ID 去重，同一论文的不同版本可能是多篇文档。

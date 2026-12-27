@@ -25,7 +25,7 @@ After resolving the entry, start with the read-only live bootstrap:
 siyuan-sisyphus system bootstrap --json
 ```
 
-读取已有文献先用 literature.find_evidence。DOI、documentId、完整题名 title 或 zoteroKey 可以直接查可读目录，指定项目用 projectId。只知部分题名用 titleContains。发现目录用 system.bootstrap 的 literature.libraries 或 project.snapshot。row_candidate 表示只有行级项目依据，不能自动授予归属或合并多库。catalog_selection_required 先选正确目录，ambiguous 先区分版本。按 documentId、完整 sourceSha256、pdfSha256 或 sourceVersion 选本，多条件必须同时满足。中文问题可传 query 和原语关键词 keywords。遇到 retrieval_incomplete 或 partial 检查 retrieval 的 lexicalIssues、failedDocuments 和 recallMayHaveMore。按文档补查，不能据此断言无前例。默认不启用外部向量和 Jev。超出精排预算保留原排序。
+读取已有文献先用 literature.find_evidence。先区分身份与正文。reuse.stage 为 identity_only 时将 reuse.readDocument.operation 作为 action，连同 args 调用 document，或用 documentId 和原语关键词定位段落。source_read_back 仅表示回读片段，仍须核上下文。旧版无 reuse 时核对 evidence 是否非空。局部未命中且任务允许扩大范围时再查可读全局目录，不隐式扩大项目权限。DOI、documentId、完整题名 title 或 zoteroKey 可以直接查可读目录，指定项目用 projectId。只知部分题名用 titleContains。发现目录用 system.bootstrap 的 literature.libraries 或 project.snapshot。row_candidate 表示只有行级项目依据，不能自动授予归属或合并多库。catalog_selection_required 先选正确目录，ambiguous 先区分版本。按 documentId、完整 sourceSha256、pdfSha256 或 sourceVersion 选本，多条件必须同时满足。中文问题可传 query 和原语关键词 keywords。遇到 retrieval_incomplete 或 partial 检查 retrieval 的 lexicalIssues、failedDocuments 和 recallMayHaveMore。按文档补查，不能据此断言无前例。默认不启用外部向量和 Jev。超出精排预算保留原排序。
 
 命中后按 blockId 回读原文、标题、邻段和截断范围。roleBasis 为 unmarked 表示缺少标注，stale 表示指纹已变。sourceSha256 是登记来源指纹，不一定是 PDF。原件核对优先使用本机已安装的 sisyphus-literature 命令，未安装时可使用接入包中的 python3 scripts/literature-files.py。本机默认清单为用户主目录下的 literature/index.json。仅限本机，不经 MCP 发送原件和本机路径。
 

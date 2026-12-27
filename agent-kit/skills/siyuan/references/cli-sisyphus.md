@@ -19,6 +19,10 @@ siyuan-sisyphus system bootstrap --json
 
 本入口通过 SiYuan Sisyphus 操作思源笔记。用户只需说明要读什么、保存什么或接续哪个项目；由本入口选择操作规程，不要求记忆场景技能、四个命令、projectId 或 action。先判断是只读、方案还是已授权写入；审阅与方案本身不授权修改。
 
+## 已有论文与研究讨论
+
+项目讨论先回读已有判断、更正和限制。只讨论呈现或以经典论文作类比，不自动外查。需要核对已知论文时，即使用户没有点名思源，也先用 literature.find_evidence 定位并回读。身份、版本、主张和适用范围一致且核证仍有效才复用。公式、图表、页码或正文缺口优先核本机原件，再按缺口外查。新增发现和新颖性审计仍需外部检索。仅核书目用 citation-check。
+
 ## 连接与资料发现
 
 先使用当前客户端已连接的 Sisyphus MCP。若工具栏没有该入口，读取 [CLI 后备规程](references/cli.md)，直接检查已知本机命令。Agent Kit 支持显式安装 Antigravity 连接；客户端刷新由用户操作。
@@ -79,6 +83,7 @@ name 是确定地址，必须读到承担回答的正文；标题锚点、数据
 
 - 写前读取；结构化文档按稳定块增量修改；受影响文档保留恢复点，写后回读。
 - 严格预检仅在 preflightState=ready 时原样合入 credentials。结果未知时先用 system.get_write_receipt 查原 requestId。恢复点未确认，停止所有依赖写入。
+- 展示研究图时将 mermaid 放入代码块，图下附 sourceIndexMarkdown 作为原文索引。原生节点无法跳转时仍可从索引回读。
 - 用 search.impact 的 direction=upstream 或 both 查前提。区分支持、证明和反例，数值近似、有限范围未找到反例均不能自动记为证明。同项目复用可设 scope=same_project，按需排除当前工作线 excludeWorkstream。分篇归属用 project.paper_manifest，传 projectId，单篇传 paperKey，批量传 paperKeys（最多 100 个）。proof=true 时按 proof.links 回查证明责任，restrictionReach 只提示额外限制路径，不写入披露。项目 partial 与 coverage.localIssue 分读，未知范围不作完整结论。
 - 数学盘点在同一查询指定 auditWorkstream，可加 sourceIds（至多 100 个已知来源块）和 auditAV（avID、blockID、column 指向状态列）。检查 audit.findings、populated、sourceReview 和 candidates。来源更新时间晚于绑定块或没有直接绑定只作待查线索。共享前提不等于同一命题，缺直接证明边不等于无证明。属性视图文字不提升核验等级。
 - 数学编译预检时核对 custom-reuse-conditions、custom-reusable-part、custom-non-inheritable、custom-verification-axes 和 custom-symbol-defs。只填有原证支持的字段，回读来源、限制与反例，保留失败范围。

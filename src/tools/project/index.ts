@@ -1178,6 +1178,9 @@ const projectTool = defineTool<ProjectAction>({
             if (parsed.view === 'working_set' && 'projections' in result && result.workingSet) {
                 const { current, workstreams, artifactScope } = result.workingSet;
                 return createJsonResult({ action: parsed.action, view: parsed.view, status: result.status, project: result.project,
+                    ...(config.ok && config.config.literature.enabled && config.config.literature.actions.find_evidence
+                        ? { literatureEntry: { tool: 'literature', operation: 'find_evidence',
+                            hint: '已有论文按 DOI 或题名先查可读目录，项目归属另核。仅限本项目时传 projectId。' } } : {}),
                     goal: current?.fields.goal ?? null, current, workstreams, artifactScope,
                     events: result.events.map(({ id, content, occurredAt, attributes }) => ({ id, occurredAt, workstream: attributes['custom-progress-workstream'] || null, eventText: clip(content, 300) })),
                     artifacts: result.artifacts, artifactIndexId: result.projections.artifactIndex?.id ?? null,

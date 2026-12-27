@@ -35,9 +35,10 @@ export async function discoverLiteratureLibraries(client: SiYuanClient, permMgr:
     const libraries = [];
     for (const row of visible) {
         const projects = projectKeys(row.projects ?? '');
+        const queryArgs = { catalogBlockId: row.id, ...(projectId ? { projectId } : {}) };
         const catalog = { catalogBlockId: row.id, avId: row.av_id, notebookId: row.box, documentId: row.root_id,
             title: row.title, url: link(row.id), projects,
-            query: { tool: 'literature', operation: 'find_evidence', catalogBlockId: row.id, ...(projectId ? { projectId } : {}) } };
+            query: { tool: 'literature', operation: 'find_evidence', ...queryArgs } };
         if (!projectId || projects.includes(normalized(projectId))) {
             libraries.push({ ...catalog, association: projectId ? 'registered' : 'global' });
         } else if (!projects.length) {
@@ -232,9 +233,26 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
     const project = args.projectId && normalized(args.projectId);
     const catalogs = allCatalogs.filter(c => (!args.catalogBlockId || c.catalogBlockId === args.catalogBlockId)
         && (!project || !c.projects.length || c.projects.includes(project)));
-    const result = (status: string, payload: Record<string, unknown> & { retrieval?: Record<string, unknown> } = {}) =>
-        createJsonResult({ status, readOnly: true, source: 'siyuan_literature', ...payload,
+    const result = (status: string, payload: Record<string, unknown> & { retrieval?: Record<string, unknown> } = {}) => {
+        const scope = args.catalogBlockId || project ? 'restricted' : 'readable_catalogs';
+        const blocks = Array.isArray(payload.evidence) ? payload.evidence : [];
+        const located = (status === 'found' || status === 'no_evidence') && !blocks.length
+            && Array.isArray(payload.papers) && payload.papers[0];
+        const stage = blocks.length ? 'source_read_back' : located ? 'identity_only' : 'no_readback';
+        const next = payload.partial || status === 'catalog_unavailable' || status === 'retrieval_incomplete'
+            ? '读取不完整，先核查权限、失败文档与截断范围，不能据此判缺。'
+            : blocks.length ? '核对原文上下文、版本与主张。已回读的片段不自动等于已核证。'
+            : located ? '已定位文档。按 readDocument 分窗读正文，或加原语关键词查段落。'
+            : status === 'ambiguous' || status === 'catalog_selection_required' ? '先核对目录及版本，按目录或文档 ID 精确选本。'
+            : status === 'no_evidence' ? '未命中段落。检查分页、原语关键词和已定位正文，不能推断文献缺失。'
+            : status === 'catalog' ? '先确认候选身份，再按文档 ID 和原语关键词查正文。'
+            : scope === 'restricted' ? '仅当前范围未命中。任务允许时另查可读全局目录，保留身份和版本条件。'
+            : '核对目录可用性、题名变体和本机原件。仍有证据缺口再外查，不能推断论文不存在。';
+        return createJsonResult({ status, readOnly: true, source: 'siyuan_literature', ...payload,
+            reuse: { stage, scope, next, ...(located ? { readDocument: { tool: 'document', operation: 'get_doc',
+                args: { id: located.documentId, includeBlockIds: true } } } : {}) },
             retrieval: { ...payload.retrieval, roleScheme: literatureRoleScheme } });
+    };
     if (!catalogs.length) return result(args.catalogBlockId ? 'catalog_not_found' : 'catalog_missing', { catalogs: [] });
     const doi = args.doi ?? (args.query && /^10\.\d{4,9}\/\S+$/.test(doiOf(args.query)) ? args.query : undefined);
     const exact = Boolean(args.documentId || doi || args.title || args.zoteroKey || args.sourceSha256 || args.pdfSha256 || args.sourceVersion);

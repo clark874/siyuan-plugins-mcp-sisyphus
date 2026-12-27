@@ -27,7 +27,7 @@ import {
 export const LITERATURE_TOOL_NAME = 'literature';
 
 export const LITERATURE_VARIANTS: ActionVariant<LiteratureAction>[] = [
-    createZodActionVariant('find_evidence', LiteratureFindEvidenceSchema, '发现思源文献目录，定位论文并回读原文证据。省略查询条件时返回目录概况或可选目录。'),
+    createZodActionVariant('find_evidence', LiteratureFindEvidenceSchema, '已知论文、经典范文和原文复查的首选入口。按 DOI 或题名定位，核对 reuse.stage，按关键词查正文。省略条件返回目录概况或可选目录。'),
     createZodActionVariant('status', LiteratureStatusSchema, 'Check the local Zotero source and detect upstream MCP contract drift.'),
     createZodActionVariant('list_collections', LiteratureListCollectionsSchema, 'List Zotero collections without exposing local attachment paths.'),
     createZodActionVariant('list_collection_items', LiteratureListCollectionItemsSchema, 'List papers in one Zotero collection.'),
