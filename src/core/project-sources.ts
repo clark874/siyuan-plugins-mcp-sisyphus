@@ -713,6 +713,16 @@ async function collectTrackedPaths(root: string): Promise<string[]> {
     return output.split('\0').filter(Boolean).map(normalizeProjectRelativePath).sort();
 }
 
+// 并发读取元数据，按原顺序消费。目录队列会在消费时追加，预算和清单顺序仍由调用方决定。
+async function* scanBatches<T>(paths: string[], size: number, inspect: (item: string) => Promise<T>) {
+    let cursor = 0;
+    while (cursor < paths.length) {
+        const batch = paths.slice(cursor, cursor + size);
+        cursor += batch.length;
+        yield* await Promise.all(batch.map(inspect));
+    }
+}
+
 async function collectFilesystemPaths(
     root: string,
     roots: string[],
@@ -726,50 +736,37 @@ async function collectFilesystemPaths(
     const pending = roots.length > 0 ? [...roots] : [''];
     const scheduled = new Set(pending);
     let visitedEntries = 0;
-    while (pending.length > 0) {
-        const relativeParent = pending.shift()!;
+    const inspectDirectory = async (relativeParent: string) => {
         const absoluteParent = path.join(root, ...relativeParent.split('/').filter(Boolean));
         const parentExclusion = relativeParent ? exclusionFor(relativeParent, exclusionRules) : undefined;
-        if (parentExclusion?.reason === 'sensitive_path') {
-            exclusions.push({ relativePath: relativeParent, reason: 'sensitive_path', kind: 'special' });
-            continue;
-        }
+        const skip = (reason: ProjectManifestExclusion['reason'], kind: ProjectManifestExclusion['kind']) =>
+            ({ relativeParent, exclusion: { relativePath: relativeParent, reason, kind } });
+        if (parentExclusion?.reason === 'sensitive_path') return skip('sensitive_path', 'special');
         let parentStat: fs.Stats;
         try {
             parentStat = await fs.promises.lstat(absoluteParent);
         } catch (error) {
             if (!allowMissingRoots || !relativeParent || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            exclusions.push({ relativePath: relativeParent, reason: 'missing_from_worktree', kind: 'special' });
-            continue;
+            return skip('missing_from_worktree', 'special');
         }
-        if (relativeParent) {
-            if (parentExclusion) {
-                if (!seen.has(relativeParent)) {
-                    seen.add(relativeParent);
-                    exclusions.push({
-                        relativePath: relativeParent,
-                        reason: parentExclusion.reason,
-                        kind: parentStat.isDirectory() ? 'directory' : parentStat.isSymbolicLink() ? 'symlink' : parentStat.isFile() ? 'file' : 'special',
-                    });
-                }
-                continue;
-            }
-            if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
-                if (!seen.has(relativeParent)) {
-                    seen.add(relativeParent);
-                    files.push(relativeParent);
-                }
-                continue;
-            }
+        if (parentExclusion) {
+            return skip(parentExclusion.reason, parentStat.isDirectory() ? 'directory' : parentStat.isSymbolicLink() ? 'symlink' : parentStat.isFile() ? 'file' : 'special');
         }
-        if (await fs.promises.realpath(absoluteParent) !== absoluteParent) {
+        if (relativeParent && (!parentStat.isDirectory() || parentStat.isSymbolicLink())) return { relativeParent };
+        if (await fs.promises.realpath(absoluteParent) !== absoluteParent) return skip('symlink_not_followed', 'symlink');
+        return { relativeParent, entries: await fs.promises.readdir(absoluteParent, { withFileTypes: true }) };
+    };
+    for await (const item of scanBatches(pending, 4, inspectDirectory)) {
+        const { relativeParent } = item;
+        if (!('entries' in item)) {
             if (!seen.has(relativeParent)) {
                 seen.add(relativeParent);
-                exclusions.push({ relativePath: relativeParent, reason: 'symlink_not_followed', kind: 'symlink' });
+                if ('exclusion' in item) exclusions.push(item.exclusion);
+                else files.push(relativeParent);
             }
             continue;
         }
-        const entries = await fs.promises.readdir(absoluteParent, { withFileTypes: true });
+        const { entries } = item;
         entries.sort((left, right) => left.name.localeCompare(right.name));
         for (const entry of entries) {
             visitedEntries += 1;
@@ -930,31 +927,32 @@ async function buildScannedManifest(
         throw new Error(`Project manifest exceeds maxEntries=${maxEntries}; narrow includePaths or exclusions before retrying.`);
     }
 
-    for (const relativePathValue of candidatePaths) {
+    const inspectFile = async (relativePathValue: string) => {
         const relativePath = normalizeProjectRelativePath(relativePathValue);
         const excluded = exclusionFor(relativePath, record.exclusions);
-        if (excluded?.reason === 'sensitive_path') {
-            exclusions.push({ relativePath, reason: 'sensitive_path', kind: 'special' });
-            continue;
-        }
+        const skip = (reason: ProjectManifestExclusion['reason'], kind: ProjectManifestExclusion['kind']) =>
+            ({ exclusion: { relativePath, reason, kind } });
+        if (excluded?.reason === 'sensitive_path') return skip('sensitive_path', 'special');
         const absolutePath = path.join(root, ...relativePath.split('/'));
         ensureWithinRoot(root, absolutePath);
-        let stat: fs.Stats;
         try {
             const parent = path.dirname(absolutePath);
-            if (await fs.promises.realpath(parent) !== parent) {
-                exclusions.push({ relativePath, reason: 'symlink_not_followed', kind: 'symlink' });
-                continue;
-            }
-            stat = await fs.promises.lstat(absolutePath);
+            if (await fs.promises.realpath(parent) !== parent) return skip('symlink_not_followed', 'symlink');
+            return { relativePath, excluded, absolutePath, stat: await fs.promises.lstat(absolutePath) };
         } catch (error) {
             if (!(error instanceof Error) || !('code' in error) || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            return skip('missing_from_worktree', 'special');
+        }
+    };
+    for await (const item of scanBatches(candidatePaths, 16, inspectFile)) {
+        if ('exclusion' in item) {
             if (entries.length + exclusions.length >= maxEntries) {
                 throw new Error(`Project manifest exceeds maxEntries=${maxEntries}; narrow includePaths or exclusions before retrying.`);
             }
-            exclusions.push({ relativePath, reason: 'missing_from_worktree', kind: 'special' });
+            exclusions.push(item.exclusion);
             continue;
         }
+        const { relativePath, excluded, absolutePath, stat } = item;
         if (excluded) {
             const parentExcluded = exclusions.some((item) => relativePath.startsWith(`${item.relativePath}/`));
             if (!parentExcluded) {

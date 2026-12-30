@@ -69,8 +69,10 @@ async function resolveDocumentContextViaSql(client: SiYuanClient, id: string): P
     const row = Array.isArray(rows) && rows.length > 0 && rows[0] && typeof rows[0] === 'object'
         ? rows[0] as Record<string, unknown>
         : null;
-    if (!row) return null;
+    return row ? contextFromRow(row, id) : null;
+}
 
+function contextFromRow(row: Record<string, unknown>, id: string): ResolvedDocumentContext | null {
     const notebook = typeof row.box === 'string' && row.box.length > 0 ? row.box : null;
     const path = typeof row.path === 'string' && row.path.length > 0 ? row.path : null;
     if (!notebook || !path) return null;
@@ -161,13 +163,7 @@ async function resolveNotebookForPathCached(
     return pending;
 }
 
-export async function resolveResultItemContext(
-    client: SiYuanClient,
-    item: unknown,
-    cache?: ResultResolutionCache,
-): Promise<ResultItemContext | null> {
-    if (!item || typeof item !== 'object') return null;
-
+function resultLocation(item: object) {
     const typedItem = item as Record<string, unknown>;
     const notebook = [typedItem.notebook, typedItem.box, typedItem.boxID, typedItem.notebookId]
         .find((value): value is string => typeof value === 'string' && value.length > 0);
@@ -183,6 +179,44 @@ export async function resolveResultItemContext(
         typedItem.docId,
         typedItem.id,
     ].find((value): value is string => typeof value === 'string' && value.length > 0);
+
+    return { notebook, path, documentId };
+}
+
+// 只预填本轮能直接核实的记录。截断、缺项及旧内核均沿用逐块解析。
+async function preloadContexts(client: SiYuanClient, ids: string[], cache: ResultResolutionCache) {
+    const part = [...new Set(ids)].filter(id => !cache.documentContextById.has(id));
+    if (part.length < 2) return;
+    const list = part.map(id => `'${escapeSqlString(id)}'`).join(',');
+    const rows = await searchApi.querySQL(client,
+        `SELECT id, root_id, box, path FROM blocks WHERE id IN (${list}) LIMIT ${part.length}`).catch(() => []);
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const id = (row as Record<string, unknown>).id;
+        if (typeof id !== 'string' || !part.includes(id)) continue;
+        const context = contextFromRow(row as Record<string, unknown>, id);
+        if (context) boundedSet(cache.documentContextById, id, Promise.resolve(context));
+    }
+}
+
+export async function preloadResultContexts(client: SiYuanClient, items: unknown[], cache: ResultResolutionCache) {
+    const ids = items.flatMap(item => {
+        if (!item || typeof item !== 'object') return [];
+        const { documentId, notebook, path } = resultLocation(item);
+        return documentId && !(notebook && path) ? [documentId] : [];
+    });
+    await preloadContexts(client, ids, cache);
+}
+
+export async function resolveResultItemContext(
+    client: SiYuanClient,
+    item: unknown,
+    cache?: ResultResolutionCache,
+): Promise<ResultItemContext | null> {
+    if (!item || typeof item !== 'object') return null;
+
+    const { notebook, path, documentId } = resultLocation(item);
 
     if (notebook && path) {
         return {
@@ -227,12 +261,11 @@ export async function resolveResultItemContext(
     return null;
 }
 
-async function checkPermissionForDocumentContext(
+function checkPermissionForDocumentContext(
     permMgr: PermissionManager,
     context: ResolvedDocumentContext,
     required: PermissionRequirement,
-): Promise<ToolResult | null> {
-    await permMgr.reload();
+): ToolResult | null {
     const allowed = required === 'delete'
         ? permMgr.canDelete(context.notebook)
         : required === 'write'
@@ -251,8 +284,28 @@ export async function ensurePermissionForDocumentId(
     required: PermissionRequirement,
 ): Promise<{ context: ResolvedDocumentContext; denied: ToolResult | null }> {
     const context = await resolveDocumentContextById(client, id);
-    const denied = await checkPermissionForDocumentContext(permMgr, context, required);
+    await permMgr.reload();
+    const denied = checkPermissionForDocumentContext(permMgr, context, required);
     return { context, denied };
+}
+
+export async function ensurePermissionForDocumentIds(
+    client: SiYuanClient, permMgr: PermissionManager, ids: string[], required: PermissionRequirement,
+): Promise<ToolResult | null> {
+    const unique = [...new Set(ids)];
+    for (let start = 0; start < unique.length; start += 60) {
+        const part = unique.slice(start, start + 60);
+        const cache = createResultResolutionCache();
+        await preloadContexts(client, part, cache);
+        if (cache.documentContextById.size) await permMgr.reload();
+        for (const id of part) {
+            const hit = cache.documentContextById.get(id);
+            const denied = hit ? checkPermissionForDocumentContext(permMgr, await hit, required)
+                : (await ensurePermissionForDocumentId(client, permMgr, id, required)).denied;
+            if (denied) return denied;
+        }
+    }
+    return null;
 }
 
 export async function ensurePermissionForNotebook(

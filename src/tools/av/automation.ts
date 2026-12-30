@@ -3,7 +3,7 @@ import * as avApi from '../../api/av';
 import { performTransactions } from '../../api/transaction';
 import { validateAutomationConfig } from '../../core/automation-safety';
 import { AvAutomationConfigSchema, AvCollectBlocksSchema, AvGetAutomationsSchema, AvPreviewCollectionSchema, AvPreviewTemplateSchema, AvSetAutomationsSchema } from '../../core/types';
-import { ensurePermissionForDocumentId, ensurePermissionForNotebook } from '../internal/context';
+import { ensurePermissionForDocumentIds, ensurePermissionForNotebook } from '../internal/context';
 import type { ToolActionHandler, ToolHandlerContext } from '../internal/define-tool';
 import { createJsonResult, createWriteSuccessResult, type ToolResult } from '../internal/shared';
 import { ensurePermissionForAvId, extractAvRowLookup } from './handlers';
@@ -22,14 +22,10 @@ async function checkReadableReferences(ctx: ToolHandlerContext, avData: unknown,
             const denied = await ensurePermissionForNotebook(ctx.permMgr, notebookID, 'read');
             if (denied) return denied;
         }
-        for (const documentID of rule.blockSource?.documentIDs ?? []) {
-            const { denied } = await ensurePermissionForDocumentId(ctx.client, ctx.permMgr, documentID, 'read');
-            if (denied) return denied;
-        }
-        if (rule.blockSource?.referenceID) {
-            const { denied } = await ensurePermissionForDocumentId(ctx.client, ctx.permMgr, rule.blockSource.referenceID, 'read');
-            if (denied) return denied;
-        }
+        const sources = [...(rule.blockSource?.documentIDs ?? [])];
+        if (rule.blockSource?.referenceID) sources.push(rule.blockSource.referenceID);
+        const deniedSources = await ensurePermissionForDocumentIds(ctx.client, ctx.permMgr, sources, 'read');
+        if (deniedSources) return deniedSources;
         for (const action of rule.actions) {
             const relationAvID = action.target === 'related'
                 ? (avData as AvData)?.keyValues?.find(entry => entry.key?.id === action.relationKeyID)?.key?.relation?.avID
@@ -93,10 +89,8 @@ async function previewCollection(ctx: ToolHandlerContext): Promise<ToolResult> {
     const referencesDenied = await checkReadableReferences(ctx, avData, { ...config, rules: [rule] });
     if (referencesDenied) return referencesDenied;
     const result = await avApi.previewAttributeViewCollection(ctx.client, { avID: parsed.avID, ruleID: parsed.ruleID, page: parsed.page });
-    for (const block of result.blocks) {
-        const source = await ensurePermissionForDocumentId(ctx.client, ctx.permMgr, block.id, 'read');
-        if (source.denied) return source.denied;
-    }
+    const deniedSources = await ensurePermissionForDocumentIds(ctx.client, ctx.permMgr, result.blocks.map(block => block.id), 'read');
+    if (deniedSources) return deniedSources;
     return createJsonResult({ avID: parsed.avID, ruleID: parsed.ruleID, page: parsed.page ?? 1, ...result });
 }
 
@@ -110,10 +104,8 @@ async function collectBlocks(ctx: ToolHandlerContext): Promise<ToolResult> {
     const validationDenied = await validateAutomationConfig(ctx.client, ctx.permMgr, parsed.avID, { ...config, rules: [rule] });
     if (validationDenied) return validationDenied;
     const blockIDs = [...new Set(parsed.blockIDs)];
-    for (const blockID of blockIDs) {
-        const source = await ensurePermissionForDocumentId(ctx.client, ctx.permMgr, blockID, 'write');
-        if (source.denied) return source.denied;
-    }
+    const deniedSources = await ensurePermissionForDocumentIds(ctx.client, ctx.permMgr, blockIDs, 'write');
+    if (deniedSources) return deniedSources;
     await performTransactions(ctx.client, [{ doOperations: [{ action: 'collectAttrViewBlocks', avID: parsed.avID, blockID: parsed.blockID, data: { ruleID: parsed.ruleID, blockIDs } }], undoOperations: [] }]);
     const readback = await avApi.getAttributeView(ctx.client, parsed.avID);
     const lookup = extractAvRowLookup(readback.av);
@@ -134,11 +126,8 @@ async function previewTemplate(ctx: ToolHandlerContext): Promise<ToolResult> {
         throw new Error('模板预览仅支持可写的文本知识字段，不支持关联、资源或计算字段。');
     }
     // 模板只能引用该源库的字段；所有绑定来源必须具有读取权限。
-    for (const row of extractAvRowLookup(source.avData).rows) {
-        if (!row.sourceBlockID) continue;
-        const rowPermission = await ensurePermissionForDocumentId(ctx.client, ctx.permMgr, row.sourceBlockID, 'read');
-        if (rowPermission.denied) return rowPermission.denied;
-    }
+    const deniedSources = await ensurePermissionForDocumentIds(ctx.client, ctx.permMgr, extractAvRowLookup(source.avData).rows.flatMap(row => row.sourceBlockID || []), 'read');
+    if (deniedSources) return deniedSources;
     const value = await avApi.previewAttributeViewTemplate(ctx.client, parsed);
     if (value.type === 'mAsset' || value.type === 'relation' || 'mAsset' in value || 'relation' in value) throw new Error('模板预览返回受限的资源或关联载荷。');
     return createJsonResult({ avID: parsed.avID, targetAvID, itemID: parsed.itemID, keyID: parsed.keyID, value });

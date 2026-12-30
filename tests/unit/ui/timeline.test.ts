@@ -449,12 +449,12 @@ describe('snapshot document timeline', () => {
 
         // 文档节点写 attrs；全局节点只写 global tag。
         expect(createNode).toContain('"/api/repo/createSnapshot"');
-        expect(createNode).toContain('createTimelineTagName(text, currentDocumentId, existingTags)');
+        expect(createNode).toContain('createTimelineTagName(text, documentId, existingTags)');
         expect(createNode).toContain('createGlobalTimelineTagName(text, existingTags)');
-        expect(createNode).toContain('const taggedSnapshots = await readTimelineTagSnapshots()');
-        expect(createNode).toContain('if (createScope === "document")');
+        expect(createNode).toContain('const existingTags = await readTagNames()');
+        expect(createNode).toContain('if (scope === "document")');
         expect(createNode).toContain('scope: "document"');
-        expect(createNode).toContain('await writeTimelineNodes(nodes, currentDocumentId)');
+        expect(createNode).toContain('await writeTimelineNodes(nodes, documentId)');
         expect(source).toContain('let createScope: TimelineNodeScope = "document";');
         expect(source).toContain('class:active={createScope === "global"}');
         expect(source).toContain('class="snapshot-badge"');

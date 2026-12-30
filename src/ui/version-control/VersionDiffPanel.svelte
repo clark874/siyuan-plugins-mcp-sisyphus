@@ -28,7 +28,6 @@
         canReuseLiveDocumentBlock,
         shouldUpdateDiffViewportState,
         snapshotLabel,
-        sortSnapshotsNewestFirst,
         type TimelineEntry,
         type TimelineNodeScope,
         type DocumentDiffSelection,
@@ -839,8 +838,8 @@
 
     async function createCurrentSnapshot(): Promise<Snapshot> {
         const text = `${CURRENT_SNAPSHOT_MEMO_PREFIX} ${currentDocumentId} ${new Date().toISOString()}`;
-        await post("/api/repo/createSnapshot", { memo: text });
-        const snapshot = await findNewestSnapshotForMemo(text);
+        const created = await post<{ id?: string } | null>("/api/repo/createSnapshot", { memo: text });
+        const snapshot = created?.id ? { id: created.id, memo: text, created: Date.now() } : await findNewestSnapshotForMemo(text);
         if (!snapshot?.id) throw new Error(t("timeline_error_current_snapshot_not_found", "当前状态快照已创建，但未能定位"));
         return snapshot;
     }
@@ -875,15 +874,9 @@
     }
 
     async function findNewestSnapshotForMemo(text: string): Promise<Snapshot | undefined> {
-        const [snapshotData, tagData] = await Promise.all([
-            post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoSnapshots", { page: 1 }),
-            post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoTagSnapshots", {}),
-        ]);
-        const taggedIds = new Set((tagData.snapshots ?? []).map((snapshot) => snapshot.id));
-        const ordered = sortSnapshotsNewestFirst(snapshotData.snapshots ?? []);
-        return ordered.find((snapshot) => snapshot.memo === text && !taggedIds.has(snapshot.id))
-            ?? ordered.find((snapshot) => snapshot.memo === text)
-            ?? ordered[0];
+        const snapshotData = await post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoSnapshots", { page: 1 });
+        const matches = (snapshotData.snapshots ?? []).filter(snapshot => snapshot.memo === text);
+        return matches.length === 1 ? matches[0] : undefined;
     }
 
     async function refreshSelectedDiff() {

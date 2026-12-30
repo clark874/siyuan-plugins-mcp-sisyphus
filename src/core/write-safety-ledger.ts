@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 import type { SiYuanClient } from '../api/client';
+import { currentGatewayLock } from './gateway-lock';
 import { hashWriteState } from './write-safety-hash';
 import type { ToolCategory } from './config';
 
@@ -76,7 +77,7 @@ export class WriteSafetyLedger {
         args: Record<string, unknown>,
     ): Promise<{ argsHash: string; entry?: WriteLedgerEntry }> {
         assertFreshUuidV7(requestId);
-        // 同一工作区的其他网关可能已更新账本。检查与落盘前均重新读取。
+        // 同一工作区的其他网关可能已更新账本。每次获得互斥锁后首读必须取持久化版本。
         return this.exclusive(async () => {
             await this.load();
             const argsHash = hashWriteState(stripSafetyFields(args));
@@ -88,7 +89,7 @@ export class WriteSafetyLedger {
                     `requestId ${requestId} 已用于其他操作，不能复用。先回读原目标；确认需要新操作后重新预检并使用新签发的 requestId。`,
                 );
             }
-            return { argsHash, entry: { ...entry, targetIds: [...entry.targetIds] } };
+            return { argsHash, entry: structuredClone(entry) };
         });
     }
 
@@ -98,7 +99,6 @@ export class WriteSafetyLedger {
         return this.exclusive(async () => {
             await this.load();
             const now = Date.now();
-            this.prune(now);
             const previous = this.entries.get(entry.requestId);
             if (!previous && this.entries.size >= WRITE_SAFETY_LEDGER_MAX_ENTRIES) {
                 throw safetyError(
@@ -113,19 +113,28 @@ export class WriteSafetyLedger {
                 createdAt: entry.createdAt ?? previous?.createdAt ?? now,
                 updatedAt: now,
             };
-            this.entries.set(next.requestId, next);
+            // 持锁期间复用的进度和回执不可被调用方通过嵌套引用改写。
+            this.entries.set(next.requestId, structuredClone(next));
             try {
                 await this.persist();
             } catch (error) {
+                const lock = currentGatewayLock();
+                if (lock) lock.ledger = undefined;
                 if (previous) this.entries.set(previous.requestId, previous);
                 else this.entries.delete(next.requestId);
                 throw error;
             }
-            return { ...next, targetIds: [...next.targetIds] };
+            return next;
         });
     }
 
     private async load(): Promise<void> {
+        const lock = currentGatewayLock();
+        if (lock?.ledger === this) {
+            this.prune(Date.now());
+            return;
+        }
+        if (lock) lock.ledger = undefined;
         try {
             const current = await this.readLedger(WRITE_SAFETY_LEDGER_PATH);
             const legacy = current === null ? await this.readLedger(LEGACY_LEDGER_PATH) : null;
@@ -139,6 +148,7 @@ export class WriteSafetyLedger {
             if (legacy !== null) {
                 await this.persist();
             }
+            if (lock?.active) lock.ledger = this;
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             throw safetyError('write_ledger_unavailable', `Cannot load the write-safety ledger: ${message}`);

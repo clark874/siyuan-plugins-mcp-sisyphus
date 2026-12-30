@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onDestroy, onMount, tick } from "svelte";
+    import { scopedTimelineTags } from "../../shared/timeline-tags";
     import { fetchPost, showMessage } from "siyuan";
     import {
         createGlobalTimelineTagName,
@@ -14,7 +15,6 @@
         reconcileDocumentTimelineNodes,
         serializeTimelineNodeRecords,
         snapshotLabel,
-        sortSnapshotsNewestFirst,
         sortTimelineNodesNewestFirst,
         GLOBAL_TIMELINE_TAG_VERIFICATION_ERROR,
         type TimelineNodeRecord,
@@ -153,13 +153,22 @@
         }
     }
 
-    async function readTimelineTagSnapshots(): Promise<Snapshot[]> {
-        try {
-            const data = await post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoTagSnapshots", {});
-            return data.snapshots ?? [];
-        } catch {
-            return [];
-        }
+    async function readTimelineTagSnapshots(documentId = currentDocumentId): Promise<Snapshot[]> {
+        const data = await scopedTimelineTags(
+            () => post("/api/file/readDir", { path: "/repo/refs/tags" }),
+            async path => {
+                const response = await fetch("/api/file/getFile", {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }),
+                });
+                if (!response.ok || Number(response.headers.get("content-length")) > 8 * 1024 * 1024) {
+                    throw new Error("无法读取快照索引");
+                }
+                return new Uint8Array(await response.arrayBuffer());
+            },
+            () => post("/api/repo/getRepoTagSnapshots", {}),
+            documentId, true,
+        );
+        return data.snapshots;
     }
 
     async function readTimelineNodes(documentId: string): Promise<TimelineNodeRecord[]> {
@@ -195,6 +204,15 @@
         });
     }
 
+    async function readTagNames(): Promise<string[]> {
+        try {
+            const rows = await post<{ name: string }[]>("/api/file/readDir", { path: "/repo/refs/tags" });
+            if (Array.isArray(rows) && rows.every(row => typeof row.name === "string")) return rows.map(row => row.name);
+        } catch { /* 旧内核改由标签接口核对名称。 */ }
+        const data = await post<{ snapshots: Snapshot[] }>("/api/repo/getRepoTagSnapshots", {});
+        return data.snapshots.map(item => item.tag).filter((tag): tag is string => Boolean(tag));
+    }
+
     async function createTimelineNode() {
         const text = memo.trim();
         if (!text) {
@@ -205,20 +223,21 @@
             showMessage(t("timeline_no_document", "未检测到可用文档"));
             return;
         }
+        const documentId = currentDocumentId;
+        const scope = createScope;
         loading = true;
         error = "";
         try {
-            await post("/api/repo/createSnapshot", { memo: text });
-            const snapshot = await findNewestSnapshotForMemo(text);
+            const created = await post<{ id?: string } | null>("/api/repo/createSnapshot", { memo: text });
+            const snapshot = created?.id ? { id: created.id, memo: text, created: Date.now() } : await findNewestSnapshotForMemo(text);
             if (!snapshot?.id) throw new Error(t("timeline_error_new_snapshot_not_found", "快照已创建，但未能定位新快照"));
-            const taggedSnapshots = await readTimelineTagSnapshots();
-            const existingTags = taggedSnapshots.map((item) => item.tag).filter((tag): tag is string => Boolean(tag));
-            const tagName = createScope === "global"
+            const existingTags = await readTagNames();
+            const tagName = scope === "global"
                 ? createGlobalTimelineTagName(text, existingTags)
-                : createTimelineTagName(text, currentDocumentId, existingTags);
+                : createTimelineTagName(text, documentId, existingTags);
             await post("/api/repo/tagSnapshot", { id: snapshot.id, name: tagName });
-            if (createScope === "document") {
-                const nodes = await readTimelineNodes(currentDocumentId);
+            if (scope === "document") {
+                const nodes = await readTimelineNodes(documentId);
                 nodes.push({
                     name: text,
                     created: Date.now(),
@@ -226,11 +245,11 @@
                     tag: tagName,
                     scope: "document",
                 });
-                await writeTimelineNodes(nodes, currentDocumentId);
+                await writeTimelineNodes(nodes, documentId);
             }
             highlightedNodeIdentity = getTimelineNodeIdentity({ snapshotId: snapshot.id, tag: tagName });
             memo = "";
-            showMessage(createScope === "global"
+            showMessage(scope === "global"
                 ? t("timeline_msg_global_node_created", "全局时间线节点已创建")
                 : t("timeline_msg_document_node_created", "文档时间线节点已创建"));
             await loadSnapshots();
@@ -300,15 +319,9 @@
     }
 
     async function findNewestSnapshotForMemo(text: string): Promise<Snapshot | undefined> {
-        const [snapshotData, tagData] = await Promise.all([
-            post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoSnapshots", { page: 1 }),
-            post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoTagSnapshots", {}),
-        ]);
-        const taggedIds = new Set((tagData.snapshots ?? []).map((snapshot) => snapshot.id));
-        const ordered = sortSnapshotsNewestFirst(snapshotData.snapshots ?? []);
-        return ordered.find((snapshot) => snapshot.memo === text && !taggedIds.has(snapshot.id))
-            ?? ordered.find((snapshot) => snapshot.memo === text)
-            ?? ordered[0];
+        const snapshotData = await post<{ snapshots?: Snapshot[] }>("/api/repo/getRepoSnapshots", { page: 1 });
+        const matches = (snapshotData.snapshots ?? []).filter(snapshot => snapshot.memo === text);
+        return matches.length === 1 ? matches[0] : undefined;
     }
 
     async function associateLegacySnapshot(snapshot: Snapshot) {
@@ -354,8 +367,7 @@
         convertingLegacySnapshotId = snapshot.id;
         error = "";
         try {
-            const taggedSnapshots = await readTimelineTagSnapshots();
-            const existingTags = taggedSnapshots.map((item) => item.tag).filter((tag): tag is string => Boolean(tag));
+            const existingTags = await readTagNames();
             const migration = await migrateLegacyTimelineSnapshotToGlobal(snapshot, existingTags, {
                 addTag: (snapshotId, tag) => post("/api/repo/tagSnapshot", { id: snapshotId, name: tag }),
                 readTaggedSnapshots: readTimelineTagSnapshots,

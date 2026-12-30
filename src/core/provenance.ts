@@ -1,3 +1,4 @@
+import { readLiveBlockAttrs } from './live-attributes';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -311,8 +312,8 @@ function extractCreatedId(result: unknown): string {
     return id;
 }
 
-async function verifyAttrs(client: SiYuanClient, id: string, expected: Record<string, string>): Promise<Record<string, string>> {
-    const attrs = await blockApi.getBlockAttrs(client, id);
+async function verifyAttrs(client: SiYuanClient, id: string, expected: Record<string, string>, liveAttrs?: Record<string, string>): Promise<Record<string, string>> {
+    const attrs = liveAttrs ?? await blockApi.getBlockAttrs(client, id);
     for (const [key, value] of Object.entries(expected)) {
         if (attrs[key] !== value) throw new Error(`块 ${id} 的属性 ${key} 写入后回读不一致。`);
     }
@@ -464,14 +465,14 @@ function sessionFromAttrs(blockId: string, attrs: Record<string, string>): Sessi
 }
 
 export async function listProjectProvenanceSessions(client: SiYuanClient, projectId: string, limit = 100,
-    readAttrs: (id: string) => Promise<Record<string, string> | null> = id => blockApi.getBlockAttrs(client, id),
+    readAttrs: (ids: string[]) => Promise<Record<string, Record<string, string>>> = ids => readLiveBlockAttrs(client, ids),
 ): Promise<SessionRecord[]> {
     const rows = await searchApi.querySQL(client, `SELECT DISTINCT b.id FROM blocks b JOIN attributes k ON k.block_id=b.id AND k.name='custom-provenance-kind' AND k.value='session' JOIN attributes p ON p.block_id=b.id AND p.name='custom-provenance-project-id' AND p.value='${sql(projectId)}' ORDER BY b.updated DESC LIMIT ${Math.max(1, Math.min(500, limit))}`);
     const records: SessionRecord[] = [];
-    for (const row of rows) {
-        const id = row && typeof row === 'object' && typeof (row as Record<string, unknown>).id === 'string' ? (row as Record<string, string>).id : '';
-        if (!id) continue;
-        const attrs = await readAttrs(id);
+    const ids = rows.map(row => (row as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string' && !!id);
+    const byId = await readAttrs(ids);
+    for (const id of ids) {
+        const attrs = byId[id];
         const record = attrs && sessionFromAttrs(id, attrs);
         if (record) records.push(record);
     }
@@ -564,8 +565,9 @@ async function updateAtomProvenanceSummaries(
         disposition: 'advanced' | 'repaired' | 'preserved_newer' | 'preserved_equal_time' | 'preserved_unparseable_time';
     }> = [];
     const incomingTime = isoTimeValue(occurredAt);
+    const live = await readLiveBlockAttrs(client, atomIds);
     for (const atomId of atomIds) {
-        const current = await blockApi.getBlockAttrs(client, atomId);
+        const current = live[atomId];
         const currentEvent = current['custom-provenance-event'];
         const currentTimeText = current['custom-provenance-updated-at'];
         let disposition: typeof results[number]['disposition'];
@@ -588,7 +590,8 @@ async function updateAtomProvenanceSummaries(
     }
     if (writes.length > 0) {
         await blockApi.batchSetBlockAttrs(client, writes);
-        for (const write of writes) await verifyAttrs(client, write.id, attrs);
+        const readback = await readLiveBlockAttrs(client, writes.map(write => write.id));
+        for (const write of writes) await verifyAttrs(client, write.id, attrs, readback[write.id]);
     }
     return results;
 }
@@ -761,10 +764,10 @@ export async function listAtomProvenanceEvents(client: SiYuanClient, atomId: str
         JOIN attributes kind ON kind.block_id=event_block.id AND kind.name='custom-provenance-kind' AND kind.value='event'
         WHERE r.def_block_id='${sql(atomId)}' ORDER BY event_block.created DESC LIMIT 500`);
     const events: Array<Record<string, unknown>> = [];
-    for (const row of rows) {
-        const id = row && typeof row === 'object' && typeof (row as Record<string, unknown>).id === 'string' ? (row as Record<string, string>).id : '';
-        if (!id) continue;
-        const attrs = await blockApi.getBlockAttrs(client, id);
+    const ids = rows.map(row => (row as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string' && !!id);
+    const byId = await readLiveBlockAttrs(client, ids);
+    for (const id of ids) {
+        const attrs = byId[id];
         events.push({ blockId: id, projectId: attrs['custom-provenance-project-id'], eventId: attrs['custom-provenance-event-id'], operation: attrs['custom-provenance-operation'], occurredAt: attrs['custom-provenance-occurred-at'], sourceProvider: attrs['custom-provenance-source-provider'], sourceSessionId: attrs['custom-provenance-source-session'], compileProvider: attrs['custom-provenance-compile-provider'], compileSessionId: attrs['custom-provenance-compile-session'], targetAtomIds: JSON.parse(attrs['custom-provenance-target-atom-ids'] || '[]'), automationId: attrs['custom-automation-id'] || undefined });
     }
     return events
@@ -790,8 +793,7 @@ export async function readProvenanceWriteState(client: SiYuanClient, action: str
         if (id) { targetIds = [id]; exists = true; }
         const atomIds = Array.isArray(args.targetAtomIds) ? args.targetAtomIds.filter((atomId): atomId is string => typeof atomId === 'string') : [];
         targetIds.push(...atomIds);
-        const atoms: Record<string, Record<string, string>> = {};
-        for (const atomId of atomIds) atoms[atomId] = await blockApi.getBlockAttrs(client, atomId);
+        const atoms = await readLiveBlockAttrs(client, atomIds);
         record = { event, atoms };
     }
     return { hash: hashWriteState(record), targetIds, summary: { targetCount: targetIds.length, exists } };

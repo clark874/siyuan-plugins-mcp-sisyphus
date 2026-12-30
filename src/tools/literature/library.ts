@@ -172,12 +172,11 @@ async function lexicalIds(client: SiYuanClient, terms: string[], papers: Paper[]
     const deadline = Date.now() + 24000;
     let retries = 0, recovered = 0, failed = 0;
 
-    async function read(part: Paper[], query: string, retry = true): Promise<{ ids: Set<string>; complete: boolean }> {
-        const ids = new Set<string>();
+    async function read(part: Paper[], query: string, retry = true, start = 1, ids = new Set<string>(), expected = false): Promise<{ ids: Set<string>; complete: boolean }> {
         const paths = pathsFor(part);
         let reason = 'page_limit';
-        let expected = false;
-        for (let page = 1; page <= 8; page++) {
+        let page = start;
+        for (; page <= 8; page++) {
             if (Date.now() >= deadline) { reason = 'time_limit'; break; }
             try {
                 const data = await fullTextSearchBlock(client, { query, paths, page, pageSize });
@@ -202,6 +201,12 @@ async function lexicalIds(client: SiYuanClient, terms: string[], papers: Paper[]
         issues[reason] = (issues[reason] ?? 0) + 1;
         if (retry && !['request_denied', 'page_limit', 'time_limit'].includes(reason) && Date.now() < deadline) {
             retries++;
+            // 单篇无法继续缩窗。只重试停下的页，保留此前页的排序、去重与总页数上限。
+            if (part.length === 1) {
+                const resumed = await read(part, query, false, page, ids, expected);
+                if (resumed.complete) recovered++;
+                return resumed;
+            }
             const half = Math.ceil(part.length / 2);
             let complete = true;
             for (let i = 0; i < part.length; i += half) {
@@ -325,7 +330,13 @@ export const findLiteratureEvidence: ToolActionHandler = async ({ client, permMg
             else {
                 const semantic = await semanticSearchBlock(client, { query: semanticQuery, paths: pathsFor(papers), page: 1, pageSize });
                 vectorPageTruncated = kernelIds(semantic).length >= pageSize || Number(semantic?.matchedBlockCount) > kernelIds(semantic).length;
-                vectorRows = await scopedRows(client, permMgr, kernelIds(semantic), papers);
+                const hits = [...new Set(kernelIds(semantic))];
+                const checked = new Map(lexical.map(row => [row.id, row]));
+                for (const row of await scopedRows(client, permMgr, hits.filter(id => !checked.has(id)), papers)) checked.set(row.id, row);
+                vectorRows = hits.flatMap(id => {
+                    const row = checked.get(id);
+                    return row && permMgr.canRead(row.box) ? [row] : [];
+                });
                 vectorStatus = vectorRows.length ? 'candidates' : 'no_candidates';
             }
         } catch {

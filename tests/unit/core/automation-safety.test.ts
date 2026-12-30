@@ -84,3 +84,23 @@ it('授权范围内提交一次，规则变化进入预检摘要，规则停用�
     await withAutomationWriteGuard(client, permissions(true), () => client.requestWrite('/api/transactions', { transactions: [{ doOperations: [{ action: 'setAttrViewAutomations', avID: target, data: view.automations }] }] }));
     expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+it('摘要未变时跳过定义下载，同秒新增越权规则仍拦截写入', async () => {
+    const { client, view, permissions, fetch } = fixture();
+    const { createHash } = await import('node:crypto');
+    const bytes = () => Buffer.from('\uFEFF' + JSON.stringify(view));
+    const binary = vi.spyOn(client, 'readFileBinary').mockImplementation(async () => bytes());
+    const read = vi.mocked(client.requestRead);
+    const original = read.getMockImplementation()!;
+    read.mockImplementation(async (endpoint, data) => endpoint === '/api/file/readDir'
+        ? [{ name: target + '.json', updated: 1, avSHA256: createHash('sha256').update(bytes()).digest('hex') }] as never
+        : original(endpoint, data));
+    view.automations.rules[0].enabled = false;
+    await readAutomationStateHash(client);
+    await readAutomationStateHash(client);
+    expect(binary).toHaveBeenCalledTimes(1);
+    view.automations.rules[0].enabled = true;
+    await expect(withAutomationWriteGuard(client, permissions(false), () =>
+        client.requestWrite('/api/attr/setBlockAttrs', { id: source, attrs: {} }))).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(fetch).not.toHaveBeenCalled();
+});

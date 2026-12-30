@@ -1,3 +1,4 @@
+import { readLiveBlockAttrs } from './live-attributes';
 import path from 'node:path';
 import type { SiYuanClient } from '../api/client';
 import * as blockApi from '../api/block';
@@ -115,6 +116,8 @@ export async function validateBlockAttributeMutation(
     id: string,
     attrs: Record<string, string>,
     verification?: KnowledgeVerificationProof,
+    liveAttrs?: Record<string, string>,
+    nameCollisions?: ReadonlySet<string>,
 ): Promise<Record<string, string>> {
     if (PROTECTED_VERIFICATION_KEYS.some(key => Object.prototype.hasOwnProperty.call(attrs, key))) {
         throw new Error('核验指纹、豁免及过期状态由服务端产生。请使用结构化 verification 提交重验。');
@@ -122,12 +125,12 @@ export async function validateBlockAttributeMutation(
     if (Object.prototype.hasOwnProperty.call(attrs, 'custom-progress-recent-event-id')) {
         throw new Error('未知进度属性 custom-progress-recent-event-id；请使用唯一合法字段 custom-progress-last-event-id。');
     }
-    const current = await blockApi.getBlockAttrs(client, id);
+    const current = liveAttrs ?? await blockApi.getBlockAttrs(client, id);
     const next = { ...current, ...attrs };
 
     if (Object.prototype.hasOwnProperty.call(attrs, 'name')) {
         const claim = { id, name: attrs.name };
-        if (normalizeAnchorToken(claim.name) && (await findReadableNameClaimCollisions(client, permMgr, [claim])).has(id)) {
+        if (normalizeAnchorToken(claim.name) && (nameCollisions ?? await findReadableNameClaimCollisions(client, permMgr, [claim])).has(id)) {
             throw new Error(`知识原子 name 与既有可读块冲突：${attrs.name}。`);
         }
     }
@@ -217,8 +220,11 @@ export async function validateBlockAttributeMutations(
         }
         requestedNames.set(normalized, item.id);
     }
+    const nameCollisions = await findReadableNameClaimCollisions(client, permMgr,
+        Array.from(requestedNames, ([name, id]) => ({ id, name })));
+    const live = await readLiveBlockAttrs(client, items.map(item => item.id));
     for (const item of items) {
-        const current = await validateBlockAttributeMutation(client, permMgr, item.id, item.attrs, item.verification);
+        const current = await validateBlockAttributeMutation(client, permMgr, item.id, item.attrs, item.verification, live[item.id], nameCollisions);
         if (item.verification) {
             const next = { ...current, ...item.attrs };
             const status = next['custom-verification-status'];

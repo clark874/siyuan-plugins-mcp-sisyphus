@@ -1,3 +1,4 @@
+import { scopedTimelineTags } from './timeline-tags';
 import type { TimelineJournal, TimelineProgress } from '../core/write-safety-ledger';
 import { randomUUID } from 'node:crypto';
 import * as blockApi from '../api/block';
@@ -189,8 +190,8 @@ async function resolveTaggedNode(
     if (!tag.startsWith(TIMELINE_TAG_PREFIX)) {
         throw new Error('The tag is not a Sisyphus timeline node.');
     }
-    const tagged = await repoApi.getRepoTagSnapshots(client);
-    const snapshot = (tagged.snapshots ?? []).find((item) => item.tag === tag);
+    const id = await repoApi.readRepoTagId(client, tag);
+    const snapshot = id ? { id, tag } : undefined;
     if (!snapshot?.id) throw new Error(`Timeline node not found for tag "${tag}".`);
 
     const global = isGlobalTimelineTag(tag);
@@ -201,15 +202,8 @@ async function resolveTaggedNode(
     if (!global && (!documentId || documentId !== tagDocumentId)) {
         throw new Error(`Document timeline tag belongs to ${tagDocumentId}; pass that documentId explicitly.`);
     }
-    const nonce = global ? undefined : getDocumentTimelineTagNonce(tag);
-    const suffix = nonce ? ` [${nonce}]` : undefined;
-    const memo = suffix && snapshot.memo?.endsWith(suffix) ? snapshot.memo.slice(0, -suffix.length) : snapshot.memo;
     const node: TimelineNodeRecord = {
-        name: memo || tag,
-        created: typeof snapshot.created === 'number' ? snapshot.created : Date.now(),
-        snapshotId: snapshot.id,
-        tag,
-        scope: global ? 'global' : 'document',
+        name: tag, created: Date.now(), snapshotId: snapshot.id, tag, scope: global ? 'global' : 'document',
     };
     return { snapshot, node };
 }
@@ -220,7 +214,12 @@ export async function listTimelineNodes(
 ): Promise<TimelineNodePage> {
     const useDocumentIndex = options.scope === 'document' && !options.reconcileTags;
     let reconciliation: TimelineNodePage['reconciliation'];
-    const tagged = useDocumentIndex ? [] : (await repoApi.getRepoTagSnapshots(client).catch(error => {
+    const tagged = useDocumentIndex ? [] : (await scopedTimelineTags(
+        () => client.requestRead('/api/file/readDir', { path: '/repo/refs/tags' }),
+        async path => (await client.readFileBinaryLimited(path, 8 * 1024 * 1024)).content,
+        () => repoApi.getRepoTagSnapshots(client),
+        options.scope === 'global' ? undefined : options.documentId,
+    ).catch(error => {
         if (options.scope !== 'document' || !/Request timeout after \d+ms$/u.test(errorMessage(error))) throw error;
         reconciliation = 'timed_out';
         return { snapshots: [] };
@@ -442,7 +441,14 @@ async function readTaggedDocumentManifest(client: SiYuanClient, tag: string, doc
     }
     const { snapshot: tagged, node } = await resolveTaggedNode(client, tag, documentId);
     const manifest = await repoApi.getRepoSnapshotManifest(client, tagged.id);
-    return { snapshot: manifest.snapshots?.find((candidate) => candidate.id === tagged.id), node };
+    const snapshot = manifest.snapshots?.find(candidate => candidate.id === tagged.id);
+    if (snapshot) {
+        const nonce = getDocumentTimelineTagNonce(tag);
+        const suffix = nonce ? ` [${nonce}]` : undefined;
+        node.name = (suffix && snapshot.memo?.endsWith(suffix) ? snapshot.memo.slice(0, -suffix.length) : snapshot.memo) || tag;
+        if (typeof snapshot.created === 'number') node.created = snapshot.created;
+    }
+    return { snapshot, node };
 }
 
 function findTaggedDocumentFile(

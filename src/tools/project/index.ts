@@ -1,3 +1,4 @@
+import { readLiveBlockAttrs } from '../../core/live-attributes';
 import type { SiYuanClient } from '../../api/client';
 import * as blockApi from '../../api/block';
 import * as searchApi from '../../api/search';
@@ -332,8 +333,14 @@ function chunks<T>(values: T[], size: number): T[][] {
 
 async function readSnapshotBatch<T>(client: SiYuanClient, ids: string[],
     read: (client: SiYuanClient, ids: string[]) => Promise<Record<string, T>>, onMissing: (id: string) => void,
+    previous?: Record<string, T>,
 ): Promise<Record<string, T>> {
     const output: Record<string, T> = {};
+    const pending = [...new Set(ids)].filter(id => {
+        if (!previous || !Object.prototype.hasOwnProperty.call(previous, id) || previous[id] == null) return true;
+        output[id] = previous[id];
+        return false;
+    });
     const collect = async (batch: string[]) => {
         let values: Record<string, T>;
         try {
@@ -351,7 +358,7 @@ async function readSnapshotBatch<T>(client: SiYuanClient, ids: string[],
             if (!Object.prototype.hasOwnProperty.call(values, id) && await blockApi.checkBlockExist(client, id) === false) onMissing(id);
         }
     };
-    for (const batch of chunks(ids, 20)) await collect(batch);
+    for (const batch of chunks(pending, 60)) await collect(batch);
     return output;
 }
 
@@ -746,7 +753,7 @@ async function buildSnapshot(
     const detailIds = view === 'compact'
         ? projectionRows.filter(row => row.box && permMgr.canRead(row.box)).map(row => row.id)
         : await readableIds(client, permMgr, [...projectionRows.map(row => row.id), ...visibleEventRows.map(row => row.id)], markMissing('snapshot_detail'));
-    const attrsById = await readSnapshotBatch(client, detailIds, blockApi.batchGetBlockAttrs, markMissing('snapshot_detail'));
+    const attrsById = await readSnapshotBatch(client, detailIds, blockApi.batchGetBlockAttrs, markMissing('snapshot_detail'), allEventAttrs);
     const artifactIndexRow = projectionRows.find((row) => attrsById[row.id]?.['custom-progress-role'] === 'artifact-index');
     const kramdownIds = view === 'full'
         ? detailIds
@@ -844,7 +851,7 @@ async function buildSnapshot(
 
     const markMissingSession = markMissing('provenance_session');
     const sessionCandidates = await listProjectProvenanceSessions(client, projectId, 100,
-        id => readSnapshotBlock(id, () => blockApi.getBlockAttrs(client, id), markMissingSession));
+        ids => readSnapshotBatch(client, ids, readLiveBlockAttrs, markMissingSession));
     const readableSessionIds = new Set(await readableIds(client, permMgr, sessionCandidates.map((session) => session.blockId), markMissingSession));
     const readableSessions = sessionCandidates.filter((session) => readableSessionIds.has(session.blockId));
     const visibleSessions = readableSessions.slice(0, sessionLimit).map((session) => ({
@@ -892,7 +899,7 @@ async function buildSnapshot(
     const markMissingTarget = markMissing('provenance_event_target', id => eventsByTarget.get(id) || []);
     const candidateAtomIds = [...new Set([...await readableIds(client, permMgr, [...eventsByTarget.keys()], markMissingTarget), ...sourceIds])];
     const atomAttrs = await readSnapshotBatch(client, candidateAtomIds, blockApi.batchGetBlockAttrs,
-        id => eventsByTarget.has(id) ? markMissingTarget(id) : markMissingSource(id));
+        id => eventsByTarget.has(id) ? markMissingTarget(id) : markMissingSource(id), sourceAttrs);
     const readableAtomIds = candidateAtomIds.filter(id => !missingIds.has(id));
     const atomRows: unknown[] = [];
     for (const ids of chunks(readableAtomIds, 60)) {

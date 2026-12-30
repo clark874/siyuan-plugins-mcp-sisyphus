@@ -7,7 +7,7 @@ import { assertMarkdownInput } from '../tools/internal/markdown-input';
 import { inspectWriteReferences, markdownWriteFragments, summarizeMarkdownDiff } from './write-diagnostics';
 import { normalizeToolArguments } from './argument-aliases';
 import { getHPathByID, getPathByID, isDocumentAddressingError } from '../api/document';
-import { getRepoTagSnapshots, repoTagNames } from '../api/repo';
+import { getRepoTagSnapshots, readRepoTagId, repoTagNames } from '../api/repo';
 import * as searchApi from '../api/search';
 import { validateBlockAttributeMutations } from './attribute-governance';
 import type { PermissionManager } from './permissions';
@@ -815,7 +815,9 @@ async function probeCurrentStateWithoutAutomation(
         const { readProvenanceWriteState } = await import('./provenance');
         return readProvenanceWriteState(client, action, args);
     } else if (category === 'timeline') {
-        state.timelineTags = action === 'create_node' ? await repoTagNames(client) : await getRepoTagSnapshots(client);
+        state.timelineTags = action === 'create_node' ? await repoTagNames(client)
+            : typeof args.tag === 'string' ? { tag: args.tag, id: await readRepoTagId(client, args.tag) }
+            : await getRepoTagSnapshots(client);
         if (typeof args.documentId === 'string' && args.documentId) {
             const blocks = await listDocumentBlocksInTreeOrder(client, args.documentId);
             state.timelineDocument = {

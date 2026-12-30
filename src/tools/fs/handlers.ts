@@ -41,7 +41,7 @@ import {
 } from '../internal/document-kramdown';
 import { normalizeMarkdownInputRefs, normalizeReplaceEditsRefs } from '../internal/markdown-input';
 import { summarizeMarkdownDiff } from '../../core/write-diagnostics';
-import PromiseLimitPool from '../../shared/promise-pool';
+import { readLiveBlockAttrs } from '../../core/live-attributes';
 import { handleKnowledgeFsWrite } from './knowledge-write';
 
 type FsActionHandler = ToolActionHandler;
@@ -140,9 +140,7 @@ interface StructuredAssetBlock {
 
 const STRUCTURED_ASSET_MAX_REPORTED = 50;
 const OVERWRITE_SCAN_MAX_BLOCKS = 10_000;
-const OVERWRITE_SCAN_BATCH_SIZE = 128;
 const OVERWRITE_CHILD_SCAN_CONCURRENCY = 16;
-const OVERWRITE_ATTR_FALLBACK_CONCURRENCY = 8;
 const CHILD_CONTAINER_BLOCK_TYPES = new Set(['l', 'i', 'b', 'callout', 's', 't', 'table']);
 const PRESERVED_METADATA_ATTRS = new Set(['name', 'alias', 'memo', 'bookmark', 'style']);
 
@@ -208,23 +206,6 @@ function metadataAssetKind(name: string, value: unknown): string | null {
     return null;
 }
 
-async function readLiveBlockAttrs(
-    client: Parameters<ToolActionHandler>[0]['client'],
-    ids: string[],
-): Promise<Record<string, Record<string, string>>> {
-    try {
-        return await blockApi.batchGetBlockAttrs(client, ids);
-    } catch {
-        // 思源 3.1.0 以前没有批量接口；保留逐块实时回读以兼容插件声明的最低版本。
-        const pool = new PromiseLimitPool<{ id: string; attrs: Record<string, string> }>(OVERWRITE_ATTR_FALLBACK_CONCURRENCY);
-        for (const id of ids) {
-            pool.add(async () => ({ id, attrs: await blockApi.getBlockAttrs(client, id) }));
-        }
-        const entries = await pool.awaitAll();
-        return Object.fromEntries(entries.map(({ id, attrs }) => [id, attrs]));
-    }
-}
-
 async function findStructuredAssetBlocks(
     client: Parameters<ToolActionHandler>[0]['client'],
     documentId: string,
@@ -242,17 +223,7 @@ async function findStructuredAssetBlocks(
     };
 
     // 通过 blocks.root_id 补充历史索引，覆盖列表项、表格单元格与引述内部块。
-    const liveAttrsById: Record<string, Record<string, string>> = {};
-    for (let start = 0; start < liveBlocks.length; start += OVERWRITE_SCAN_BATCH_SIZE) {
-        const ids = liveBlocks.slice(start, start + OVERWRITE_SCAN_BATCH_SIZE).map((block) => block.id);
-        const batch = await readLiveBlockAttrs(client, ids);
-        for (const id of ids) {
-            if (!batch || !Object.prototype.hasOwnProperty.call(batch, id)) {
-                throw new Error(`fs.write overwrite safety scan could not read live attributes for block ${id}; refusing to continue.`);
-            }
-        }
-        Object.assign(liveAttrsById, batch ?? {});
-    }
+    const liveAttrsById = await readLiveBlockAttrs(client, liveBlocks.map(block => block.id), true);
     for (const block of liveBlocks) {
         const attrs = liveAttrsById[block.id] ?? {};
         for (const [name, value] of Object.entries(attrs)) {

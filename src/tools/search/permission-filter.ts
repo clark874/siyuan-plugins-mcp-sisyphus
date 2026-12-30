@@ -1,7 +1,7 @@
 import type { SiYuanClient } from '../../api/client';
 import type { PermissionManager } from '../../core/permissions';
 import PromiseLimitPool from '../../shared/promise-pool';
-import { createResultResolutionCache, resolveResultItemContext } from '../internal/context';
+import { createResultResolutionCache, preloadResultContexts, resolveResultItemContext } from '../internal/context';
 
 export interface PermissionFilterResult {
     items: unknown[];
@@ -101,28 +101,32 @@ export async function filterItemsByPermission(
         unresolvedIndexes.push(index);
     }
 
-    const pool = new PromiseLimitPool<{ index: number; notebook?: string }>(8);
-    for (const index of unresolvedIndexes) {
-        pool.add(async () => {
-            const context = await resolveResultItemContext(client, items[index], cache);
-            return { index, notebook: context?.notebook };
-        });
-    }
-
-    const resolved = await pool.awaitAll();
-    for (const entry of resolved) {
-        if (entry.notebook) {
-            if (permMgr.canRead(entry.notebook)) {
-                keep[entry.index] = true;
-            } else {
-                permissionDeniedCount += 1;
-                removedCount += 1;
-            }
-            continue;
+    for (let start = 0; start < unresolvedIndexes.length; start += 60) {
+        const part = unresolvedIndexes.slice(start, start + 60);
+        await preloadResultContexts(client, part.map(index => items[index]), cache);
+        const pool = new PromiseLimitPool<{ index: number; notebook?: string }>(8);
+        for (const index of part) {
+            pool.add(async () => {
+                const context = await resolveResultItemContext(client, items[index], cache);
+                return { index, notebook: context?.notebook };
+            });
         }
 
-        unresolvedContextFilteredCount += 1;
-        removedCount += 1;
+        const resolved = await pool.awaitAll();
+        for (const entry of resolved) {
+            if (entry.notebook) {
+                if (permMgr.canRead(entry.notebook)) {
+                    keep[entry.index] = true;
+                } else {
+                    permissionDeniedCount += 1;
+                    removedCount += 1;
+                }
+                continue;
+            }
+
+            unresolvedContextFilteredCount += 1;
+            removedCount += 1;
+        }
     }
 
     return {
@@ -147,7 +151,8 @@ export async function filterItemsByPermissionAndPath(
 
     const normalizedScopePath = typeof scopePath === 'string' && scopePath.length > 0 ? (scopePath.startsWith('/') ? scopePath : `/${scopePath}`) : undefined;
 
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
+        if (index % 60 === 0) await preloadResultContexts(client, items.slice(index, index + 60), cache);
         const context = await resolveResultItemContext(client, item, cache);
         if (!context?.notebook || !permMgr.canRead(context.notebook)) {
             permissionFilteredOutCount += 1;

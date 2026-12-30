@@ -2,13 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTOMATION_ACTION_HANDLERS } from '@/tools/av/automation';
 import { AvSetAutomationsSchema } from '@/core/types';
 import { ensurePermissionForAvId } from '@/tools/av/handlers';
-import { ensurePermissionForDocumentId } from '@/tools/internal/context';
+import { ensurePermissionForDocumentIds } from '@/tools/internal/context';
 import { validateAutomationConfig } from '@/core/automation-safety';
 import { getAttributeView } from '@/api/av';
 import { performTransactions } from '@/api/transaction';
 
 vi.mock('@/tools/av/handlers', () => ({ ensurePermissionForAvId: vi.fn(), extractAvRowLookup: vi.fn() }));
-vi.mock('@/tools/internal/context', () => ({ ensurePermissionForDocumentId: vi.fn(), ensurePermissionForNotebook: vi.fn() }));
+vi.mock('@/tools/internal/context', () => ({ ensurePermissionForDocumentIds: vi.fn(), ensurePermissionForNotebook: vi.fn() }));
 vi.mock('@/core/automation-safety', () => ({ validateAutomationConfig: vi.fn() }));
 vi.mock('@/api/av', () => ({ getAttributeView: vi.fn() }));
 vi.mock('@/api/transaction', () => ({ performTransactions: vi.fn() }));
@@ -40,9 +40,9 @@ describe('数据库原生自动化扩展', () => {
 
     it('来源块不可写时不提交收集事务', async () => {
         const denied = { isError: true, content: [{ type: 'text', text: '来源笔记本只有读取权限' }] } as any;
-        vi.mocked(ensurePermissionForDocumentId).mockResolvedValue({ denied, context: { documentId: 'doc-1', notebook: 'nb-1', path: '/doc-1.sy' } });
+        vi.mocked(ensurePermissionForDocumentIds).mockResolvedValue(denied);
         const result = await AUTOMATION_ACTION_HANDLERS.collect_blocks(ctx({ action: 'collect_blocks', avID: 'av-1', ruleID: '20261021150000-rule001', blockIDs: ['source-block'] }));
-        expect(ensurePermissionForDocumentId).toHaveBeenCalledWith({}, {}, 'source-block', 'write');
+        expect(ensurePermissionForDocumentIds).toHaveBeenCalledWith({}, {}, ['source-block'], 'write');
         expect(result).toBe(denied);
         expect(performTransactions).not.toHaveBeenCalled();
     });
