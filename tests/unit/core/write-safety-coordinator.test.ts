@@ -164,7 +164,7 @@ describe('严格安全写入协调器', () => {
 
     it('创建时间线后按仓库专用时限回读标签，写入只执行一次', async () => {
         const requestRead = vi.fn(async (_endpoint: string, _args: object, options?: { timeoutMs?: number }) => {
-            if (options?.timeoutMs !== 15_000) throw new Error('Request timeout after 5000ms');
+            if (options?.timeoutMs !== 90_000) throw new Error('Request timeout after 5000ms');
             return { snapshots: [{ id: 'snapshot-1', tag: 'sisyphustimeline_global_release' }] };
         });
         const client = {
@@ -178,7 +178,7 @@ describe('严格安全写入协调器', () => {
         }));
         expect(result.safety).toMatchObject({ transactionState: 'committed', writeExecuted: true });
         expect(execute).toHaveBeenCalledTimes(1);
-        expect(requestRead).toHaveBeenCalledWith('/api/repo/getRepoTagSnapshots', {}, { timeoutMs: 15_000 });
+        expect(requestRead).toHaveBeenCalledWith('/api/repo/getRepoTagSnapshots', {}, { timeoutMs: 90_000 });
     });
 
     it('第三方扩展副作用不执行 validateOnly', async () => {

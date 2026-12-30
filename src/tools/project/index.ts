@@ -372,9 +372,25 @@ async function readableIds(
     onMissing: (id: string) => void,
 ): Promise<string[]> {
     const readable: string[] = [];
-    for (const id of [...new Set(ids)]) {
-        const permission = await readSnapshotBlock(id, () => ensurePermissionForDocumentId(client, permMgr, id, 'read'), onMissing);
-        if (permission && !permission.denied) readable.push(id);
+    const unique = [...new Set(ids)];
+    for (let start = 0; start < unique.length; start += 60) {
+        const batch = unique.slice(start, start + 60);
+        const boxes = new Map<string, string>();
+        if (batch.length > 1) {
+            const rows = await searchApi.querySQL(client, `SELECT id, box FROM blocks WHERE id IN (${batch.map(id => `'${escapeSqlString(id)}'`).join(',')}) LIMIT 60`);
+            for (const row of rows.map(asBlockRow)) if (row?.box) boxes.set(row.id, row.box);
+            await permMgr.reload();
+        }
+        for (const id of batch) {
+            const box = boxes.get(id);
+            if (box) {
+                if (permMgr.canRead(box)) readable.push(id);
+                continue;
+            }
+            // 缺失、截断或未索引的块仍走原有逐块寻址和权限核验。
+            const permission = await readSnapshotBlock(id, () => ensurePermissionForDocumentId(client, permMgr, id, 'read'), onMissing);
+            if (permission && !permission.denied) readable.push(id);
+        }
     }
     return readable;
 }
@@ -706,7 +722,7 @@ async function buildSnapshot(
     const matchesWorkstream = (workstream?: string) => !parsed.workstreams || Boolean(workstream && parsed.workstreams.includes(workstream));
 
     const projectionColumns = view === 'compact' ? 'b.id, b.box, b.root_id, b.type' : 'b.id, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
-    const projectionRowsRaw = await searchApi.querySQL(client, `SELECT ${projectionColumns} FROM blocks b WHERE EXISTS (SELECT 1 FROM attributes p WHERE p.block_id=b.id AND p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND EXISTS (SELECT 1 FROM attributes r WHERE r.block_id=b.id AND r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) LIMIT 100`);
+    const projectionRowsRaw = await searchApi.querySQL(client, `SELECT ${projectionColumns} FROM blocks b WHERE b.id IN (SELECT p.block_id FROM attributes p WHERE p.name='custom-progress-project-id' AND p.value='${escapedProjectId}') AND b.id IN (SELECT r.block_id FROM attributes r WHERE r.name='custom-progress-role' AND r.value IN ('project-progress-page','project-profile','stage-ledger','artifact-index','project-state','workstream-state')) ORDER BY b.id LIMIT 100`);
     // 先按属性取得候选标识，避免 OR 相关子查询按 created 索引逐块扫描真实文库。
     const eventColumns = view === 'compact' ? 'b.id, b.box, b.created' : 'b.id, b.box, b.root_id, b.content, b.created, b.updated, b.hpath, b.type';
     const allEventRowsRaw = await searchApi.querySQL(client, `SELECT ${eventColumns} FROM blocks b WHERE b.id IN (SELECT block_id FROM attributes WHERE name='custom-progress-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-progress-role' AND value='event') UNION SELECT block_id FROM attributes WHERE name='custom-provenance-project-id' AND value='${escapedProjectId}' AND block_id IN (SELECT block_id FROM attributes WHERE name='custom-provenance-kind' AND value='event')) ORDER BY b.created DESC LIMIT 501`);

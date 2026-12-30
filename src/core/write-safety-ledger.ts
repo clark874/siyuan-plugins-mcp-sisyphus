@@ -55,8 +55,6 @@ interface LedgerFile {
 
 export class WriteSafetyLedger {
     private readonly client: SiYuanClient;
-    private loaded = false;
-    private loading?: Promise<void>;
     private entries = new Map<string, WriteLedgerEntry>();
     private serial: Promise<void> = Promise.resolve();
 
@@ -78,24 +76,27 @@ export class WriteSafetyLedger {
         args: Record<string, unknown>,
     ): Promise<{ argsHash: string; entry?: WriteLedgerEntry }> {
         assertFreshUuidV7(requestId);
-        await this.ensureLoaded();
-        const argsHash = hashWriteState(stripSafetyFields(args));
-        const entry = this.entries.get(requestId);
-        if (!entry) return { argsHash };
-        if (entry.tool !== tool || entry.action !== action || entry.argsHash !== argsHash) {
-            throw safetyError(
-                'idempotency_conflict',
-                `requestId ${requestId} 已用于其他操作，不能复用。先回读原目标；确认需要新操作后重新预检并使用新签发的 requestId。`,
-            );
-        }
-        return { argsHash, entry: { ...entry, targetIds: [...entry.targetIds] } };
+        // 同一工作区的其他网关可能已更新账本。检查与落盘前均重新读取。
+        return this.exclusive(async () => {
+            await this.load();
+            const argsHash = hashWriteState(stripSafetyFields(args));
+            const entry = this.entries.get(requestId);
+            if (!entry) return { argsHash };
+            if (entry.tool !== tool || entry.action !== action || entry.argsHash !== argsHash) {
+                throw safetyError(
+                    'idempotency_conflict',
+                    `requestId ${requestId} 已用于其他操作，不能复用。先回读原目标；确认需要新操作后重新预检并使用新签发的 requestId。`,
+                );
+            }
+            return { argsHash, entry: { ...entry, targetIds: [...entry.targetIds] } };
+        });
     }
 
     async record(
         entry: Omit<WriteLedgerEntry, 'createdAt' | 'updatedAt'> & Partial<Pick<WriteLedgerEntry, 'createdAt'>>,
     ): Promise<WriteLedgerEntry> {
         return this.exclusive(async () => {
-            await this.ensureLoaded();
+            await this.load();
             const now = Date.now();
             this.prune(now);
             const previous = this.entries.get(entry.requestId);
@@ -124,19 +125,15 @@ export class WriteSafetyLedger {
         });
     }
 
-    private async ensureLoaded(): Promise<void> {
-        if (this.loaded) return;
-        if (!this.loading) {
-            this.loading = this.load().finally(() => { this.loading = undefined; });
-        }
-        return this.loading;
-    }
-
     private async load(): Promise<void> {
         try {
             const current = await this.readLedger(WRITE_SAFETY_LEDGER_PATH);
             const legacy = current === null ? await this.readLedger(LEGACY_LEDGER_PATH) : null;
-            this.entries = new Map((current ?? legacy)?.entries.map((entry) => [entry.requestId, entry]) ?? []);
+            // 重新读取时保留本进程已确认、尚未过期的回执，避免暂时缺失导致重复执行。
+            for (const entry of (current ?? legacy)?.entries ?? []) {
+                const local = this.entries.get(entry.requestId);
+                if (!local || entry.updatedAt >= local.updatedAt) this.entries.set(entry.requestId, entry);
+            }
             this.prune(Date.now());
             // 旧文件保留用于恢复；迁移落盘成功之前，禁止执行依赖账本的写操作。
             if (legacy !== null) {
@@ -146,7 +143,6 @@ export class WriteSafetyLedger {
             const message = error instanceof Error ? error.message : String(error);
             throw safetyError('write_ledger_unavailable', `Cannot load the write-safety ledger: ${message}`);
         }
-        this.loaded = true;
     }
 
     private async readLedger(path: string): Promise<LedgerFile | null> {

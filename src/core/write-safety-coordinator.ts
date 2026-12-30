@@ -1,3 +1,4 @@
+import { withGatewayLock } from './gateway-lock';
 import type { SiYuanClient } from '../api/client';
 import { readAutomationStateHash, withAutomationWriteGuard } from './automation-safety';
 import { createAutoCheckpoint, readCheckpointScope, requiresAutoCheckpoint, type AutoCheckpointReceipt, type CheckpointScope } from './auto-checkpoint';
@@ -6,7 +7,7 @@ import { assertMarkdownInput } from '../tools/internal/markdown-input';
 import { inspectWriteReferences, markdownWriteFragments, summarizeMarkdownDiff } from './write-diagnostics';
 import { normalizeToolArguments } from './argument-aliases';
 import { getHPathByID, getPathByID, isDocumentAddressingError } from '../api/document';
-import { getRepoTagSnapshots } from '../api/repo';
+import { getRepoTagSnapshots, repoTagNames } from '../api/repo';
 import * as searchApi from '../api/search';
 import { validateBlockAttributeMutations } from './attribute-governance';
 import type { PermissionManager } from './permissions';
@@ -251,6 +252,7 @@ export class WriteSafetyCoordinator {
                     ...before.summary,
                     ...await diagnostics(),
                     ...(checkpointScope ? { autoCheckpointRequired: true } : {}),
+                    ...(checkpointScope?.migration && { projectMove: checkpointScope.migration.summary }),
                 });
             }
             const resolved = this.preflightSigner.resolve(leaseScope, expected as string);
@@ -468,7 +470,11 @@ export class WriteSafetyCoordinator {
             ...(payload.partialFailure ? { partialFailure: payload.partialFailure } : {}),
         } : undefined;
         try {
-            if (checksFsAddress) {
+            if (checkpointScope?.migration) {
+                const { finishProjectMove } = await import('./project-move');
+                const plan = checkpointScope.migration;
+                after = await withAutomationWriteGuard(client, permMgr, () => finishProjectMove(client, permMgr, plan));
+            } else if (checksFsAddress) {
                 const target = (result as ToolResult & { [FS_MOVE_TARGET]?: FsMoveVerificationTarget })[FS_MOVE_TARGET];
                 after = await probeFsAddressAfterWrite(client, action, payload, target, before);
             } else if (category === 'project' && action === 'record_review' && payload?.verification === 'review-attribute-readback') {
@@ -534,6 +540,7 @@ export class WriteSafetyCoordinator {
                 : before && after.hash === before.hash ? 'no_change' : 'committed',
             previousHash: before?.hash,
             resultHash: after.hash,
+            ...(checkpointScope?.migration && { projectMove: after.summary }),
             ...referenceDiagnostics,
             ...recovery,
         };
@@ -600,7 +607,7 @@ export class WriteSafetyCoordinator {
         this.serial = new Promise<void>((resolve) => { release = resolve; });
         await previous;
         try {
-            return await work();
+            return await withGatewayLock(work);
         } finally {
             release();
         }
@@ -808,7 +815,7 @@ async function probeCurrentStateWithoutAutomation(
         const { readProvenanceWriteState } = await import('./provenance');
         return readProvenanceWriteState(client, action, args);
     } else if (category === 'timeline') {
-        state.timelineTags = await getRepoTagSnapshots(client);
+        state.timelineTags = action === 'create_node' ? await repoTagNames(client) : await getRepoTagSnapshots(client);
         if (typeof args.documentId === 'string' && args.documentId) {
             const blocks = await listDocumentBlocksInTreeOrder(client, args.documentId);
             state.timelineDocument = {

@@ -158,10 +158,10 @@ async function writeDocumentNodes(client: SiYuanClient, documentId: string, node
     );
 }
 
-async function createAndLocateSnapshot(client: SiYuanClient, name: string, documentNonce?: string, locateOnly = false): Promise<TimelineSnapshot> {
+async function createAndLocateSnapshot(client: SiYuanClient, name: string, documentNonce?: string, locateOnly = false, uniqueMemo = false): Promise<TimelineSnapshot> {
     // 文档恢复点按唯一备注回读，成功时不必枚举仓库历史。
     const memo = documentNonce ? `${name} [${documentNonce}]` : name;
-    const before = documentNonce ? undefined : await repoApi.getRepoSnapshots(client, 1);
+    const before = documentNonce || uniqueMemo ? undefined : await repoApi.getRepoSnapshots(client, 1);
     const beforeIds = new Set((before?.snapshots ?? []).map((snapshot) => snapshot.id));
     let transportError: WriteOutcomeUnknownError | undefined;
     const result = locateOnly ? null : await repoApi.createSnapshot(client, memo, documentNonce ? 45_000 : undefined).catch(error => {
@@ -221,7 +221,7 @@ export async function listTimelineNodes(
     const useDocumentIndex = options.scope === 'document' && !options.reconcileTags;
     let reconciliation: TimelineNodePage['reconciliation'];
     const tagged = useDocumentIndex ? [] : (await repoApi.getRepoTagSnapshots(client).catch(error => {
-        if (options.scope !== 'document' || !/^Request timeout after \d+ms$/u.test(errorMessage(error))) throw error;
+        if (options.scope !== 'document' || !/Request timeout after \d+ms$/u.test(errorMessage(error))) throw error;
         reconciliation = 'timed_out';
         return { snapshots: [] };
     })).snapshots ?? [];
@@ -251,7 +251,7 @@ export async function listTimelineNodes(
 
 export async function createTimelineNode(
     client: SiYuanClient,
-    options: { name: string; scope: TimelineNodeScope; documentId?: string },
+    options: { name: string; scope: TimelineNodeScope; documentId?: string; uniqueRequestTag?: boolean },
     journal?: TimelineJournal,
 ): Promise<TimelineNodeCreateResult> {
     const name = options.name.trim();
@@ -265,18 +265,17 @@ export async function createTimelineNode(
             ...(failure ? { partialFailure: failure, snapshotId: result.snapshotId } : {}) };
     }
 
-    const snapshot = await createAndLocateSnapshot(client, name);
-    const tagged = await repoApi.getRepoTagSnapshots(client);
-    const existingTags = (tagged.snapshots ?? []).map((item) => item.tag).filter((tag): tag is string => Boolean(tag));
-    const tag = createGlobalTimelineTagName(name, existingTags);
+    // 自动恢复点由请求编号唯一命名，无需扫描其他标签。碰撞时停止，不覆盖旧标签。
+    const tag = createGlobalTimelineTagName(name, options.uniqueRequestTag ? [] : await repoApi.repoTagNames(client));
+    if (options.uniqueRequestTag && await repoApi.readRepoTagId(client, tag)) throw new Error('恢复标签已存在，请核对原请求。');
+    const snapshot = await createAndLocateSnapshot(client, name, undefined, false, options.uniqueRequestTag);
     try {
         await repoApi.tagSnapshot(client, snapshot.id, tag);
     } catch (error) {
-        const reread = error instanceof WriteOutcomeUnknownError
-            ? await repoApi.getRepoTagSnapshots(client).catch(() => undefined) : undefined;
-        if (!reread?.snapshots.some(item => item.tag === tag && item.id === snapshot.id)) {
-            throw new Error(`无法确认快照 ${snapshot.id} 的时间线标签 ${tag}。请先回读时间线：${errorMessage(error)}`);
-        }
+        if (!(error instanceof WriteOutcomeUnknownError)) throw error;
+    }
+    if (await repoApi.readRepoTagId(client, tag) !== snapshot.id) {
+        throw new Error(`无法确认快照 ${snapshot.id} 的时间线标签 ${tag}。请先回读时间线。`);
     }
 
     const node: TimelineNodeRecord = {
@@ -323,13 +322,16 @@ export async function createDocumentTimelineNodes(
         return { documentId, node };
     });
     const tagFailures = new Map<string, string>();
-    if (journal?.resume && progress.taggedIds.length < candidates.length) {
+    if (journal?.resume) {
         // 先核清上一次中断时可能已写入的标签，避免重打或覆盖其他快照。
-        const tagged = await repoApi.getRepoTagSnapshots(client);
-        const existing = new Map(tagged.snapshots.map(item => [item.tag, item.id]));
+        const existing = new Set(await repoApi.repoTagNames(client));
         for (const { documentId, node } of candidates) {
-            const id = existing.get(node.tag);
-            if (id && id !== snapshot.id) throw new Error('恢复标签已指向其他快照，停止续接。');
+            if (!existing.has(node.tag)) {
+                if (progress.taggedIds.includes(documentId)) throw new Error('已登记的恢复标签丢失，停止续接。');
+                continue;
+            }
+            const id = await repoApi.readRepoTagId(client, node.tag);
+            if (id !== snapshot.id) throw new Error('恢复标签已指向其他快照，停止续接。');
             if (id && !progress.taggedIds.includes(documentId)) progress.taggedIds = [...progress.taggedIds, documentId];
         }
     }
@@ -346,10 +348,10 @@ export async function createDocumentTimelineNodes(
     }
     if (tagFailures.size) {
         // 标签响应若超时，先查实际状态，避免把已存在的标签当作失败。
-        const reread = await repoApi.getRepoTagSnapshots(client).catch(() => undefined);
-        const observed = new Set(reread?.snapshots.filter(item => item.id === snapshot.id).map(item => item.tag));
         for (const { documentId, node } of candidates) {
-            if (observed.has(node.tag)) tagFailures.delete(documentId);
+            if (tagFailures.has(documentId) && await repoApi.readRepoTagId(client, node.tag).catch(() => undefined) === snapshot.id) {
+                tagFailures.delete(documentId);
+            }
         }
     }
     const nodes = candidates.filter(({ documentId }) => !tagFailures.has(documentId));

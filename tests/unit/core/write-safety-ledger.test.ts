@@ -9,6 +9,21 @@ function uuidV7(now = Date.now(), suffix = '000000000001') {
 }
 
 describe('write safety ledger', () => {
+    it('两个已启动的网关先后写入，保留对方的回执并能识别重放', async () => {
+        let file = '{"version":1,"entries":[]}';
+        const client = { readFile: async () => file, writeFile: async (_: string, data: string) => { file = data; } };
+        const a = new WriteSafetyLedger(client as never);
+        const b = new WriteSafetyLedger(client as never);
+        const args = { action: 'move' };
+        const first = uuidV7(), second = uuidV7(Date.now(), '000000000002');
+        const row = { tool: 'document', action: 'move', state: 'committed', argsHash: hashWriteState(args) } as const;
+        await a.inspect(first, 'document', 'move', args);
+        await b.record({ ...row, targetIds: ['doc'], requestId: second });
+        await a.record({ ...row, targetIds: ['doc'], requestId: first });
+        expect((await b.inspect(first, 'document', 'move', args)).entry?.state).toBe('committed');
+        expect((await a.lookup(second))?.state).toBe('committed');
+    });
+
     it('并发首次读取仅迁移一次，重启后保留请求状态且只写新位置', async () => {
         const legacyPath = '/data/storage/petal/siyuan-plugins-mcp-sisyphus/writeSafetyLedger';
         const requestId = uuidV7();

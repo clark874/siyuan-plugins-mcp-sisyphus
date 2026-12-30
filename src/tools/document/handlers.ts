@@ -533,6 +533,8 @@ const handleRename: DocumentActionHandler = async ({ client, permMgr, rawArgs })
     }), [{ type: 'reloadFiletree' }]);
 };
 
+const projectReminder = '移动保留原块和属性。跨项目时请核对资料、知识归属和数据库绑定，保留历史来源。';
+
 const handleMove: DocumentActionHandler = async ({ client, permMgr, rawArgs }) => {
     const parsed = DocumentMoveSchema.parse(rawArgs);
     if (parsed.toNotebook) {
@@ -552,7 +554,7 @@ const handleMove: DocumentActionHandler = async ({ client, permMgr, rawArgs }) =
             sourceDocumentIDs.push(context.documentId);
         }
         await documentApi.moveDocsByID(client, parsed.fromIDs, parsed.toID!);
-        return applyUiRefresh(client, createJsonResult({ success: true, fromIDs: parsed.fromIDs, toID: parsed.toID }), [
+        return applyUiRefresh(client, createJsonResult({ success: true, ...(!parsed.sourceProjectId && { projectReminder }), fromIDs: parsed.fromIDs, toID: parsed.toID }), [
             ...sourceDocumentIDs.map((id) => ({ type: 'reloadProtyle' as const, id })),
             { type: 'reloadFiletree' },
         ]);
@@ -567,7 +569,7 @@ const handleMove: DocumentActionHandler = async ({ client, permMgr, rawArgs }) =
     }
     await documentApi.moveDocs(client, parsed.fromPaths!, parsed.toNotebook!, parsed.toPath!);
     return applyUiRefresh(client, createJsonResult({
-        success: true,
+        success: true, projectReminder,
         fromPaths: parsed.fromPaths,
         toNotebook: parsed.toNotebook,
         toPath: parsed.toPath,

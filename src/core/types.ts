@@ -521,6 +521,9 @@ export const DocumentRenameSchema = z.object({
 
 export const DocumentMoveSchema = z.object({
     action: z.literal("move"),
+    sourceProjectId: z.string().trim().min(1).optional().describe('跨项目迁移时指定原项目和目标项目，只传一个源文档 ID。'),
+    targetProjectId: z.string().trim().min(1).optional().describe('目标项目 ID，toID 必须为其已登记的中枢。'),
+    registerMissingSources: z.boolean().optional().describe('明确允许将缺少归属的文档登记为目标项目资料。'),
 }).and(DocumentMoveReferenceSchema);
 
 export const DocumentReorderSchema = z.object({

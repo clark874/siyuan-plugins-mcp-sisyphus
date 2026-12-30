@@ -2,6 +2,8 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 
 import type { ToolResult } from '../tools/internal/shared';
 import type { CliWriteCoordinatorSettings } from './runtime';
+import { requiresAutoCheckpoint } from '../core/auto-checkpoint';
+import type { ToolCategory } from '../core/config';
 import { receiptQuery } from '../core/write-safety-ledger';
 import { isGatewayTimeout } from './mcp-probe';
 
@@ -32,9 +34,11 @@ export async function callCliWriteCoordinator(
     try {
         await client.connect(transport);
         dispatched = true;
-        const longWrite = (name === 'timeline' && args.action === 'create_node')
-            || (name === 'project' && args.action === 'compile_milestone');
-        const result = await client.callTool({ name, arguments: args }, longWrite ? { timeout: 120_000 } : undefined);
+        const checkpoint = requiresAutoCheckpoint(name as ToolCategory, String(args.action))
+            || (name === 'timeline' && args.action === 'create_node');
+        const options = checkpoint ? { timeout: 360_000 }
+            : name === 'project' && args.action === 'compile_milestone' ? { timeout: 120_000 } : undefined;
+        const result = await client.callTool({ name, arguments: args }, options);
         const content = result.content
             .filter((item): item is Extract<typeof item, { type: 'text' }> => item.type === 'text')
             .map((item) => ({ type: 'text' as const, text: item.text }));

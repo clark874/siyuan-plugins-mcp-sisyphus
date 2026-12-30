@@ -1,6 +1,6 @@
 import type { SiYuanClient } from '../api/client';
 import { listNotebooks } from '../api/notebook';
-import { getRepoSnapshotManifest, getRepoTagSnapshots } from '../api/repo';
+import { getRepoSnapshotManifest } from '../api/repo';
 import { createTimelineNode } from '../shared/timeline-service';
 import { resolveDocumentContextById, resolveMoveTargetNotebook } from '../tools/internal/context';
 import { resolveFsDestinationTarget, resolveFsScopePath } from '../tools/internal/helpers/fs-path';
@@ -10,6 +10,8 @@ import type { PermissionManager } from './permissions';
 import { BlockMoveSchema, DocumentMoveSchema, FsMvSchema, FsRmSchema, SearchFindReplaceSchema } from './types';
 import { safetyError } from './write-safety-ledger';
 
+import { planProjectMove } from './project-move';
+
 const CHECKPOINT_LABEL = '自动恢复点';
 const CHECKPOINT_ID = /^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$/u;
 
@@ -17,6 +19,7 @@ export interface CheckpointScope {
     notebooks: string[];
     documents: { id: string; path: string; includeDescendants?: boolean }[];
     workspaceWide: boolean;
+    migration?: Awaited<ReturnType<typeof planProjectMove>>;
 }
 
 export interface AutoCheckpointReceipt {
@@ -68,6 +71,7 @@ export async function readCheckpointScope(
         addDocument(context.documentId, context.notebook, context.path, docRoot);
     }
 
+    let migration: CheckpointScope['migration'];
     const workspaceWide = category === 'tag';
     if (category === 'fs') {
         const rm = action === 'rm';
@@ -85,6 +89,13 @@ export async function readCheckpointScope(
         const parsed = DocumentMoveSchema.parse(args);
         if (parsed.toID) authorize(await resolveMoveTargetNotebook(client, parsed.toID));
         if (parsed.toNotebook) authorize(parsed.toNotebook);
+        if (parsed.sourceProjectId || parsed.targetProjectId || parsed.registerMissingSources !== undefined) {
+            if (!parsed.sourceProjectId || !parsed.targetProjectId || !parsed.toID || parsed.fromIDs?.length !== 1) {
+                throw safetyError('invalid_arguments', '跨项目迁移需要两个项目 ID、一个原文档 ID 和目标中枢 ID。');
+            }
+            migration = await planProjectMove(client, permMgr, parsed.fromIDs[0], parsed.toID,
+                parsed.sourceProjectId, parsed.targetProjectId, !!parsed.registerMissingSources);
+        }
         for (const id of parsed.fromIDs ?? []) await resolveBlock(id, true);
         for (const path of parsed.fromPaths ?? []) {
             const id = path.match(/(?:^|\/)(\d{14}-[a-z0-9]{7})\.sy$/u)?.[1];
@@ -106,7 +117,7 @@ export async function readCheckpointScope(
     if (!workspaceWide && documents.size === 0) {
         throw safetyError('checkpoint_scope_unverified', '没有可核实的恢复范围，未执行写入。');
     }
-    return { notebooks: [...notebooks].sort(), documents: [...documents.values()], workspaceWide };
+    return { notebooks: [...notebooks].sort(), documents: [...documents.values()], workspaceWide, ...(migration && { migration }) };
 }
 
 export async function createAutoCheckpoint(
@@ -114,18 +125,19 @@ export async function createAutoCheckpoint(
 ): Promise<AutoCheckpointReceipt> {
     const name = `${CHECKPOINT_LABEL}-${requestId.toLowerCase()}`;
     const { node } = await createTimelineNode(client, {
-        scope: 'global', name,
+        scope: 'global', name, uniqueRequestTag: true,
     });
     if (!node || node.tag !== createGlobalTimelineTagName(name)) {
         throw safetyError('checkpoint_failed', '内核没有返回本次请求的唯一恢复标签。');
     }
-    const [tags, manifest] = await Promise.all([
-        getRepoTagSnapshots(client),
-        getRepoSnapshotManifest(client, node.snapshotId),
-    ]);
+    const manifest = await getRepoSnapshotManifest(client, node.snapshotId).catch(error => {
+        if (error instanceof Error && error.message.startsWith('Request timeout after ')) {
+            throw new Error(`恢复点文件清单回读超时（/api/repo/getRepoSnapshots）：${error.message}`);
+        }
+        throw error;
+    });
     const snapshot = manifest.snapshots?.find(item => item.id === node.snapshotId);
-    if (!tags.snapshots?.some(item => item.id === node.snapshotId && item.tag === node.tag)
-        || !snapshot || (!Array.isArray(snapshot.files) && snapshot.count !== 0)) {
+    if (!snapshot || (!Array.isArray(snapshot.files) && snapshot.count !== 0)) {
         throw safetyError('checkpoint_failed', '无法回读恢复点标签或文件清单。');
     }
     const paths = new Set((snapshot.files ?? [])
@@ -142,6 +154,9 @@ export async function createAutoCheckpoint(
             const id = path.match(/\/(\d{14}-[a-z0-9]{7})\.sy$/u)?.[1];
             if (id) documentIds.add(id);
         }
+    }
+    if (scope.migration && (documentIds.size !== scope.migration.inv.docs.length || scope.migration.inv.docs.some(id => !documentIds.has(id)))) {
+        throw safetyError('checkpoint_failed', '恢复点与待迁移子树的文档集合不一致。');
     }
     return { tag: node.tag, snapshotId: node.snapshotId, documentIds: [...documentIds],
         scope: scope.workspaceWide ? 'workspace' : 'documents' };

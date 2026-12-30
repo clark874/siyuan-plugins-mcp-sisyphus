@@ -1703,6 +1703,12 @@ export async function identifyProjectSource(
     };
 }
 
+// 项目迁移仅需中枢登记表，不检查本机工程目录或读取源码清单。
+export async function readProjectHubIds(client: SiYuanClient) {
+    const registry = await readRegistry(client);
+    return new Map(registry.projects.map(record => [record.projectId, record.hubBlockId]));
+}
+
 export async function readProjectSourceState(
     client: SiYuanClient,
     projectIdValue: string,

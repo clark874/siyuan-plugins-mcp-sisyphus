@@ -53,7 +53,7 @@ describe('api wrapper payloads', () => {
             ['/api/repo/createSnapshot', { memo: 'commit memo' }, { timeoutMs: 30_000 }],
             ['/api/repo/tagSnapshot', { id: 'snap-1', name: 'release' }, { timeoutMs: 30_000 }],
             ['/api/repo/getRepoSnapshots', { page: 2 }, { timeoutMs: 15_000 }],
-            ['/api/repo/getRepoTagSnapshots', {}, { timeoutMs: 15_000 }],
+            ['/api/repo/getRepoTagSnapshots', {}, { timeoutMs: 90_000 }],
             ['/api/repo/removeRepoTagSnapshot', { tag: 'release' }],
             ['/api/repo/diffRepoSnapshots', { left: 'left', right: 'right' }],
             ['/api/repo/openRepoSnapshotFile', { id: 'file-1' }],

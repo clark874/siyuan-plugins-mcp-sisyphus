@@ -95,12 +95,12 @@ describe('timeline 工具', () => {
     });
 
     it('创建全局节点并返回稳定标签', async () => {
-        let created = false;
+        let created = false, tagged = false;
         const client = createMockClient({ request: vi.fn(async (endpoint: string, data?: Record<string, unknown>) => {
             if (endpoint === '/api/repo/getRepoSnapshots') return { snapshots: created ? [{ id: 'current-1', memo: 'release', created: 2 }] : [{ id: 'old', memo: 'old', created: 1 }], pageCount: 1, totalCount: created ? 1 : 1 };
             if (endpoint === '/api/repo/createSnapshot') { created = true; return null; }
-            if (endpoint === '/api/repo/getRepoTagSnapshots') return { snapshots: [] };
-            if (endpoint === '/api/repo/tagSnapshot') return data;
+            if (endpoint === '/api/repo/getRepoTagSnapshots') return { snapshots: tagged ? [{ id: 'current-1', tag: 'sisyphustimeline_global_release' }] : [] };
+            if (endpoint === '/api/repo/tagSnapshot') { tagged = true; return data; }
             return null;
         }) });
         const result = await createTimelineNode(client, { name: 'release', scope: 'global' });
